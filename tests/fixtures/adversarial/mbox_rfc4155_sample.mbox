@@ -1,0 +1,31 @@
+From sender1@evil-campaign.example Fri Dec 18 10:00:00 2026
+Return-Path: <sender1@evil-campaign.example>
+From: "Billing, Dept" <billing@evil-campaign.example>
+To: victim@example.org
+Subject: First mbox message
+Date: Fri, 18 Dec 2026 10:00:00 +0000
+Message-ID: <msg1@evil-campaign.example>
+
+Hello victim,
+From the desk of accounting: please review.
+>From fake-quote@example.net Fri Dec 18 10:00:01 2026
+Line after quoted From must remain intact for DKIM!
+
+From sender2@other-host.example Mon Jan  5 08:15:30 UTC 2026
+Return-Path: <sender2@other-host.example>
+From: alert@other-host.example
+To: victim@example.org
+Subject: Second mbox message
+Date: Mon, 5 Jan 2026 08:15:30 +0000
+Message-ID: <msg2@other-host.example>
+
+Visit https://second-link.evil.example/verify now.
+
+From MAILER-DAEMON Tue Feb 10 23:59:59 2026 +0000
+From: daemon@third-host.example
+To: victim@example.org
+Subject: Third mbox message
+Date: Tue, 10 Feb 2026 23:59:59 +0000
+Message-ID: <msg3@third-host.example>
+
+Final body line.
