@@ -1,0 +1,12 @@
+Received: from fwd.alumni.edu (fwd.alumni.edu [198.51.100.200])
+        by mx1.mycorp.example (Postfix) with ESMTPS id FWD112233
+        for <user@mycorp.example>; Fri, 18 Dec 2026 18:12:00 +0000
+X-Forwarded-To: user@mycorp.example
+Return-Path: <SRS0=abcd=ef=spammer.xyz=promo@alumni.edu>
+From: Promo <promo@spammer.xyz>
+To: user@alumni.edu
+Subject: Forwarded Spam Sample
+Date: Fri, 18 Dec 2026 18:11:50 +0000
+Message-ID: <fwd-001@spammer.xyz>
+
+Check https://spammer.xyz/offer

@@ -1,0 +1,23 @@
+Delivered-To: victim@example.org
+Received: by 2002:a05:6000:1234:b0:321:abcd:ef01 with SMTP id abc123csp456789;
+        Fri, 18 Dec 2026 10:00:05 -0800 (PST)
+Authentication-Results: mx.google.com;
+       spf=pass (google.com: domain of bounce@evil-mailer.xyz designates 198.51.100.42 as permitted sender) smtp.mailfrom=bounce@evil-mailer.xyz;
+       dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=paypal.com
+Received: from mail.evil-mailer.xyz (mail.evil-mailer.xyz. [198.51.100.42])
+        by mx.google.com with ESMTPS id z9-20261218abc123.45.2026.12.18.10.00.01
+        for <victim@example.org>
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Fri, 18 Dec 2026 10:00:02 -0800 (PST)
+Received: from forged.innocent.example (forged.innocent.example [192.0.2.99])
+        by mail.evil-mailer.xyz (Postfix) with ESMTP id FORGED999;
+        Fri, 18 Dec 2026 09:59:50 -0800 (PST)
+Authentication-Results: forged.mx.google.com; spf=pass smtp.mailfrom=paypal.com; dmarc=pass header.from=paypal.com
+Return-Path: <bounce@evil-mailer.xyz>
+From: PayPal Security <security@paypal.com>
+To: victim@example.org
+Subject: Urgent Account Verification Required
+Date: Fri, 18 Dec 2026 18:00:00 +0000
+Message-ID: <phish-001@evil-mailer.xyz>
+
+Click https://paypal.com@phish-landing.evil-mailer.xyz/verify to verify your account.
