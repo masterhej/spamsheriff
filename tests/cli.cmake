@@ -1,0 +1,33 @@
+add_executable(test_cli_e2e
+  "${CMAKE_CURRENT_LIST_DIR}/test_cli_e2e.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/mocks/loopback_servers.cpp"
+)
+target_include_directories(test_cli_e2e PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}"
+)
+target_link_libraries(test_cli_e2e PRIVATE
+  spamkiller_core
+  spamkiller_warnings
+)
+target_compile_definitions(test_cli_e2e PRIVATE
+  SPAMKILLER_CLI_BIN="$<TARGET_FILE:spamkiller-cli>"
+  SPAMKILLER_GUI_BIN="$<TARGET_FILE:spamkiller>"
+  SPAMKILLER_MOCK_WHODIS="${CMAKE_CURRENT_SOURCE_DIR}/tests/mocks/mock_whodis_engine.py"
+)
+add_dependencies(test_cli_e2e spamkiller-cli spamkiller)
+add_test(NAME test_cli_e2e COMMAND test_cli_e2e)
+
+add_executable(bench_500_storm
+  "${CMAKE_CURRENT_LIST_DIR}/bench_500_storm.cpp"
+)
+target_include_directories(bench_500_storm PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}"
+)
+target_link_libraries(bench_500_storm PRIVATE
+  spamkiller_core
+  spamkiller_warnings
+)
+target_compile_definitions(bench_500_storm PRIVATE
+  SPAMKILLER_MOCK_WHODIS="${CMAKE_CURRENT_SOURCE_DIR}/tests/mocks/mock_whodis_engine.py"
+)
+add_test(NAME bench_500_storm COMMAND bench_500_storm)
