@@ -1710,17 +1710,27 @@ void CanaryGate::sendCanary(
     });
 }
 
-bool CanaryGate::confirmChallenge(int64_t profile_id, std::string_view received_text) {
-    std::lock_guard<std::mutex> lock(state_->mu);
-    const auto it = state_->pending.find(profile_id);
-    if (it == state_->pending.end() || !it->second.accepted) {
-        return false;
+bool CanaryGate::confirmChallenge(
+    int64_t profile_id,
+    std::string_view received_text,
+    store::Store* store) {
+    int64_t verified_at = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        const auto it = state_->pending.find(profile_id);
+        if (it == state_->pending.end() || !it->second.accepted) {
+            return false;
+        }
+        if (received_text.find(it->second.token) == std::string_view::npos) {
+            return false;
+        }
+        verified_at = static_cast<int64_t>(std::time(nullptr));
+        state_->verified_at[profile_id] = verified_at;
+        state_->pending.erase(it);
     }
-    if (received_text.find(it->second.token) == std::string_view::npos) {
-        return false;
+    if (store != nullptr && store->isOpen()) {
+        (void)store->setProfileCanaryVerified(profile_id, verified_at);
     }
-    state_->verified_at[profile_id] = static_cast<int64_t>(std::time(nullptr));
-    state_->pending.erase(it);
     return true;
 }
 

@@ -196,7 +196,11 @@ public:
         const std::optional<TlsClientConfig>& tls_override = std::nullopt);
 
     // Confirms receipt of the exact challenge token (via pasted text or IMAP fetch).
-    [[nodiscard]] bool confirmChallenge(int64_t profile_id, std::string_view received_text);
+    // When `store` is supplied and open, persists `canary_verified_at` into `state.db`.
+    [[nodiscard]] bool confirmChallenge(
+        int64_t profile_id,
+        std::string_view received_text,
+        store::Store* store = nullptr);
 
     [[nodiscard]] bool isProfileCanaryVerified(int64_t profile_id) const;
 

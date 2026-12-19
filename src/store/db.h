@@ -115,16 +115,56 @@ public:
     [[nodiscard]] std::optional<int64_t> insertMessage(
         const core::MessageRecord& msg,
         std::string* error = nullptr);
+    [[nodiscard]] bool updateMessageAnalysis(
+        const core::MessageRecord& msg,
+        std::string* error = nullptr);
+    [[nodiscard]] std::optional<core::MessageRecord> getMessageById(int64_t msg_id);
     [[nodiscard]] std::optional<core::MessageRecord> getMessageBySha256(std::string_view sha256);
+    [[nodiscard]] std::vector<core::MessageRecord> listMessages(int64_t limit = 2000);
+
+    [[nodiscard]] bool replaceReceivedHops(
+        int64_t msg_id,
+        const std::vector<core::ReceivedHop>& hops,
+        std::string* error = nullptr);
+    [[nodiscard]] std::vector<core::ReceivedHop> listReceivedHops(int64_t msg_id);
+
+    [[nodiscard]] bool replaceArtifacts(
+        int64_t msg_id,
+        const std::vector<core::ArtifactRecord>& artifacts,
+        std::string* error = nullptr);
+    [[nodiscard]] std::vector<core::ArtifactRecord> listArtifacts(int64_t msg_id);
+
+    [[nodiscard]] bool upsertCampaign(
+        const core::CampaignSummary& summary,
+        std::string* error = nullptr);
+    [[nodiscard]] std::vector<core::CampaignSummary> listCampaigns();
 
     [[nodiscard]] std::optional<int64_t> insertTarget(
         const core::TargetRecord& target,
+        std::string* error = nullptr);
+    [[nodiscard]] std::optional<core::TargetRecord> getTargetById(int64_t target_id);
+    [[nodiscard]] std::vector<core::TargetRecord> listTargetsForMessage(int64_t msg_id);
+    [[nodiscard]] std::vector<core::TargetRecord> listTargetsByState(core::DecisionState state);
+    [[nodiscard]] bool updateTargetDecision(
+        int64_t target_id,
+        core::DecisionState new_state,
+        std::optional<std::string_view> reasons_json_override = std::nullopt,
         std::string* error = nullptr);
 
     [[nodiscard]] std::optional<int64_t> insertProfile(
         const core::ProfileRecord& profile,
         std::string* error = nullptr);
+    [[nodiscard]] bool updateProfile(
+        const core::ProfileRecord& profile,
+        std::string* error = nullptr);
+    [[nodiscard]] bool setProfileCanaryVerified(
+        int64_t profile_id,
+        int64_t verified_at_utc,
+        std::string* error = nullptr);
+    [[nodiscard]] bool deleteProfile(int64_t profile_id, std::string* error = nullptr);
     [[nodiscard]] std::optional<core::ProfileRecord> getProfile(int64_t profile_id);
+    [[nodiscard]] std::vector<core::ProfileRecord> listProfiles(
+        std::optional<core::ProfileKind> kind = std::nullopt);
 
     [[nodiscard]] bool upsertImapCursor(
         const core::ImapCursorRecord& cursor,
@@ -136,12 +176,21 @@ public:
     [[nodiscard]] std::optional<int64_t> insertMailhost(
         const core::MailhostRecord& mh,
         std::string* error = nullptr);
+    [[nodiscard]] bool deleteMailhost(int64_t mailhost_id, std::string* error = nullptr);
     [[nodiscard]] std::vector<core::MailhostRecord> listMailhosts();
 
     [[nodiscard]] std::optional<int64_t> insertUserIdentity(
         const core::UserIdentityRecord& identity,
         std::string* error = nullptr);
+    [[nodiscard]] bool deleteUserIdentity(int64_t identity_id, std::string* error = nullptr);
     [[nodiscard]] std::vector<core::UserIdentityRecord> listUserIdentities();
+
+    struct SuppressionRecord {
+        std::string contact_or_domain;
+        std::string kind;
+        std::string reason;
+        int64_t created_at = 0;
+    };
 
     [[nodiscard]] bool addSuppression(
         std::string_view contact_or_domain,
@@ -149,7 +198,14 @@ public:
         std::string_view reason,
         int64_t created_at,
         std::string* error = nullptr);
+    [[nodiscard]] bool removeSuppression(
+        std::string_view contact_or_domain,
+        std::string* error = nullptr);
     [[nodiscard]] bool isSuppressed(std::string_view contact_or_domain);
+    [[nodiscard]] std::vector<SuppressionRecord> listSuppressions();
+
+    [[nodiscard]] std::vector<core::OutboxDispatchRecord> listOutboxForTarget(int64_t target_id);
+    [[nodiscard]] std::vector<core::OutboxDispatchRecord> listRecentOutbox(int64_t limit = 200);
 
     [[nodiscard]] bool incrementSmtpQuota(
         int64_t profile_id,

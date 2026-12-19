@@ -205,6 +205,118 @@ core::TlsMode parseTlsMode(std::string_view s) noexcept {
     return core::TlsMode::StartTls;
 }
 
+core::TrustClass parseTrustClass(std::string_view s) noexcept {
+    if (s == "TRUSTED_INGRESS") return core::TrustClass::TrustedIngress;
+    if (s == "TRUSTED_FORWARDER") return core::TrustClass::TrustedForwarder;
+    if (s == "INJECTION_BOUNDARY") return core::TrustClass::InjectionBoundary;
+    return core::TrustClass::UntrustedBelowBoundary;
+}
+
+core::ArtifactKind parseArtifactKind(std::string_view s) noexcept {
+    if (s == "ip") return core::ArtifactKind::IpAddress;
+    if (s == "domain") return core::ArtifactKind::Domain;
+    if (s == "url") return core::ArtifactKind::Url;
+    if (s == "email") return core::ArtifactKind::EmailAddress;
+    if (s == "esp_tenant") return core::ArtifactKind::EspTenant;
+    if (s == "saas_resource") return core::ArtifactKind::SaasResource;
+    if (s == "hash") return core::ArtifactKind::Hash;
+    if (s == "phone") return core::ArtifactKind::Phone;
+    if (s == "attachment_uri") return core::ArtifactKind::AttachmentUri;
+    return core::ArtifactKind::Domain;
+}
+
+core::EvidenceClass parseEvidenceClass(std::string_view s) noexcept {
+    if (s == "CLASS_A") return core::EvidenceClass::ClassA_TrustedIngress;
+    if (s == "CLASS_B") return core::EvidenceClass::ClassB_CryptoOrAuthoritative;
+    return core::EvidenceClass::ClassC_Unauthenticated;
+}
+
+core::TargetRole parseTargetRole(std::string_view s) noexcept {
+    if (s == "origin_network") return core::TargetRole::OriginNetwork;
+    if (s == "origin_asn") return core::TargetRole::OriginAsn;
+    if (s == "esp_operator") return core::TargetRole::EspOperator;
+    if (s == "compromised_host") return core::TargetRole::CompromisedHost;
+    if (s == "registrar") return core::TargetRole::Registrar;
+    if (s == "authoritative_dns") return core::TargetRole::AuthoritativeDns;
+    if (s == "hosting_provider") return core::TargetRole::HostingProvider;
+    if (s == "cdn_operator") return core::TargetRole::CdnOperator;
+    if (s == "url_shortener") return core::TargetRole::UrlShortener;
+    if (s == "saas_backend") return core::TargetRole::SaasBackend;
+    return core::TargetRole::OriginNetwork;
+}
+
+core::ContactKind parseContactKind(std::string_view s) noexcept {
+    if (s == "email_plain") return core::ContactKind::EmailPlain;
+    if (s == "webform_dossier") return core::ContactKind::WebformDossier;
+    return core::ContactKind::EmailArf;
+}
+
+core::MessageRecord readMessageRow(sqlite3_stmt* stmt) {
+    core::MessageRecord m;
+    m.id = sqlite3_column_int64(stmt, 0);
+    m.sha256 = colText(stmt, 1);
+    m.blob_sha256 = colText(stmt, 2);
+    m.ingest_source = parseIngestSource(colText(stmt, 3));
+    m.ingest_origin_trust = parseIngestOriginTrust(colText(stmt, 4));
+    m.state = parseMessageState(colText(stmt, 5));
+    m.cluster_id = colText(stmt, 6);
+    m.arrived_at = sqlite3_column_int64(stmt, 7);
+    m.subject_utf8 = colText(stmt, 8);
+    m.injection_ip = colText(stmt, 9);
+    m.auth_json = colText(stmt, 10);
+    m.evidence_hash = colText(stmt, 11);
+    return m;
+}
+
+core::TargetRecord readTargetRow(sqlite3_stmt* stmt) {
+    core::TargetRecord t;
+    t.id = sqlite3_column_int64(stmt, 0);
+    t.msg_id = sqlite3_column_int64(stmt, 1);
+    t.cluster_id = colText(stmt, 2);
+    t.role = parseTargetRole(colText(stmt, 3));
+    t.operator_name = colText(stmt, 4);
+    t.abuse_contact = colText(stmt, 5);
+    t.contact_kind = parseContactKind(colText(stmt, 6));
+    t.evidence_class = parseEvidenceClass(colText(stmt, 7));
+    t.confidence = sqlite3_column_double(stmt, 8);
+    t.eligibility_flags = static_cast<uint64_t>(sqlite3_column_int64(stmt, 9));
+    t.reasons_json = colText(stmt, 10);
+    t.decision_state = parseDecisionState(colText(stmt, 11));
+    t.frozen_evidence_sha256 = colText(stmt, 12);
+    return t;
+}
+
+core::ProfileRecord readProfileRow(sqlite3_stmt* stmt) {
+    core::ProfileRecord p;
+    p.id = sqlite3_column_int64(stmt, 0);
+    p.kind = parseProfileKind(colText(stmt, 1));
+    p.label = colText(stmt, 2);
+    p.host = colText(stmt, 3);
+    p.port = static_cast<uint16_t>(sqlite3_column_int(stmt, 4));
+    p.tls_mode = parseTlsMode(colText(stmt, 5));
+    p.username = colText(stmt, 6);
+    p.secret_ref = colText(stmt, 7);
+    p.rate_preset = colText(stmt, 8);
+    p.canary_verified_at = sqlite3_column_int64(stmt, 9);
+    return p;
+}
+
+core::OutboxDispatchRecord readOutboxRow(sqlite3_stmt* stmt) {
+    core::OutboxDispatchRecord rec;
+    rec.id = sqlite3_column_int64(stmt, 0);
+    rec.target_id = sqlite3_column_int64(stmt, 1);
+    rec.profile_id = sqlite3_column_int64(stmt, 2);
+    rec.arf_message_id = colText(stmt, 3);
+    rec.dedup_key = colText(stmt, 4);
+    rec.state = parseDecisionState(colText(stmt, 5));
+    rec.attempts = sqlite3_column_int(stmt, 6);
+    rec.last_smtp_code = sqlite3_column_int(stmt, 7);
+    rec.redacted_transcript = colText(stmt, 8);
+    rec.created_at = sqlite3_column_int64(stmt, 9);
+    rec.sent_at = sqlite3_column_int64(stmt, 10);
+    return rec;
+}
+
 bool isValidPragmaIdentifier(std::string_view name) noexcept {
     if (name.empty() || name.size() > 64U) {
         return false;
@@ -1950,6 +2062,657 @@ std::optional<int64_t> Store::recoverOrphanedSendingOnStartup(std::string* error
         return std::nullopt;
     }
     return recoverOrphanedSending(lock, error);
+}
+
+bool Store::updateMessageAnalysis(const core::MessageRecord& msg, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, &msg, &local_err]() -> bool {
+        auto stmt = prepareStmt(
+            state_db_,
+            "UPDATE messages SET state = ?1, cluster_id = ?2, arrived_at = ?3, "
+            "subject_utf8 = ?4, injection_ip = ?5, auth_json = ?6, evidence_hash = ?7 "
+            "WHERE id = ?8;",
+            &local_err);
+        if (!stmt) return false;
+        const std::string_view st = core::toString(msg.state);
+        const std::string safe_subj = core::sanitizeUtf8(msg.subject_utf8);
+        const std::string safe_auth = core::sanitizeUtf8(msg.auth_json);
+        sqlite3_bind_text(stmt.get(), 1, st.data(), static_cast<int>(st.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 2, msg.cluster_id.c_str(), static_cast<int>(msg.cluster_id.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 3, msg.arrived_at);
+        sqlite3_bind_text(stmt.get(), 4, safe_subj.c_str(), static_cast<int>(safe_subj.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 5, msg.injection_ip.c_str(), static_cast<int>(msg.injection_ip.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 6, safe_auth.c_str(), static_cast<int>(safe_auth.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 7, msg.evidence_hash.c_str(), static_cast<int>(msg.evidence_hash.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 8, msg.id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::optional<core::MessageRecord> Store::getMessageById(int64_t msg_id) {
+    if (!isOpen()) return std::nullopt;
+    return runOnStateLane([this, msg_id]() -> std::optional<core::MessageRecord> {
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, sha256, blob_sha256, ingest_source, ingest_origin_trust, state, cluster_id, "
+            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash "
+            "FROM messages WHERE id = ?1;",
+            nullptr);
+        if (!stmt) return std::nullopt;
+        sqlite3_bind_int64(stmt.get(), 1, msg_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+        return readMessageRow(stmt.get());
+    });
+}
+
+std::vector<core::MessageRecord> Store::listMessages(int64_t limit) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, limit]() -> std::vector<core::MessageRecord> {
+        std::vector<core::MessageRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, sha256, blob_sha256, ingest_source, ingest_origin_trust, state, cluster_id, "
+            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash "
+            "FROM messages ORDER BY id DESC LIMIT ?1;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, limit > 0 ? limit : 2000);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readMessageRow(stmt.get()));
+        }
+        return out;
+    });
+}
+
+bool Store::replaceReceivedHops(
+    int64_t msg_id,
+    const std::vector<core::ReceivedHop>& hops,
+    std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, msg_id, &hops, &local_err]() -> bool {
+        if (!execSql(state_db_, "BEGIN IMMEDIATE;", &local_err)) return false;
+        auto rollback = [&]() { (void)execSql(state_db_, "ROLLBACK;", nullptr); };
+        {
+            auto del = prepareStmt(state_db_, "DELETE FROM received_hops WHERE msg_id = ?1;", &local_err);
+            if (!del) { rollback(); return false; }
+            sqlite3_bind_int64(del.get(), 1, msg_id);
+            if (sqlite3_step(del.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                rollback();
+                return false;
+            }
+        }
+        auto ins = prepareStmt(
+            state_db_,
+            "INSERT INTO received_hops "
+            "(msg_id, hop_index, from_ip, helo, rdns, by_host, timestamp_utc, queue_id, trust_class, anomaly_flags) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            &local_err);
+        if (!ins) { rollback(); return false; }
+        for (const auto& h : hops) {
+            sqlite3_reset(ins.get());
+            sqlite3_clear_bindings(ins.get());
+            const std::string_view tc = core::toString(h.trust_class);
+            const std::string flags_json = encodeStringArrayJson(h.anomaly_flags);
+            sqlite3_bind_int64(ins.get(), 1, msg_id);
+            sqlite3_bind_int(ins.get(), 2, static_cast<int>(h.hop_index));
+            sqlite3_bind_text(ins.get(), 3, h.from_ip.c_str(), static_cast<int>(h.from_ip.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 4, h.helo.c_str(), static_cast<int>(h.helo.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 5, h.rdns.c_str(), static_cast<int>(h.rdns.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 6, h.by_host.c_str(), static_cast<int>(h.by_host.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ins.get(), 7, h.timestamp_utc);
+            sqlite3_bind_text(ins.get(), 8, h.queue_id.c_str(), static_cast<int>(h.queue_id.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 9, tc.data(), static_cast<int>(tc.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 10, flags_json.c_str(), static_cast<int>(flags_json.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(ins.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                rollback();
+                return false;
+            }
+        }
+        if (!execSql(state_db_, "COMMIT;", &local_err)) {
+            rollback();
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::vector<core::ReceivedHop> Store::listReceivedHops(int64_t msg_id) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, msg_id]() -> std::vector<core::ReceivedHop> {
+        std::vector<core::ReceivedHop> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT hop_index, from_ip, helo, rdns, by_host, timestamp_utc, queue_id, trust_class, anomaly_flags "
+            "FROM received_hops WHERE msg_id = ?1 ORDER BY hop_index ASC;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, msg_id);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            core::ReceivedHop h;
+            h.hop_index = static_cast<uint32_t>(sqlite3_column_int(stmt.get(), 0));
+            h.from_ip = colText(stmt.get(), 1);
+            h.helo = colText(stmt.get(), 2);
+            h.rdns = colText(stmt.get(), 3);
+            h.by_host = colText(stmt.get(), 4);
+            h.timestamp_utc = sqlite3_column_int64(stmt.get(), 5);
+            h.queue_id = colText(stmt.get(), 6);
+            h.trust_class = parseTrustClass(colText(stmt.get(), 7));
+            h.anomaly_flags = decodeStringArrayJson(colText(stmt.get(), 8));
+            out.push_back(std::move(h));
+        }
+        return out;
+    });
+}
+
+bool Store::replaceArtifacts(
+    int64_t msg_id,
+    const std::vector<core::ArtifactRecord>& artifacts,
+    std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, msg_id, &artifacts, &local_err]() -> bool {
+        if (!execSql(state_db_, "BEGIN IMMEDIATE;", &local_err)) return false;
+        auto rollback = [&]() { (void)execSql(state_db_, "ROLLBACK;", nullptr); };
+        {
+            auto del = prepareStmt(state_db_, "DELETE FROM artifacts WHERE msg_id = ?1;", &local_err);
+            if (!del) { rollback(); return false; }
+            sqlite3_bind_int64(del.get(), 1, msg_id);
+            if (sqlite3_step(del.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                rollback();
+                return false;
+            }
+        }
+        auto ins = prepareStmt(
+            state_db_,
+            "INSERT INTO artifacts (msg_id, kind, canonical_value, raw_value, provenance_class, provenance_detail) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            &local_err);
+        if (!ins) { rollback(); return false; }
+        for (const auto& a : artifacts) {
+            sqlite3_reset(ins.get());
+            sqlite3_clear_bindings(ins.get());
+            const std::string_view kind = core::toString(a.kind);
+            const std::string_view ec = core::toString(a.provenance_class);
+            const std::string safe_canon = core::sanitizeUtf8(a.canonical_value);
+            const std::string safe_raw = core::sanitizeUtf8(a.raw_value);
+            const std::string safe_detail = core::sanitizeUtf8(a.provenance_detail);
+            sqlite3_bind_int64(ins.get(), 1, msg_id);
+            sqlite3_bind_text(ins.get(), 2, kind.data(), static_cast<int>(kind.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 3, safe_canon.c_str(), static_cast<int>(safe_canon.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 4, safe_raw.c_str(), static_cast<int>(safe_raw.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 5, ec.data(), static_cast<int>(ec.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins.get(), 6, safe_detail.c_str(), static_cast<int>(safe_detail.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(ins.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                rollback();
+                return false;
+            }
+        }
+        if (!execSql(state_db_, "COMMIT;", &local_err)) {
+            rollback();
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::vector<core::ArtifactRecord> Store::listArtifacts(int64_t msg_id) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, msg_id]() -> std::vector<core::ArtifactRecord> {
+        std::vector<core::ArtifactRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, msg_id, kind, canonical_value, raw_value, provenance_class, provenance_detail "
+            "FROM artifacts WHERE msg_id = ?1 ORDER BY id ASC;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, msg_id);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            core::ArtifactRecord a;
+            a.id = sqlite3_column_int64(stmt.get(), 0);
+            a.msg_id = sqlite3_column_int64(stmt.get(), 1);
+            a.kind = parseArtifactKind(colText(stmt.get(), 2));
+            a.canonical_value = colText(stmt.get(), 3);
+            a.raw_value = colText(stmt.get(), 4);
+            a.provenance_class = parseEvidenceClass(colText(stmt.get(), 5));
+            a.provenance_detail = colText(stmt.get(), 6);
+            out.push_back(std::move(a));
+        }
+        return out;
+    });
+}
+
+bool Store::upsertCampaign(const core::CampaignSummary& summary, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, &summary, &local_err]() -> bool {
+        auto stmt = prepareStmt(
+            state_db_,
+            "INSERT INTO campaigns "
+            "(cluster_id, canonical_cluster_id, simhash64, dom_hash64, primary_key, first_seen, last_seen, msg_count) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) "
+            "ON CONFLICT(cluster_id) DO UPDATE SET "
+            "canonical_cluster_id=excluded.canonical_cluster_id, simhash64=excluded.simhash64, "
+            "dom_hash64=excluded.dom_hash64, primary_key=excluded.primary_key, "
+            "first_seen=MIN(campaigns.first_seen, excluded.first_seen), "
+            "last_seen=MAX(campaigns.last_seen, excluded.last_seen), "
+            "msg_count=excluded.msg_count;",
+            &local_err);
+        if (!stmt) return false;
+        const std::string canon = summary.canonical_cluster_id.empty()
+            ? summary.cluster_id
+            : summary.canonical_cluster_id;
+        sqlite3_bind_text(stmt.get(), 1, summary.cluster_id.c_str(), static_cast<int>(summary.cluster_id.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 2, canon.c_str(), static_cast<int>(canon.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 3, static_cast<int64_t>(summary.simhash64));
+        sqlite3_bind_int64(stmt.get(), 4, static_cast<int64_t>(summary.dom_hash64));
+        sqlite3_bind_text(stmt.get(), 5, summary.primary_key.c_str(), static_cast<int>(summary.primary_key.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 6, summary.first_seen);
+        sqlite3_bind_int64(stmt.get(), 7, summary.last_seen);
+        sqlite3_bind_int(stmt.get(), 8, summary.msg_count);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::vector<core::CampaignSummary> Store::listCampaigns() {
+    if (!isOpen()) return {};
+    return runOnStateLane([this]() -> std::vector<core::CampaignSummary> {
+        std::vector<core::CampaignSummary> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT cluster_id, canonical_cluster_id, simhash64, dom_hash64, primary_key, first_seen, last_seen, msg_count "
+            "FROM campaigns ORDER BY last_seen DESC;",
+            nullptr);
+        if (!stmt) return out;
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            core::CampaignSummary c;
+            c.cluster_id = colText(stmt.get(), 0);
+            c.canonical_cluster_id = colText(stmt.get(), 1);
+            c.simhash64 = static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 2));
+            c.dom_hash64 = static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 3));
+            c.primary_key = colText(stmt.get(), 4);
+            c.first_seen = sqlite3_column_int64(stmt.get(), 5);
+            c.last_seen = sqlite3_column_int64(stmt.get(), 6);
+            c.msg_count = sqlite3_column_int(stmt.get(), 7);
+            out.push_back(std::move(c));
+        }
+        return out;
+    });
+}
+
+std::optional<core::TargetRecord> Store::getTargetById(int64_t target_id) {
+    if (!isOpen()) return std::nullopt;
+    return runOnStateLane([this, target_id]() -> std::optional<core::TargetRecord> {
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
+            "FROM targets WHERE id = ?1;",
+            nullptr);
+        if (!stmt) return std::nullopt;
+        sqlite3_bind_int64(stmt.get(), 1, target_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+        return readTargetRow(stmt.get());
+    });
+}
+
+std::vector<core::TargetRecord> Store::listTargetsForMessage(int64_t msg_id) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, msg_id]() -> std::vector<core::TargetRecord> {
+        std::vector<core::TargetRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
+            "FROM targets WHERE msg_id = ?1 ORDER BY id ASC;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, msg_id);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readTargetRow(stmt.get()));
+        }
+        return out;
+    });
+}
+
+std::vector<core::TargetRecord> Store::listTargetsByState(core::DecisionState state) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, state]() -> std::vector<core::TargetRecord> {
+        std::vector<core::TargetRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
+            "FROM targets WHERE decision_state = ?1 ORDER BY id ASC;",
+            nullptr);
+        if (!stmt) return out;
+        const std::string_view ds = core::toString(state);
+        sqlite3_bind_text(stmt.get(), 1, ds.data(), static_cast<int>(ds.size()), SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readTargetRow(stmt.get()));
+        }
+        return out;
+    });
+}
+
+bool Store::updateTargetDecision(
+    int64_t target_id,
+    core::DecisionState new_state,
+    std::optional<std::string_view> reasons_json_override,
+    std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, target_id, new_state, &reasons_json_override, &local_err]() -> bool {
+        const std::string_view ds = core::toString(new_state);
+        if (reasons_json_override.has_value()) {
+            auto stmt = prepareStmt(
+                state_db_,
+                "UPDATE targets SET decision_state = ?1, reasons_json = ?2 WHERE id = ?3;",
+                &local_err);
+            if (!stmt) return false;
+            const std::string safe_reasons = core::sanitizeUtf8(*reasons_json_override);
+            sqlite3_bind_text(stmt.get(), 1, ds.data(), static_cast<int>(ds.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 2, safe_reasons.c_str(), static_cast<int>(safe_reasons.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt.get(), 3, target_id);
+            if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                return false;
+            }
+            return sqlite3_changes(state_db_) > 0;
+        }
+        auto stmt = prepareStmt(
+            state_db_,
+            "UPDATE targets SET decision_state = ?1 WHERE id = ?2;",
+            &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_text(stmt.get(), 1, ds.data(), static_cast<int>(ds.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 2, target_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return sqlite3_changes(state_db_) > 0;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+bool Store::updateProfile(const core::ProfileRecord& profile, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, &profile, &local_err]() -> bool {
+        auto stmt = prepareStmt(
+            state_db_,
+            "UPDATE profiles SET kind = ?1, label = ?2, host = ?3, port = ?4, tls_mode = ?5, "
+            "username = ?6, secret_ref = ?7, rate_preset = ?8, canary_verified_at = ?9 WHERE id = ?10;",
+            &local_err);
+        if (!stmt) return false;
+        const std::string_view kind = core::toString(profile.kind);
+        const std::string_view tls = core::toString(profile.tls_mode);
+        const std::string safe_label = core::sanitizeUtf8(profile.label);
+        sqlite3_bind_text(stmt.get(), 1, kind.data(), static_cast<int>(kind.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 2, safe_label.c_str(), static_cast<int>(safe_label.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 3, profile.host.c_str(), static_cast<int>(profile.host.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt.get(), 4, static_cast<int>(profile.port));
+        sqlite3_bind_text(stmt.get(), 5, tls.data(), static_cast<int>(tls.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 6, profile.username.c_str(), static_cast<int>(profile.username.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 7, profile.secret_ref.c_str(), static_cast<int>(profile.secret_ref.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt.get(), 8, profile.rate_preset.c_str(), static_cast<int>(profile.rate_preset.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 9, profile.canary_verified_at);
+        sqlite3_bind_int64(stmt.get(), 10, profile.id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return sqlite3_changes(state_db_) > 0;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+bool Store::setProfileCanaryVerified(int64_t profile_id, int64_t verified_at_utc, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, profile_id, verified_at_utc, &local_err]() -> bool {
+        auto stmt = prepareStmt(
+            state_db_,
+            "UPDATE profiles SET canary_verified_at = ?1 WHERE id = ?2;",
+            &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_int64(stmt.get(), 1, verified_at_utc);
+        sqlite3_bind_int64(stmt.get(), 2, profile_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return sqlite3_changes(state_db_) > 0;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+bool Store::deleteProfile(int64_t profile_id, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, profile_id, &local_err]() -> bool {
+        auto stmt = prepareStmt(state_db_, "DELETE FROM profiles WHERE id = ?1;", &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_int64(stmt.get(), 1, profile_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::vector<core::ProfileRecord> Store::listProfiles(std::optional<core::ProfileKind> kind) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, kind]() -> std::vector<core::ProfileRecord> {
+        std::vector<core::ProfileRecord> out;
+        if (kind.has_value()) {
+            auto stmt = prepareStmt(
+                state_db_,
+                "SELECT id, kind, label, host, port, tls_mode, username, secret_ref, rate_preset, canary_verified_at "
+                "FROM profiles WHERE kind = ?1 ORDER BY id ASC;",
+                nullptr);
+            if (!stmt) return out;
+            const std::string_view k = core::toString(*kind);
+            sqlite3_bind_text(stmt.get(), 1, k.data(), static_cast<int>(k.size()), SQLITE_TRANSIENT);
+            while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                out.push_back(readProfileRow(stmt.get()));
+            }
+            return out;
+        }
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, kind, label, host, port, tls_mode, username, secret_ref, rate_preset, canary_verified_at "
+            "FROM profiles ORDER BY id ASC;",
+            nullptr);
+        if (!stmt) return out;
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readProfileRow(stmt.get()));
+        }
+        return out;
+    });
+}
+
+bool Store::deleteMailhost(int64_t mailhost_id, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, mailhost_id, &local_err]() -> bool {
+        auto stmt = prepareStmt(state_db_, "DELETE FROM mailhosts WHERE id = ?1;", &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_int64(stmt.get(), 1, mailhost_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+bool Store::deleteUserIdentity(int64_t identity_id, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    std::string local_err;
+    const bool ok = runOnStateLane([this, identity_id, &local_err]() -> bool {
+        auto stmt = prepareStmt(state_db_, "DELETE FROM user_identities WHERE id = ?1;", &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_int64(stmt.get(), 1, identity_id);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+bool Store::removeSuppression(std::string_view contact_or_domain, std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        setError(error, "store is not open");
+        return false;
+    }
+    const std::string key = core::toLowerAscii(contact_or_domain);
+    std::string local_err;
+    const bool ok = runOnStateLane([this, &key, &local_err]() -> bool {
+        auto stmt = prepareStmt(state_db_, "DELETE FROM suppressions WHERE contact_or_domain = ?1;", &local_err);
+        if (!stmt) return false;
+        sqlite3_bind_text(stmt.get(), 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+            local_err = sqlite3_errmsg(state_db_);
+            return false;
+        }
+        return true;
+    });
+    if (!ok) setError(error, std::move(local_err));
+    return ok;
+}
+
+std::vector<Store::SuppressionRecord> Store::listSuppressions() {
+    if (!isOpen()) return {};
+    return runOnStateLane([this]() -> std::vector<SuppressionRecord> {
+        std::vector<SuppressionRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT contact_or_domain, kind, reason, created_at FROM suppressions ORDER BY created_at DESC;",
+            nullptr);
+        if (!stmt) return out;
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            SuppressionRecord s;
+            s.contact_or_domain = colText(stmt.get(), 0);
+            s.kind = colText(stmt.get(), 1);
+            s.reason = colText(stmt.get(), 2);
+            s.created_at = sqlite3_column_int64(stmt.get(), 3);
+            out.push_back(std::move(s));
+        }
+        return out;
+    });
+}
+
+std::vector<core::OutboxDispatchRecord> Store::listOutboxForTarget(int64_t target_id) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, target_id]() -> std::vector<core::OutboxDispatchRecord> {
+        std::vector<core::OutboxDispatchRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, target_id, profile_id, arf_message_id, dedup_key, state, attempts, "
+            "last_smtp_code, redacted_transcript, created_at, sent_at "
+            "FROM outbox_dispatches WHERE target_id = ?1 ORDER BY id DESC;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, target_id);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readOutboxRow(stmt.get()));
+        }
+        return out;
+    });
+}
+
+std::vector<core::OutboxDispatchRecord> Store::listRecentOutbox(int64_t limit) {
+    if (!isOpen()) return {};
+    return runOnStateLane([this, limit]() -> std::vector<core::OutboxDispatchRecord> {
+        std::vector<core::OutboxDispatchRecord> out;
+        auto stmt = prepareStmt(
+            state_db_,
+            "SELECT id, target_id, profile_id, arf_message_id, dedup_key, state, attempts, "
+            "last_smtp_code, redacted_transcript, created_at, sent_at "
+            "FROM outbox_dispatches ORDER BY id DESC LIMIT ?1;",
+            nullptr);
+        if (!stmt) return out;
+        sqlite3_bind_int64(stmt.get(), 1, limit > 0 ? limit : 200);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            out.push_back(readOutboxRow(stmt.get()));
+        }
+        return out;
+    });
 }
 
 } // namespace spamkiller::store
