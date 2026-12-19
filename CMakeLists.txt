@@ -1,0 +1,160 @@
+cmake_minimum_required(VERSION 3.24)
+project(spamkiller VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Configurable external source paths with environment variable fallbacks
+set(_default_nuski_dir "")
+if(DEFINED ENV{NUSKI_DIR} AND NOT "$ENV{NUSKI_DIR}" STREQUAL "")
+  set(_default_nuski_dir "$ENV{NUSKI_DIR}")
+endif()
+set(NUSKI_DIR "${_default_nuski_dir}" CACHE PATH "Path to the Nuski framework source directory")
+
+set(_default_whodis_dir "")
+if(DEFINED ENV{WHODIS_DIR} AND NOT "$ENV{WHODIS_DIR}" STREQUAL "")
+  set(_default_whodis_dir "$ENV{WHODIS_DIR}")
+endif()
+set(WHODIS_DIR "${_default_whodis_dir}" CACHE PATH "Optional path to the Whodis v2 source directory")
+
+if(NOT NUSKI_DIR OR NOT EXISTS "${NUSKI_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR
+    "NUSKI_DIR is not set or does not contain CMakeLists.txt. "
+    "Pass -DNUSKI_DIR=<path> or set the NUSKI_DIR environment variable.")
+endif()
+
+# Disable Nuski's own tests and gallery before adding subdirectory
+set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+add_subdirectory("${NUSKI_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)
+
+# Warning flags applied exclusively to SPAMKILLER targets
+add_library(spamkiller_warnings INTERFACE)
+if(MSVC)
+  target_compile_options(spamkiller_warnings INTERFACE /W4)
+else()
+  target_compile_options(spamkiller_warnings INTERFACE -Wall -Wextra -Wpedantic)
+endif()
+
+# System dependencies
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
+pkg_check_modules(IDN2 REQUIRED IMPORTED_TARGET libidn2)
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
+
+# Optional Whodis v2 Go engine target
+find_program(GO_EXECUTABLE go)
+set(SPAMKILLER_WHODIS_ENGINE_OUTPUT "${CMAKE_BINARY_DIR}/bin/whodis-gui-engine")
+if(WHODIS_DIR AND EXISTS "${WHODIS_DIR}/v2/cmd/whodis-gui-engine" AND GO_EXECUTABLE)
+  file(GLOB_RECURSE _whodis_go_sources CONFIGURE_DEPENDS
+    "${WHODIS_DIR}/v2/*.go"
+    "${WHODIS_DIR}/v2/go.mod"
+    "${WHODIS_DIR}/v2/go.sum"
+  )
+  add_custom_command(
+    OUTPUT "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${GO_EXECUTABLE}" build -trimpath -o "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}" ./cmd/whodis-gui-engine
+    WORKING_DIRECTORY "${WHODIS_DIR}/v2"
+    DEPENDS ${_whodis_go_sources}
+    COMMENT "Building whodis-gui-engine helper"
+    VERBATIM
+  )
+  add_custom_target(whodis-gui-engine ALL DEPENDS "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}")
+else()
+  message(STATUS "Skipping whodis-gui-engine build (WHODIS_DIR or go not present)")
+endif()
+
+# Acyclic module DAG fragments: core -> store -> {parser, net} -> forensics -> dispatch -> cli -> ui
+set(SPAMKILLER_CORE_SOURCES "")
+set(SPAMKILLER_UI_SOURCES "")
+
+foreach(_mod IN ITEMS core store parser net forensics dispatch cli)
+  set(_frag "${CMAKE_CURRENT_SOURCE_DIR}/src/${_mod}/${_mod}.cmake")
+  if(EXISTS "${_frag}")
+    include("${_frag}")
+  endif()
+endforeach()
+
+set(SPAMKILLER_HAS_UI FALSE)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ui.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ui.cmake")
+  set(SPAMKILLER_HAS_UI TRUE)
+endif()
+
+# Core library (zero UI dependencies)
+add_library(spamkiller_core STATIC ${SPAMKILLER_CORE_SOURCES})
+target_include_directories(spamkiller_core
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_definitions(spamkiller_core
+  PUBLIC
+    SPAMKILLER_VERSION="${PROJECT_VERSION}"
+    SPAMKILLER_DEV_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    SPAMKILLER_BUILD_BIN_DIR="${CMAKE_BINARY_DIR}/bin"
+)
+target_link_libraries(spamkiller_core
+  PUBLIC
+    Nuski::core
+    PkgConfig::SQLITE3
+    PkgConfig::CARES
+    PkgConfig::CURL
+    PkgConfig::OPENSSL
+    PkgConfig::IDN2
+    PkgConfig::ZLIB
+    Threads::Threads
+  PRIVATE
+    spamkiller_warnings
+)
+
+# Primary GUI + CLI single binary
+add_executable(spamkiller
+  src/main.cpp
+  ${SPAMKILLER_UI_SOURCES}
+)
+target_compile_definitions(spamkiller PRIVATE SPAMKILLER_GUI_ENABLED=1)
+if(SPAMKILLER_HAS_UI)
+  target_compile_definitions(spamkiller PRIVATE SPAMKILLER_HAS_UI_SHELL=1)
+endif()
+target_link_libraries(spamkiller
+  PRIVATE
+    spamkiller_core
+    Nuski::ui
+    Nuski::gpu
+    Nuski::window
+    Nuski::gfx
+    spamkiller_warnings
+)
+set_target_properties(spamkiller PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Pure-core headless CLI companion binary (zero UI dependencies)
+add_executable(spamkiller-cli
+  src/main.cpp
+)
+target_compile_definitions(spamkiller-cli PRIVATE SPAMKILLER_GUI_ENABLED=0)
+target_link_libraries(spamkiller-cli
+  PRIVATE
+    spamkiller_core
+    spamkiller_warnings
+)
+set_target_properties(spamkiller-cli PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Tests
+include(CTest)
+if(BUILD_TESTING)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store.cpp")
+    add_executable(test_store tests/test_store.cpp)
+    target_link_libraries(test_store PRIVATE spamkiller_core spamkiller_warnings)
+    add_test(NAME test_store COMMAND test_store)
+  endif()
+endif()

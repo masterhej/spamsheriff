@@ -1,0 +1,218 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "id": "sendgrid",
+      "name": "Twilio SendGrid",
+      "headers": ["x-sg-eid", "x-sg-id", "x-sendgrid-eid"],
+      "feedback_id_suffix": "sendgrid",
+      "return_path_domains": ["sendgrid.net", "sendgrid.me"],
+      "dkim_domains": ["sendgrid.net", "sendgrid.info"],
+      "abuse_email": "abuse@sendgrid.com",
+      "webform_url": "https://sendgrid.com/report-spam/",
+      "tenant_extract": {
+        "header": "feedback-id",
+        "delimiter": ":",
+        "field_index": 2
+      }
+    },
+    {
+      "id": "aws_ses",
+      "name": "Amazon SES",
+      "headers": ["x-ses-outgoing", "x-amzn-trace-id"],
+      "feedback_id_suffix": "amazonses.com",
+      "return_path_domains": ["amazonses.com"],
+      "dkim_domains": ["amazonses.com"],
+      "message_id_domains": ["email.amazonses.com"],
+      "abuse_email": "abuse@amazonaws.com",
+      "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
+      "tenant_extract": {
+        "header": "feedback-id",
+        "delimiter": ":",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "mailgun",
+      "name": "Mailgun",
+      "headers": ["x-mailgun-sending-ip", "x-mailgun-sid", "x-mailgun-variables"],
+      "return_path_domains": ["mailgun.org", "mailgun.net", "mailgun.com"],
+      "dkim_domains": ["mailgun.org"],
+      "abuse_email": "abuse@mailgun.com",
+      "webform_url": "https://www.mailgun.com/report-spam/",
+      "tenant_extract": {
+        "header": "x-mailgun-sid",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "m365",
+      "name": "Microsoft 365 / Exchange Online",
+      "headers": [
+        "x-ms-exchange-crosstenant-id",
+        "x-ms-exchange-organization-authsource",
+        "x-originatororg"
+      ],
+      "return_path_domains": ["protection.outlook.com"],
+      "dkim_domains": ["onmicrosoft.com"],
+      "abuse_email": "abuse@messaging.microsoft.com",
+      "webform_url": "https://msrc.microsoft.com/report/abuse",
+      "tenant_extract": {
+        "header": "x-ms-exchange-crosstenant-id",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "google_workspace",
+      "name": "Google Workspace / Gmail",
+      "headers": ["x-google-smtp-source", "x-gm-message-state"],
+      "return_path_domains": ["google.com", "bounces.google.com"],
+      "dkim_domains": ["gappssmtp.com"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/mail/contact/abuse",
+      "tenant_extract": {
+        "header": "feedback-id",
+        "delimiter": ":",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "postmark",
+      "name": "Postmark",
+      "headers": ["x-pm-message-id", "x-postmark-server-id"],
+      "return_path_domains": ["mtasv.net", "postmarkapp.com"],
+      "dkim_domains": ["pm.mtasv.net"],
+      "abuse_email": "abuse@postmarkapp.com",
+      "webform_url": "https://postmarkapp.com/contact",
+      "tenant_extract": {
+        "header": "x-postmark-server-id",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "sparkpost",
+      "name": "SparkPost / MessageBird",
+      "headers": ["x-msfbl", "x-binding"],
+      "return_path_domains": ["sparkpostmail.com", "spmailtechnolo.com"],
+      "dkim_domains": ["sparkpostmail.com"],
+      "abuse_email": "abuse@sparkpost.com",
+      "webform_url": "https://www.sparkpost.com/policies/abuse/",
+      "tenant_extract": {
+        "header": "x-msfbl",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "brevo",
+      "name": "Brevo (Sendinblue)",
+      "headers": ["x-mailin-eid", "x-mailin-custom", "x-sib-id", "x-sendinblue-id"],
+      "return_path_domains": ["sendinblue.com", "brevo.com", "mailin.fr"],
+      "dkim_domains": ["sendinblue.com", "brevo.com"],
+      "abuse_email": "abuse@brevo.com",
+      "webform_url": "https://www.brevo.com/abuse/",
+      "tenant_extract": {
+        "header": "x-sib-id",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "mailchimp",
+      "name": "Mailchimp / Mandrill",
+      "headers": ["x-mc-user", "x-report-abuse", "x-campaign", "x-mandrill-user"],
+      "return_path_domains": ["mcsv.net", "rsgsv.net", "mcdlv.net", "mandrillapp.com"],
+      "dkim_domains": ["mcsv.net", "mandrillapp.com"],
+      "abuse_email": "abuse@mailchimp.com",
+      "webform_url": "https://mailchimp.com/contact/abuse/",
+      "tenant_extract": {
+        "header": "x-mc-user",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "klaviyo",
+      "name": "Klaviyo",
+      "headers": ["x-kmail-account", "x-kmail-message", "x-kmail-ops"],
+      "return_path_domains": ["klaviyomail.com"],
+      "dkim_domains": ["klaviyomail.com"],
+      "abuse_email": "abuse@klaviyo.com",
+      "webform_url": "https://www.klaviyo.com/legal/abuse",
+      "tenant_extract": {
+        "header": "x-kmail-account",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "headers": ["x-hubspot-mid", "x-hs-public-host"],
+      "return_path_domains": ["hubspotemail.net", "hs-send.com"],
+      "dkim_domains": ["hubspotemail.net"],
+      "abuse_email": "abuse@hubspot.com",
+      "webform_url": "https://www.hubspot.com/abuse-complaints",
+      "tenant_extract": {
+        "header": "x-hubspot-mid",
+        "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "constant_contact",
+      "name": "Constant Contact",
+      "headers": ["x-roving-id", "x-roving-campaignid"],
+      "return_path_domains": ["in.constantcontact.com", "ccsend.com"],
+      "dkim_domains": ["auth.ccsend.com"],
+      "abuse_email": "abuse@constantcontact.com",
+      "webform_url": "https://www.constantcontact.com/legal/anti-spam",
+      "tenant_extract": {
+        "header": "x-roving-id",
+        "delimiter": "",
+        "field_index": 0
+      }
+    }
+  ],
+  "compromised_host_markers": [
+    {
+      "id": "php_originating_script",
+      "header": "x-php-originating-script",
+      "description": "PHP mail() originating script path indicates likely webhost compromise"
+    },
+    {
+      "id": "php_script",
+      "header": "x-php-script",
+      "description": "PHP script header indicates likely webhost compromise"
+    },
+    {
+      "id": "exim_source_args",
+      "header": "x-source-args",
+      "description": "Exim local process invocation header indicates local account compromise"
+    },
+    {
+      "id": "exim_source_dir",
+      "header": "x-source-dir",
+      "description": "Exim local working directory header indicates webroot compromise"
+    },
+    {
+      "id": "cpanel_antiabuse",
+      "header": "x-antiabuse",
+      "description": "cPanel/Exim local sender tracking header"
+    },
+    {
+      "id": "authenticated_sender",
+      "header": "x-authenticated-sender",
+      "description": "Authenticated relay account potentially compromised"
+    },
+    {
+      "id": "received_esmtpsa",
+      "header": "received",
+      "substring": "with esmtpsa",
+      "description": "Authenticated SMTP submission (ESMTPSA) from potentially hijacked mailbox"
+    }
+  ]
+}

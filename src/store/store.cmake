@@ -1,0 +1,4 @@
+list(APPEND SPAMKILLER_CORE_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/blob_store.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/db.cpp"
+)

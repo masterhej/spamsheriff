@@ -1,0 +1,25 @@
+# Build outputs
+build/
+out/
+.cache/
+compile_commands.json
+CMakeUserPresets.json
+
+# Compiled artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.d
+
+# Local runtime state
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.swo
+*~

@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "patterns": [
+    {
+      "id": "aws_s3",
+      "operator": "Amazon Web Services",
+      "kind": "storage",
+      "host_suffixes": ["s3.amazonaws.com", "amazonaws.com"],
+      "host_contains": ".s3.",
+      "abuse_email": "abuse@amazonaws.com",
+      "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse"
+    },
+    {
+      "id": "aws_cloudfront",
+      "operator": "Amazon CloudFront",
+      "kind": "hosting",
+      "host_suffixes": ["cloudfront.net"],
+      "abuse_email": "abuse@amazonaws.com",
+      "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse"
+    },
+    {
+      "id": "gcs",
+      "operator": "Google Cloud Storage",
+      "kind": "storage",
+      "host_exact": ["storage.googleapis.com", "storage.cloud.google.com"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/code/contact/cloud_platform_report"
+    },
+    {
+      "id": "google_forms",
+      "operator": "Google Forms",
+      "kind": "form",
+      "host_exact": ["docs.google.com", "forms.gle"],
+      "path_prefixes": ["/forms/"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/docs/answer/2463296"
+    },
+    {
+      "id": "google_sites",
+      "operator": "Google Sites",
+      "kind": "hosting",
+      "host_exact": ["sites.google.com"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/legal/troubleshooter/1114905"
+    },
+    {
+      "id": "firebase_hosting",
+      "operator": "Google Firebase",
+      "kind": "hosting",
+      "host_suffixes": ["web.app", "firebaseapp.com", "firebasestorage.googleapis.com"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/code/contact/cloud_platform_report"
+    },
+    {
+      "id": "azure_blob",
+      "operator": "Microsoft Azure Storage",
+      "kind": "storage",
+      "host_suffixes": ["blob.core.windows.net", "web.core.windows.net"],
+      "abuse_email": "abuse@microsoft.com",
+      "webform_url": "https://msrc.microsoft.com/report/abuse"
+    },
+    {
+      "id": "azure_static",
+      "operator": "Microsoft Azure Static Web Apps",
+      "kind": "hosting",
+      "host_suffixes": ["azurestaticapps.net", "azurewebsites.net"],
+      "abuse_email": "abuse@microsoft.com",
+      "webform_url": "https://msrc.microsoft.com/report/abuse"
+    },
+    {
+      "id": "ms_forms",
+      "operator": "Microsoft Forms",
+      "kind": "form",
+      "host_exact": ["forms.office.com", "forms.microsoft.com"],
+      "abuse_email": "abuse@microsoft.com",
+      "webform_url": "https://msrc.microsoft.com/report/abuse"
+    },
+    {
+      "id": "cloudflare_pages_workers",
+      "operator": "Cloudflare",
+      "kind": "hosting",
+      "host_suffixes": ["pages.dev", "workers.dev", "r2.dev"],
+      "abuse_email": "abuse@cloudflare.com",
+      "webform_url": "https://abuse.cloudflare.com/"
+    },
+    {
+      "id": "netlify",
+      "operator": "Netlify",
+      "kind": "hosting",
+      "host_suffixes": ["netlify.app", "netlify.com"],
+      "abuse_email": "fraud@netlify.com",
+      "webform_url": "https://www.netlify.com/trust-center/"
+    },
+    {
+      "id": "vercel",
+      "operator": "Vercel",
+      "kind": "hosting",
+      "host_suffixes": ["vercel.app"],
+      "abuse_email": "abuse@vercel.com",
+      "webform_url": "https://vercel.com/abuse"
+    },
+    {
+      "id": "github_pages",
+      "operator": "GitHub",
+      "kind": "hosting",
+      "host_suffixes": ["github.io"],
+      "abuse_email": "abuse@github.com",
+      "webform_url": "https://support.github.com/contact/report-abuse"
+    },
+    {
+      "id": "gitlab_pages",
+      "operator": "GitLab",
+      "kind": "hosting",
+      "host_suffixes": ["gitlab.io"],
+      "abuse_email": "abuse@gitlab.com",
+      "webform_url": "https://about.gitlab.com/support/general-policies/"
+    },
+    {
+      "id": "typeform",
+      "operator": "Typeform",
+      "kind": "form",
+      "host_suffixes": ["typeform.com"],
+      "abuse_email": "abuse@typeform.com",
+      "webform_url": "https://www.typeform.com/help/a/report-abuse-360029577951/"
+    },
+    {
+      "id": "jotform",
+      "operator": "JotForm",
+      "kind": "form",
+      "host_suffixes": ["jotform.com", "jotform.us", "jotform.me"],
+      "abuse_email": "abuse@jotform.com",
+      "webform_url": "https://www.jotform.com/report-abuse/"
+    },
+    {
+      "id": "bitly",
+      "operator": "Bitly",
+      "kind": "shortener",
+      "host_exact": ["bit.ly", "bitly.com", "j.mp"],
+      "abuse_email": "abuse@bitly.com",
+      "webform_url": "https://bitly.com/pages/trust/report-abuse"
+    },
+    {
+      "id": "tinyurl",
+      "operator": "TinyURL",
+      "kind": "shortener",
+      "host_exact": ["tinyurl.com"],
+      "abuse_email": "abuse@tinyurl.com",
+      "webform_url": "https://tinyurl.com/app/report-abuse"
+    },
+    {
+      "id": "rebrandly",
+      "operator": "Rebrandly",
+      "kind": "shortener",
+      "host_exact": ["rebrand.ly", "rb.gy"],
+      "abuse_email": "abuse@rebrandly.com",
+      "webform_url": "https://www.rebrandly.com/report-abuse"
+    },
+    {
+      "id": "cuttly",
+      "operator": "Cutt.ly",
+      "kind": "shortener",
+      "host_exact": ["cutt.ly"],
+      "abuse_email": "abuse@cutt.ly",
+      "webform_url": "https://cutt.ly/report"
+    },
+    {
+      "id": "dropbox",
+      "operator": "Dropbox",
+      "kind": "docs",
+      "host_suffixes": ["dropbox.com", "dropboxusercontent.com"],
+      "abuse_email": "abuse@dropbox.com",
+      "webform_url": "https://www.dropbox.com/report_abuse"
+    },
+    {
+      "id": "canva",
+      "operator": "Canva",
+      "kind": "docs",
+      "host_suffixes": ["canva.com", "my.canva.site"],
+      "abuse_email": "abuse@canva.com",
+      "webform_url": "https://www.canva.com/help/report-content/"
+    },
+    {
+      "id": "notion",
+      "operator": "Notion",
+      "kind": "docs",
+      "host_suffixes": ["notion.site", "notion.so"],
+      "abuse_email": "abuse@makenotion.com",
+      "webform_url": "https://www.notion.so/help"
+    }
+  ]
+}

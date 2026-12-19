@@ -1,0 +1,188 @@
+{
+  "version": 1,
+  "verified_operators": [
+    {
+      "name": "Twilio SendGrid",
+      "role": "esp",
+      "abuse_email": "abuse@sendgrid.com",
+      "domains": ["sendgrid.com", "sendgrid.net"],
+      "asns": [11377],
+      "webform_url": "https://sendgrid.com/report-spam/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Amazon Web Services",
+      "role": "isp_esp_saas",
+      "abuse_email": "abuse@amazonaws.com",
+      "domains": ["amazonaws.com", "amazonses.com", "aws.amazon.com"],
+      "asns": [16509, 14618],
+      "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Google LLC",
+      "role": "isp_esp_saas",
+      "abuse_email": "abuse@google.com",
+      "domains": ["google.com", "googleapis.com", "gmail.com", "googlemail.com"],
+      "asns": [15169, 396982],
+      "webform_url": "https://support.google.com/mail/contact/abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Microsoft Corporation",
+      "role": "isp_esp_saas",
+      "abuse_email": "abuse@messaging.microsoft.com",
+      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "office.com"],
+      "asns": [8075, 8068],
+      "webform_url": "https://msrc.microsoft.com/report/abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Cloudflare",
+      "role": "cdn_dns_registrar",
+      "abuse_email": "abuse@cloudflare.com",
+      "domains": ["cloudflare.com", "cloudflare.net", "pages.dev", "workers.dev"],
+      "asns": [13335, 209242],
+      "webform_url": "https://abuse.cloudflare.com/",
+      "prefers_arf": false
+    },
+    {
+      "name": "Mailgun Technologies",
+      "role": "esp",
+      "abuse_email": "abuse@mailgun.com",
+      "domains": ["mailgun.com", "mailgun.org", "mailgun.net"],
+      "asns": [19994],
+      "webform_url": "https://www.mailgun.com/report-spam/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Mailchimp",
+      "role": "esp",
+      "abuse_email": "abuse@mailchimp.com",
+      "domains": ["mailchimp.com", "mcsv.net", "mandrillapp.com"],
+      "asns": [14782],
+      "webform_url": "https://mailchimp.com/contact/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "DigitalOcean",
+      "role": "isp",
+      "abuse_email": "abuse@digitalocean.com",
+      "domains": ["digitalocean.com"],
+      "asns": [14061],
+      "webform_url": "https://www.digitalocean.com/company/contact/abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Hetzner Online",
+      "role": "isp",
+      "abuse_email": "abuse@hetzner.com",
+      "domains": ["hetzner.com", "hetzner.de", "your-server.de"],
+      "asns": [24940],
+      "webform_url": "https://abuse.hetzner.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "OVHcloud",
+      "role": "isp_registrar",
+      "abuse_email": "abuse@ovh.net",
+      "domains": ["ovh.net", "ovh.com", "ovh.ca"],
+      "asns": [16276],
+      "webform_url": "https://www.ovhcloud.com/en/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "GoDaddy",
+      "role": "registrar_isp",
+      "abuse_email": "abuse@godaddy.com",
+      "domains": ["godaddy.com", "secureserver.net"],
+      "asns": [26496],
+      "webform_url": "https://supportcenter.godaddy.com/AbuseReport",
+      "prefers_arf": true
+    },
+    {
+      "name": "Namecheap",
+      "role": "registrar_isp",
+      "abuse_email": "abuse@namecheap.com",
+      "domains": ["namecheap.com", "registrar-servers.com"],
+      "asns": [22612],
+      "webform_url": "https://www.namecheap.com/support/knowledgebase/article.aspx/9196/5/how-and-where-can-i-file-abuse-complaints/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Porkbun",
+      "role": "registrar",
+      "abuse_email": "abuse@porkbun.com",
+      "domains": ["porkbun.com"],
+      "asns": [],
+      "webform_url": "https://porkbun.com/abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "NameSilo",
+      "role": "registrar",
+      "abuse_email": "abuse@namesilo.com",
+      "domains": ["namesilo.com"],
+      "asns": [],
+      "webform_url": "https://www.namesilo.com/report_abuse.php",
+      "prefers_arf": true
+    }
+  ],
+  "cdn_asns": [
+    13335,
+    209242,
+    20940,
+    54113,
+    19551,
+    30148,
+    15133,
+    16625
+  ],
+  "freemail_domains": [
+    "gmail.com",
+    "googlemail.com",
+    "yahoo.com",
+    "ymail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "aol.com",
+    "proton.me",
+    "protonmail.com",
+    "zoho.com",
+    "yandex.com",
+    "yandex.ru",
+    "mail.ru",
+    "gmx.com",
+    "gmx.net",
+    "fastmail.com"
+  ],
+  "privacy_proxy_patterns": [
+    "domainsbyproxy.com",
+    "whoisguard.com",
+    "withheldforprivacy.com",
+    "contactprivacy.com",
+    "privacyprotect.org",
+    "proxy.dreamhost.com",
+    "perfectprivacy.com",
+    "identity-protect.org",
+    "whoisprivacycorp.com",
+    "privatewhois.net",
+    "anonymize.com",
+    "redacted for privacy"
+  ],
+  "disallowed_abuse_locals": [
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "bounce",
+    "bounces",
+    "mailer-daemon",
+    "postmaster-noreply"
+  ]
+}

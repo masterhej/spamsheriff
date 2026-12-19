@@ -1,0 +1,49 @@
+# Benign XML, HTML, CSS, RFC, and standard infrastructure domains
+# Excluded from URL target extraction and abuse reporting.
+
+# W3C / XML / Office / Schema namespaces
+w3.org
+www.w3.org
+schemas.microsoft.com
+schemas.openxmlformats.org
+schemas.xmlsoap.org
+purl.org
+xmlns.com
+schema.org
+ogp.me
+ns.adobe.com
+creativecommons.org
+
+# Standards bodies & reserved RFC 2606 / 6761 domains
+ietf.org
+rfc-editor.org
+iana.org
+example.com
+example.net
+example.org
+localhost
+invalid
+test
+
+# Common web font & static asset CDNs embedded in benign templates
+fonts.googleapis.com
+fonts.gstatic.com
+use.typekit.net
+cdn.jsdelivr.net
+cdnjs.cloudflare.com
+
+# Major social icon links frequently embedded in email footers
+facebook.com
+instagram.com
+linkedin.com
+twitter.com
+x.com
+youtube.com
+tiktok.com
+pinterest.com
+
+# App store badge links
+apple.com
+apps.apple.com
+itunes.apple.com
+play.google.com
