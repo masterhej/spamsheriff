@@ -1,0 +1,12 @@
+Received: from web01.smallbakery.org (web01.smallbakery.org [203.0.113.88])
+        by mx1.mycorp.example (Postfix) with ESMTPSA id COMP998877
+        for <user@mycorp.example>; Fri, 18 Dec 2026 18:10:00 +0000
+X-PHP-Originating-Script: 1004:wp-content/uploads/mailer.php
+Return-Path: <www-data@smallbakery.org>
+From: <www-data@smallbakery.org>
+To: user@mycorp.example
+Subject: Invoice 84920 Attached
+Date: Fri, 18 Dec 2026 18:09:55 +0000
+Message-ID: <comp-001@smallbakery.org>
+
+Visit https://phish-drop.badactor.xyz/invoice
