@@ -200,6 +200,9 @@ struct NetReactor::Impl {
     }
 
     void addTimerNow(TimerId id, std::chrono::milliseconds delay, Task task) {
+        if (cancelled_timers.erase(id) > 0U) {
+            return;
+        }
         Timer timer;
         timer.id = id;
         timer.due = std::chrono::steady_clock::now() + std::max<std::chrono::milliseconds>(delay, std::chrono::milliseconds(0));
@@ -210,7 +213,6 @@ struct NetReactor::Impl {
     }
 
     void cancelTimerNow(TimerId id) {
-        cancelled_timers.insert(id);
         for (auto it = timers.begin(); it != timers.end(); ++it) {
             if (it->second.id == id) {
                 timers.erase(it);
@@ -218,6 +220,8 @@ struct NetReactor::Impl {
                 return;
             }
         }
+        // Timer has not been inserted yet (queued via callAfter); suppress insertion.
+        cancelled_timers.insert(id);
     }
 
     int runDueTimers() {
