@@ -1,0 +1,65 @@
+Return-Path: <bounce@phish-mailer.example>
+From: Security Alert <security@phish-mailer.example>
+To: victim@example.org
+Subject: =?UTF-8?Q?Urgent_Action_=E2=82=AC100?= =?UTF-8?B?IFZlcmlmeQ==?=
+Date: Fri, 18 Dec 2026 12:30:00 -0500
+Message-ID: <smuggle-1@phish-mailer.example>
+List-Unsubscribe: <https://unsub.tracker-phish.example/optout?u=1>, <mailto:unsub@phish-mailer.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="OUTER-BOUNDARY-42"
+
+--OUTER-BOUNDARY-42
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html>
+<html xmlns=3D"http://www.w3.org/1999/xhtml">
+<head>
+  <base href=3D"https://base-target.evil.example/portal/">
+  <meta http-equiv=3D"refresh" content=3D"0; url=3Dhttps://meta-redir.evil.=
+example/step2">
+  <style>.bg { background: url("https://css-bg.evil.example/pixel.png"); }</style>
+</head>
+<body>
+  <img src=3D"cid:inline-logo@phish-mailer.example" />
+  <form action=3D"submit/login">
+    <a href=3D"data:text/html;base64,PGh0bWw+PGJvZHk+PGEgaHJlZj0iaHR0cHM6Ly9zbXVnZ2xlZC1sMS5ldmlsLmV4YW1wbGUvY2xhaW0iPkNsaWNrPC9hPjwvYm9keT48L2h0bWw+">Open Document</a>
+  </form>
+</body>
+</html>
+--OUTER-BOUNDARY-42
+Content-Type: text/html; charset="utf-8"
+Content-Disposition: attachment; filename="invoice.html"
+
+<html><body><a href="https://html-attach.evil.example/invoice/999">Download Invoice</a></body></html>
+--OUTER-BOUNDARY-42
+Content-Type: text/calendar; charset="utf-8"; method=REQUEST
+Content-Disposition: attachment; filename="invite.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+SUMMARY:Urgent Meeting
+URL:https://ics-folded.evil.examp
+ le/calendar/join?id=77
+LOCATION:https://ics-loc.evil.example/room
+END:VEVENT
+END:VCALENDAR
+--OUTER-BOUNDARY-42
+Content-Type: image/svg+xml; name="badge.svg"
+Content-Disposition: attachment; filename="badge.svg"
+
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <image href="data:image/png;base64,iVBORw0KGgo=" />
+  <a xlink:href="https://svg-click.evil.example/badge"><rect width="10" height="10"/></a>
+</svg>
+--OUTER-BOUNDARY-42
+Content-Type: message/rfc822
+
+From: inner@attached-msg.example
+To: victim@example.org
+Subject: Inner Attached Message
+Content-Type: text/plain; charset="utf-8"
+
+Check https://rfc822-inner.evil.example/nested/path right away.
+--OUTER-BOUNDARY-42--
