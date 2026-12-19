@@ -1,0 +1,1028 @@
+#include "core/paths.h"
+#include "core/psl.h"
+#include "core/sanitize.h"
+#include "net/cidr_trie.h"
+#include "net/dns_ares.h"
+#include "net/reactor.h"
+#include "net/whodis_client.h"
+#include "store/db.h"
+
+#include <nuski/core/json.h>
+
+#include <arpa/inet.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cctype>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <iterator>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+namespace {
+
+using namespace std::chrono_literals;
+
+int g_failures = 0;
+
+void checkImpl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) checkImpl(static_cast<bool>(expr), #expr, __LINE__)
+
+struct TempDir {
+    std::filesystem::path path;
+
+    explicit TempDir(const std::string& tag) {
+        static std::atomic<uint64_t> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("spamkiller_net_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+template <typename Pred>
+bool waitFor(Pred&& pred, std::chrono::milliseconds timeout = 5s) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return pred();
+}
+
+size_t countOpenFds() {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* prior = std::getenv(name)) {
+            had_value_ = true;
+            old_value_ = prior;
+        }
+        if (value != nullptr) {
+            ::setenv(name, value, 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_value_) {
+            ::setenv(name_.c_str(), old_value_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+private:
+    std::string name_;
+    std::string old_value_;
+    bool had_value_ = false;
+};
+
+uint16_t readBe16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
+}
+
+void appendBe16(std::vector<uint8_t>& out, uint16_t value) {
+    out.push_back(static_cast<uint8_t>(value >> 8U));
+    out.push_back(static_cast<uint8_t>(value & 0xffU));
+}
+
+void appendBe32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value >> 24U));
+    out.push_back(static_cast<uint8_t>((value >> 16U) & 0xffU));
+    out.push_back(static_cast<uint8_t>((value >> 8U) & 0xffU));
+    out.push_back(static_cast<uint8_t>(value & 0xffU));
+}
+
+void appendDnsName(std::vector<uint8_t>& out, const std::string& name) {
+    if (name.empty() || name == ".") {
+        out.push_back(0);
+        return;
+    }
+    size_t start = 0;
+    while (start < name.size()) {
+        const size_t dot = name.find('.', start);
+        const size_t end = dot == std::string::npos ? name.size() : dot;
+        const size_t len = end - start;
+        if (len == 0 || len > 63) {
+            out.clear();
+            out.push_back(0);
+            return;
+        }
+        out.push_back(static_cast<uint8_t>(len));
+        for (size_t i = start; i < end; ++i) {
+            out.push_back(static_cast<uint8_t>(name[i]));
+        }
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    out.push_back(0);
+}
+
+struct FakeDnsAnswer {
+    uint16_t type = 1;
+    std::string value;
+    uint32_t ttl = 30;
+    uint16_t priority = 0;
+};
+
+class FakeDnsServer {
+public:
+    FakeDnsServer() {
+        udp_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        tcp_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (udp_fd_ < 0 || tcp_fd_ < 0) {
+            throw std::runtime_error("failed to create fake DNS sockets");
+        }
+        int one = 1;
+        (void)::setsockopt(tcp_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(udp_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            throw std::runtime_error("failed to bind fake UDP DNS socket");
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            throw std::runtime_error("failed to inspect fake DNS socket");
+        }
+        port_ = ntohs(addr.sin_port);
+        addr.sin_port = htons(port_);
+        if (::bind(tcp_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(tcp_fd_, 16) != 0) {
+            throw std::runtime_error("failed to bind/listen fake TCP DNS socket");
+        }
+
+        udp_thread_ = std::thread([this]() { udpLoop(); });
+        tcp_thread_ = std::thread([this]() { tcpLoop(); });
+    }
+
+    ~FakeDnsServer() {
+        stopping_.store(true, std::memory_order_release);
+        if (udp_fd_ >= 0) {
+            (void)::shutdown(udp_fd_, SHUT_RDWR);
+            ::close(udp_fd_);
+            udp_fd_ = -1;
+        }
+        if (tcp_fd_ >= 0) {
+            (void)::shutdown(tcp_fd_, SHUT_RDWR);
+            ::close(tcp_fd_);
+            tcp_fd_ = -1;
+        }
+        if (udp_thread_.joinable()) {
+            udp_thread_.join();
+        }
+        if (tcp_thread_.joinable()) {
+            tcp_thread_.join();
+        }
+    }
+
+    [[nodiscard]] uint16_t port() const noexcept { return port_; }
+
+    void addAnswer(std::string name, uint16_t type, std::string value, uint32_t ttl = 30, uint16_t priority = 0) {
+        if (!name.empty() && name.back() == '.') {
+            name.pop_back();
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        FakeDnsAnswer answer;
+        answer.type = type;
+        answer.value = std::move(value);
+        answer.ttl = ttl;
+        answer.priority = priority;
+        answers_[spamkiller::core::toLowerAscii(name)].push_back(std::move(answer));
+    }
+
+    [[nodiscard]] int queryCount(const std::string& key) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = query_counts_.find(key);
+        return it == query_counts_.end() ? 0 : it->second;
+    }
+
+    [[nodiscard]] int observedEdnsPayload() const {
+        return observed_edns_payload_.load(std::memory_order_acquire);
+    }
+
+private:
+    static bool parseQuestionName(const std::vector<uint8_t>& packet, size_t& offset, std::string& name) {
+        name.clear();
+        for (;;) {
+            if (offset >= packet.size()) {
+                return false;
+            }
+            const uint8_t len = packet[offset++];
+            if (len == 0) {
+                return true;
+            }
+            if ((len & 0xc0U) != 0 || len > 63U || offset + len > packet.size()) {
+                return false;
+            }
+            if (!name.empty()) {
+                name.push_back('.');
+            }
+            for (uint8_t i = 0; i < len; ++i) {
+                name.push_back(static_cast<char>(std::tolower(packet[offset + i])));
+            }
+            offset += len;
+            if (name.size() > 253U) {
+                return false;
+            }
+        }
+    }
+
+    std::vector<uint8_t> buildResponse(const std::vector<uint8_t>& query, bool tcp) {
+        std::vector<uint8_t> empty;
+        if (query.size() < 12U) {
+            return empty;
+        }
+        size_t offset = 12;
+        std::string qname;
+        if (!parseQuestionName(query, offset, qname) || offset + 4U > query.size()) {
+            return empty;
+        }
+        const size_t question_end = offset + 4U;
+        const uint16_t qtype = readBe16(query.data() + offset);
+        const uint16_t qclass = readBe16(query.data() + offset + 2U);
+        const uint16_t arcount = readBe16(query.data() + 10U);
+        if (qclass != 1U) {
+            return empty;
+        }
+
+        if (arcount > 0U && question_end + 11U <= query.size()) {
+            size_t pos = question_end;
+            if (query[pos] == 0U) {
+                ++pos;
+                const uint16_t type = readBe16(query.data() + pos);
+                const uint16_t udp_size = readBe16(query.data() + pos + 2U);
+                if (type == 41U) {
+                    observed_edns_payload_.store(udp_size, std::memory_order_release);
+                }
+            }
+        }
+
+        const std::string count_key = qname + "/" + std::to_string(qtype);
+        std::vector<FakeDnsAnswer> answers;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++query_counts_[count_key];
+            const auto it = answers_.find(qname);
+            if (it != answers_.end()) {
+                for (const auto& answer : it->second) {
+                    if (answer.type == qtype) {
+                        answers.push_back(answer);
+                    }
+                }
+            }
+        }
+
+        std::vector<uint8_t> response;
+        response.reserve(512U + answers.size() * 64U);
+        response.insert(response.end(), query.begin(), query.begin() + 12);
+        response[2] = static_cast<uint8_t>(0x80U | (query[2] & 0x01U));
+        response[3] = static_cast<uint8_t>(0x80U | (answers.empty() ? 3U : 0U));
+        response[6] = 0;
+        response[7] = 0;
+        response[10] = 0;
+        response[11] = 0;
+        response.insert(response.end(), query.begin() + 12, query.begin() + static_cast<long>(question_end));
+
+        std::vector<uint8_t> answer_bytes;
+        for (const auto& answer : answers) {
+            answer_bytes.push_back(0xc0);
+            answer_bytes.push_back(0x0c);
+            appendBe16(answer_bytes, answer.type);
+            appendBe16(answer_bytes, 1);
+            appendBe32(answer_bytes, answer.ttl);
+            std::vector<uint8_t> rdata;
+            if (answer.type == 1U) {
+                in_addr addr{};
+                if (::inet_pton(AF_INET, answer.value.c_str(), &addr) == 1) {
+                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&addr);
+                    rdata.insert(rdata.end(), bytes, bytes + 4U);
+                }
+            } else if (answer.type == 28U) {
+                in6_addr addr{};
+                if (::inet_pton(AF_INET6, answer.value.c_str(), &addr) == 1) {
+                    rdata.insert(rdata.end(), addr.s6_addr, addr.s6_addr + 16U);
+                }
+            } else if (answer.type == 16U) {
+                size_t pos = 0;
+                while (pos < answer.value.size()) {
+                    const size_t len = std::min<size_t>(255U, answer.value.size() - pos);
+                    rdata.push_back(static_cast<uint8_t>(len));
+                    for (size_t i = 0; i < len; ++i) {
+                        rdata.push_back(static_cast<uint8_t>(answer.value[pos + i]));
+                    }
+                    pos += len;
+                }
+            } else if (answer.type == 15U) {
+                appendBe16(rdata, answer.priority);
+                appendDnsName(rdata, answer.value);
+            } else if (answer.type == 2U || answer.type == 5U || answer.type == 12U) {
+                appendDnsName(rdata, answer.value);
+            }
+            appendBe16(answer_bytes, static_cast<uint16_t>(rdata.size()));
+            answer_bytes.insert(answer_bytes.end(), rdata.begin(), rdata.end());
+        }
+
+        const bool truncate = !tcp && !answer_bytes.empty() && response.size() + answer_bytes.size() > 512U;
+        if (truncate) {
+            response[2] = static_cast<uint8_t>(response[2] | 0x02U);
+            response[7] = 0;
+            return response;
+        }
+
+        response[7] = static_cast<uint8_t>(answers.size());
+        response.insert(response.end(), answer_bytes.begin(), answer_bytes.end());
+        return response;
+    }
+
+    void udpLoop() {
+        while (!stopping_.load(std::memory_order_acquire)) {
+            uint8_t buf[4096];
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            const ssize_t n = ::recvfrom(udp_fd_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (n <= 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            const std::vector<uint8_t> query(buf, buf + n);
+            const auto response = buildResponse(query, false);
+            if (!response.empty()) {
+                (void)::sendto(udp_fd_, response.data(), response.size(), 0, reinterpret_cast<sockaddr*>(&peer), peer_len);
+            }
+        }
+    }
+
+    static bool readExact(int fd, uint8_t* out, size_t len) {
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::recv(fd, out + done, len - done, 0);
+            if (n <= 0) {
+                return false;
+            }
+            done += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void tcpLoop() {
+        while (!stopping_.load(std::memory_order_acquire)) {
+            const int client = ::accept4(tcp_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+            if (client < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            for (;;) {
+                uint8_t lenbuf[2] = {};
+                if (!readExact(client, lenbuf, sizeof(lenbuf))) {
+                    break;
+                }
+                const uint16_t len = readBe16(lenbuf);
+                if (len == 0U || len > 8192U) {
+                    break;
+                }
+                std::vector<uint8_t> query(len);
+                if (!readExact(client, query.data(), query.size())) {
+                    break;
+                }
+                const auto response = buildResponse(query, true);
+                if (response.empty()) {
+                    continue;
+                }
+                uint8_t outlen[2] = {
+                    static_cast<uint8_t>(response.size() >> 8U),
+                    static_cast<uint8_t>(response.size() & 0xffU),
+                };
+                (void)::send(client, outlen, sizeof(outlen), MSG_NOSIGNAL);
+                (void)::send(client, response.data(), response.size(), MSG_NOSIGNAL);
+            }
+            ::close(client);
+        }
+    }
+
+    int udp_fd_ = -1;
+    int tcp_fd_ = -1;
+    uint16_t port_ = 0;
+    std::atomic<bool> stopping_{false};
+    std::thread udp_thread_;
+    std::thread tcp_thread_;
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, std::vector<FakeDnsAnswer>> answers_;
+    std::unordered_map<std::string, int> query_counts_;
+    std::atomic<int> observed_edns_payload_{0};
+};
+
+void testReactor() {
+    spamkiller::core::initProcessRuntime();
+    const size_t fds_before = countOpenFds();
+    {
+        spamkiller::net::NetReactor reactor;
+        CHECK(reactor.isRunning());
+
+        int pipe_fds[2] = {-1, -1};
+        CHECK(::pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) == 0);
+        std::atomic<int> callbacks{0};
+        std::atomic<bool> on_reactor{false};
+        std::atomic<bool> timer_fired{false};
+
+        uint64_t watch = 0;
+        watch = reactor.addWatch(pipe_fds[0], spamkiller::net::NetReactor::kEventRead,
+            [&](int fd, short) {
+                on_reactor = reactor.isReactorThread();
+                uint8_t byte = 0;
+                CHECK(::read(fd, &byte, 1) == 1);
+                ++callbacks;
+                // Deliberately mutate watches and post reentrantly inside the callback.
+                reactor.updateWatch(watch, 0);
+                reactor.removeWatch(watch);
+                (void)reactor.callAfter(5ms, [&]() { timer_fired = true; });
+            });
+        CHECK(watch != 0U);
+        CHECK(::write(pipe_fds[1], "x", 1) == 1);
+        CHECK(waitFor([&]() { return callbacks.load() == 1; }));
+        CHECK(on_reactor.load());
+        CHECK(waitFor([&]() { return timer_fired.load(); }));
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+    }
+    CHECK(countOpenFds() == fds_before);
+}
+
+void testCidrTrie() {
+    using spamkiller::core::CidrBlockType;
+    using spamkiller::net::CidrTrie;
+
+    TempDir temp("cidr");
+    spamkiller::store::Store store;
+    std::string err;
+    CHECK(store.open(temp.path, &err));
+
+    CidrTrie trie(&store);
+    CHECK(trie.insertAuthoritativeBlock(
+        "203.0.113.77/24", CidrBlockType::Assigned, 64501, "arin", "Assigned Org", {"abuse@example.test"}, 100, 200));
+    auto exact = trie.lookup("203.0.113.99");
+    CHECK(exact.has_value());
+    CHECK(exact && exact->prefix_len == 24U);
+    CHECK(exact && exact->prefix_bytes == std::vector<uint8_t>({203, 0, 113, 0}));
+
+    // Allocated parent /22 is narrowed to the target-containing /24.
+    CHECK(trie.insertAuthoritativeBlock(
+        "198.51.100.0/22", CidrBlockType::Allocated, 64502, "ripencc", "Parent Org", {"parent@example.test"}, 100, 200, "198.51.100.77"));
+    auto clamped = trie.lookup("198.51.100.77");
+    CHECK(clamped.has_value());
+    CHECK(clamped && clamped->prefix_len == 24U);
+    CHECK(clamped && clamped->prefix_bytes == std::vector<uint8_t>({198, 51, 100, 0}));
+    CHECK(!trie.lookup("198.51.101.77").has_value());
+
+    // More specific assigned blocks win longest-prefix-match.
+    CHECK(trie.insertAuthoritativeBlock(
+        "198.51.100.128/25", CidrBlockType::Assigned, 64503, "ripencc", "Customer", {"customer@example.test"}, 100, 200));
+    auto lpm = trie.lookup("198.51.100.200");
+    CHECK(lpm.has_value());
+    CHECK(lpm && lpm->prefix_len == 25U);
+    CHECK(lpm && lpm->org_name == "Customer");
+
+    // IPv6 allocated parent /32 clamps to a target-containing /48.
+    CHECK(trie.insertAuthoritativeBlock(
+        "2001:db8::/32", CidrBlockType::Lir, 64504, "apnic", "V6 Parent", {"v6@example.test"}, 100, 200, "2001:db8:abcd::99"));
+    auto v6 = trie.lookup("2001:db8:abcd::99");
+    CHECK(v6.has_value());
+    CHECK(v6 && v6->prefix_len == 48U);
+    CHECK(!trie.lookup("2001:db8:ffff::1").has_value());
+
+    // RWhois referrals follow the same clamping rule; unknown/non-authoritative types are rejected.
+    CHECK(trie.insertAuthoritativeBlock(
+        "192.0.2.0/24", CidrBlockType::RwhoisReferred, 0, "arin", "RWhois", {}, 1, 1));
+    CHECK(!trie.insertAuthoritativeBlock(
+        "192.0.2.0/24", CidrBlockType::Unknown, 0, "cymru", "Not authoritative", {}, 1, 1));
+
+    // Write-through synchronization with cache.db uses zero-masked host bits.
+    const auto stored = store.getCidrCache({198, 51, 100, 255}, 24);
+    CHECK(stored.has_value());
+    CHECK(stored && stored->prefix_bytes == std::vector<uint8_t>({198, 51, 100, 0}));
+
+    CidrTrie hydrated;
+    CHECK(hydrated.loadFromStore(store, &err));
+    CHECK(hydrated.lookup("203.0.113.10").has_value());
+    CHECK(hydrated.lookup("2001:db8:abcd::99").has_value());
+    store.close();
+}
+
+void testDnsStaticsAndCanary() {
+    using spamkiller::core::DnsblStatus;
+    using spamkiller::net::DnsAresClient;
+
+    CHECK(DnsAresClient::classifyDnsblAnswers("zen.spamhaus.org", {"127.0.0.2"}) == DnsblStatus::Listed);
+    CHECK(DnsAresClient::classifyDnsblAnswers("zen.spamhaus.org", {"127.0.0.2", "127.255.255.254"}) == DnsblStatus::RefusedError);
+    CHECK(DnsAresClient::classifyDnsblAnswers("multi.uribl.com", {"127.0.0.2"}) == DnsblStatus::Listed);
+    CHECK(DnsAresClient::classifyDnsblAnswers("multi.uribl.com", {"127.0.0.1"}) == DnsblStatus::RefusedError);
+    CHECK(DnsAresClient::classifyDnsblAnswers("multi.uribl.com", {"192.0.2.1"}) == DnsblStatus::NotListed);
+
+    const auto asn = DnsAresClient::parseCymruAsnTxt("15169 | 8.8.8.0/24 | US | arin | 2023-01-01");
+    CHECK(asn.has_value() && *asn == 15169U);
+    CHECK(!DnsAresClient::parseCymruAsnTxt("not an asn").has_value());
+
+    spamkiller::core::DnsResponse mx;
+    spamkiller::core::DnsRecord rec;
+    rec.type = spamkiller::core::DnsRecordType::MX;
+    rec.priority = 0;
+    rec.value = ".";
+    mx.records.push_back(rec);
+    CHECK(DnsAresClient::isNullMx(mx));
+    mx.records[0].value = "mail.example.test";
+    CHECK(!DnsAresClient::isNullMx(mx));
+
+    CHECK(DnsAresClient::reverseIpv4ForDns("192.0.2.1") == "1.2.0.192");
+    CHECK(DnsAresClient::reverseIpv6ForDns("2001:db8::1") ==
+          "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2");
+    CHECK(DnsAresClient::buildCymruQueryName("192.0.2.1") == "1.2.0.192.origin.asn.cymru.com");
+    CHECK(DnsAresClient::buildDnsblQueryName("zen.spamhaus.org", "192.0.2.1") == "1.2.0.192.zen.spamhaus.org");
+
+    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    CHECK(psl_path.has_value());
+    spamkiller::core::PslLookup psl;
+    CHECK(psl_path && psl.loadFromFile(*psl_path));
+
+    spamkiller::net::NetReactor reactor;
+    spamkiller::net::DnsAresOptions opts;
+    opts.servers = {"127.0.0.1:9"};
+    opts.psl = &psl;
+    spamkiller::net::DnsAresClient dns(reactor, opts);
+    CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
+    CHECK(dns.ednsPayloadSizeForTest() >= 1232);
+    CHECK(dns.tcpFallbackEnabledForTest());
+    CHECK(dns.noSearchEnabledForTest());
+
+    auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto future = promise->get_future();
+    dns.resolve("averylongrandomtoken1234567890abcdef.example.com", spamkiller::core::DnsRecordType::A,
+        spamkiller::core::OpSecMode::Passive,
+        [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+    CHECK(future.wait_for(2s) == std::future_status::ready);
+    if (future.wait_for(0s) == std::future_status::ready) {
+        CHECK(future.get().status == spamkiller::core::DnsStatus::SkippedCanaryRisk);
+    }
+}
+
+void testDnsAresOfflineServer() {
+    FakeDnsServer server;
+    server.addAnswer("www.example.test", 1, "192.0.2.10", 30);
+    server.addAnswer("nullmx.example.test", 15, ".", 30, 0);
+    server.addAnswer("8.8.8.8.origin.asn.cymru.com", 16, "15169 | 8.8.8.0/24 | US | arin | 2023-01-01", 30);
+    server.addAnswer("1.2.0.192.zen.spamhaus.org", 1, "127.255.255.254", 30);
+    server.addAnswer("large.example.test", 16, std::string(900, 'x'), 30);
+
+    TempDir temp("dnscache");
+    spamkiller::store::Store store;
+    std::string err;
+    CHECK(store.open(temp.path, &err));
+
+    spamkiller::net::NetReactor reactor;
+    spamkiller::net::DnsAresOptions opts;
+    opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
+    opts.timeout_ms = 500;
+    opts.tries = 1;
+    opts.store = &store;
+    spamkiller::net::DnsAresClient dns(reactor, opts);
+    CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
+
+    auto wait_response = [&](const std::string& name, spamkiller::core::DnsRecordType type) {
+        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        auto future = promise->get_future();
+        dns.resolve(name, type, spamkiller::core::OpSecMode::Active,
+            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+        if (future.wait_for(4s) != std::future_status::ready) {
+            return spamkiller::core::DnsResponse{};
+        }
+        return future.get();
+    };
+
+    // Duplicate in-flight requests are coalesced into one wire query.
+    auto p1 = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto p2 = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto f1 = p1->get_future();
+    auto f2 = p2->get_future();
+    dns.resolve("www.example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Active,
+        [p1](spamkiller::core::DnsResponse r) { p1->set_value(std::move(r)); });
+    dns.resolve("www.example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Active,
+        [p2](spamkiller::core::DnsResponse r) { p2->set_value(std::move(r)); });
+    CHECK(f1.wait_for(4s) == std::future_status::ready);
+    CHECK(f2.wait_for(4s) == std::future_status::ready);
+    if (f1.wait_for(0s) == std::future_status::ready) {
+        const auto r = f1.get();
+        CHECK(r.status == spamkiller::core::DnsStatus::Ok);
+        CHECK(!r.records.empty() && r.records[0].value == "192.0.2.10");
+    }
+    CHECK(server.queryCount("www.example.test/1") == 1);
+
+    // Positive cache hit: no second wire query.
+    const auto cached = wait_response("www.example.test", spamkiller::core::DnsRecordType::A);
+    CHECK(cached.status == spamkiller::core::DnsStatus::Ok);
+    CHECK(server.queryCount("www.example.test/1") == 1);
+    CHECK(server.observedEdnsPayload() >= 1232);
+
+    // RFC 7505 Null MX is parsed from the actual c-ares path.
+    const auto mx = wait_response("nullmx.example.test", spamkiller::core::DnsRecordType::MX);
+    CHECK(spamkiller::net::DnsAresClient::isNullMx(mx));
+
+    // Team Cymru TXT is parsed from the actual TXT response.
+    auto asn_promise = std::make_shared<std::promise<std::optional<uint32_t>>>();
+    auto asn_future = asn_promise->get_future();
+    dns.queryBgpAsn("8.8.8.8", spamkiller::core::OpSecMode::Active,
+        [asn_promise](std::optional<uint32_t> asn, spamkiller::core::DnsResponse) { asn_promise->set_value(asn); });
+    CHECK(asn_future.wait_for(4s) == std::future_status::ready);
+    if (asn_future.wait_for(0s) == std::future_status::ready) {
+        const auto asn = asn_future.get();
+        CHECK(asn.has_value() && *asn == 15169U);
+    }
+
+    // Spamhaus refusal code is never classified as a listing.
+    auto bl_promise = std::make_shared<std::promise<spamkiller::core::DnsblResult>>();
+    auto bl_future = bl_promise->get_future();
+    dns.queryDnsbl("zen.spamhaus.org", "192.0.2.1", spamkiller::core::OpSecMode::Active,
+        [bl_promise](spamkiller::core::DnsblResult r) { bl_promise->set_value(std::move(r)); });
+    CHECK(bl_future.wait_for(4s) == std::future_status::ready);
+    if (bl_future.wait_for(0s) == std::future_status::ready) {
+        CHECK(bl_future.get().status == spamkiller::core::DnsblStatus::RefusedError);
+    }
+
+    // Oversized TXT truncates on UDP and succeeds through automatic TCP fallback.
+    const auto large = wait_response("large.example.test", spamkiller::core::DnsRecordType::TXT);
+    CHECK(large.status == spamkiller::core::DnsStatus::Ok);
+    bool found_large = false;
+    for (const auto& record : large.records) {
+        if (record.type == spamkiller::core::DnsRecordType::TXT && record.value.size() == 900U) {
+            found_large = true;
+        }
+    }
+    CHECK(found_large);
+    store.close();
+}
+
+spamkiller::net::WhodisClientOptions mockOptions(const std::filesystem::path& state_dir = {}) {
+    spamkiller::net::WhodisClientOptions options;
+    options.engine_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
+    options.cli_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
+    options.max_frame_bytes = 1024U * 1024U;
+    options.hello_timeout = 2s;
+    options.timeout_ms = 3000;
+    (void)state_dir;
+    return options;
+}
+
+using BatchPromise = std::promise<std::vector<spamkiller::core::WhodisResult>>;
+
+std::shared_ptr<BatchPromise> makeBatchPromise() {
+    return std::make_shared<BatchPromise>();
+}
+
+void testWhodisBatchingFragmentationAndExtraction() {
+    TempDir temp("whodis_batch");
+    const auto log_path = temp.path / "mock.log";
+    ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", "1");
+    ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", "1");
+    ScopedEnv stderr_noise("MOCK_WHODIS_STDERR", "1");
+    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", log_path.c_str());
+    ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.04");
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    spamkiller::net::CidrTrie trie;
+    options.cidr_trie = &trie;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+    CHECK(client.transportStateForTest() == spamkiller::net::WhodisTransportState::EngineReady);
+
+    std::vector<std::string> targets;
+    for (int i = 0; i < 200; ++i) {
+        targets.push_back("target" + std::to_string(i) + ".test");
+    }
+    targets[0] = "198.51.100.77";
+
+    auto promise = makeBatchPromise();
+    auto future = promise->get_future();
+    std::atomic<size_t> max_active{0};
+    std::atomic<bool> done{false};
+    std::thread monitor([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+            max_active.store(std::max(max_active.load(), client.activeRunCountForTest()), std::memory_order_release);
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    client.lookupRegistration(targets, spamkiller::core::OpSecMode::Passive,
+        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    CHECK(future.wait_for(12s) == std::future_status::ready);
+    done.store(true, std::memory_order_release);
+    monitor.join();
+    if (future.wait_for(0s) != std::future_status::ready) {
+        return;
+    }
+    const auto results = future.get();
+    CHECK(results.size() == 200U);
+    CHECK(std::all_of(results.begin(), results.end(), [](const auto& r) { return r.ok; }));
+    CHECK(max_active.load() <= 4U);
+    CHECK(max_active.load() > 0U);
+
+    const auto& first = results[0];
+    CHECK(first.target == "198.51.100.77");
+    CHECK(first.cidr == "198.51.100.0/22");
+    CHECK(first.block_type == spamkiller::core::CidrBlockType::Allocated);
+    CHECK(first.asn == 64500U);
+    CHECK(std::find(first.abuse_emails.begin(), first.abuse_emails.end(), "abuse@example-operator.test") != first.abuse_emails.end());
+    CHECK(std::find(first.abuse_emails.begin(), first.abuse_emails.end(), "raw-abuse@example-operator.test") != first.abuse_emails.end());
+    CHECK(std::find(first.abuse_emails.begin(), first.abuse_emails.end(), "fallback-abuse@example-operator.test") != first.abuse_emails.end());
+
+    const auto trie_hit = trie.lookup("198.51.100.77");
+    CHECK(trie_hit.has_value());
+    CHECK(trie_hit && trie_hit->prefix_len == 24U);
+    CHECK(!client.stderrTailForTest().empty());
+
+    std::ifstream log_file(log_path);
+    std::string line;
+    size_t started = 0;
+    bool target_count_ok = true;
+    while (std::getline(log_file, line)) {
+        const auto parsed = nuski::core::JsonValue::parse(line);
+        if (!parsed) {
+            continue;
+        }
+        const auto* object = parsed->getIf<nuski::core::JsonValue::Object>();
+        if (object == nullptr) {
+            continue;
+        }
+        const auto event = object->find("event");
+        const auto count = object->find("target_count");
+        if (event != object->end() && count != object->end()) {
+            if (const auto* event_text = event->second.getIf<std::string>();
+                event_text != nullptr && *event_text == "start") {
+                if (const auto* n = count->second.getIf<int64_t>()) {
+                    ++started;
+                    target_count_ok = target_count_ok && *n > 0 && *n <= 64;
+                }
+            }
+        }
+    }
+    CHECK(started == 4U);
+    CHECK(target_count_ok);
+}
+
+void testWhodisOversizePassiveAndCancel() {
+    TempDir temp("whodis_protocol_edges");
+    ScopedEnv oversized("MOCK_WHODIS_OVERSIZED", "1");
+    ScopedEnv padding("MOCK_WHODIS_OVERSIZE_BYTES", "5000");
+    ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", nullptr);
+    ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
+    ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.02");
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.max_frame_bytes = 4096;
+    options.enable_cli_fallback = false;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+
+    auto promise = makeBatchPromise();
+    auto future = promise->get_future();
+    client.lookupRegistration({"oversized.test"}, spamkiller::core::OpSecMode::Passive,
+        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    CHECK(future.wait_for(8s) == std::future_status::ready);
+    if (future.wait_for(0s) == std::future_status::ready) {
+        const auto results = future.get();
+        CHECK(results.size() == 1U);
+        CHECK(!results[0].ok);
+    }
+    CHECK(waitFor([&]() { return client.engineRestartCountForTest() == 1U; }, 3s));
+
+    // Passive mode rejects active network-probing operations without sending them.
+    for (const char* operation : {"diagnose", "investigate"}) {
+        auto p = makeBatchPromise();
+        auto f = p->get_future();
+        const auto handle = client.runOperation(operation, {"example.test"}, spamkiller::core::OpSecMode::Passive,
+            [p](std::vector<spamkiller::core::WhodisResult> results) { p->set_value(std::move(results)); });
+        CHECK(handle != 0U);
+        CHECK(f.wait_for(2s) == std::future_status::ready);
+        if (f.wait_for(0s) == std::future_status::ready) {
+            const auto results = f.get();
+            CHECK(results.size() == 1U);
+            CHECK(!results[0].ok);
+            CHECK(results[0].error.find("passive") != std::string::npos);
+        }
+    }
+}
+
+void testWhodisCancelAndCrashRestart() {
+    TempDir temp("whodis_crash");
+    const auto log_path = temp.path / "mock-cancel.log";
+    ScopedEnv oversized("MOCK_WHODIS_OVERSIZED", nullptr);
+    ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", nullptr);
+    ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
+    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", log_path.c_str());
+    ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.20");
+    const auto state_path = temp.path / "crash-state.txt";
+    ScopedEnv state_env("MOCK_WHODIS_STATE_FILE", state_path.c_str());
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.enable_cli_fallback = false;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+
+    auto cancel_promise = makeBatchPromise();
+    auto cancel_future = cancel_promise->get_future();
+    const auto handle = client.lookupRegistration({"cancel-target.test"}, spamkiller::core::OpSecMode::Passive,
+        [cancel_promise](std::vector<spamkiller::core::WhodisResult> results) { cancel_promise->set_value(std::move(results)); });
+    CHECK(waitFor([&]() { return client.activeRunCountForTest() > 0U; }, 2s));
+    client.cancelRun(handle);
+    CHECK(cancel_future.wait_for(4s) == std::future_status::ready);
+    if (cancel_future.wait_for(0s) == std::future_status::ready) {
+        const auto results = cancel_future.get();
+        CHECK(results.size() == 1U);
+        CHECK(!results[0].ok);
+    }
+    CHECK(waitFor([&]() {
+        std::ifstream ifs(log_path);
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        return content.find("\"event\":\"cancel\"") != std::string::npos;
+    }, 2s));
+
+    // A mid-request crash is retried exactly once through a new generation. The
+    // mock's state file makes only the first engine instance crash.
+    auto crash_promise = makeBatchPromise();
+    auto crash_future = crash_promise->get_future();
+    const auto generation_before = client.generationForTest();
+    client.lookupRegistration({"crash-once.test"}, spamkiller::core::OpSecMode::Passive,
+        [crash_promise](std::vector<spamkiller::core::WhodisResult> results) { crash_promise->set_value(std::move(results)); });
+    CHECK(crash_future.wait_for(10s) == std::future_status::ready);
+    if (crash_future.wait_for(0s) == std::future_status::ready) {
+        const auto results = crash_future.get();
+        CHECK(results.size() == 1U);
+        CHECK(results[0].ok);
+    }
+    CHECK(client.engineRestartCountForTest() == 1U);
+    CHECK(client.engineSpawnCountForTest() >= 2U);
+    CHECK(client.generationForTest() > generation_before);
+}
+
+void testWhodisCliFallback() {
+    TempDir temp("whodis_cli");
+    ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", nullptr);
+    ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
+    ScopedEnv oversized("MOCK_WHODIS_OVERSIZED", nullptr);
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_path = temp.path / "missing-whodis-engine";
+    options.cli_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.transportStateForTest() == spamkiller::net::WhodisTransportState::CliFallback; }, 5s));
+    CHECK(client.isAvailable());
+
+    auto promise = makeBatchPromise();
+    auto future = promise->get_future();
+    client.lookupRegistration({"assigned.test"}, spamkiller::core::OpSecMode::Passive,
+        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    CHECK(future.wait_for(5s) == std::future_status::ready);
+    if (future.wait_for(0s) == std::future_status::ready) {
+        const auto results = future.get();
+        CHECK(results.size() == 1U);
+        CHECK(results[0].ok);
+        CHECK(std::find(results[0].abuse_emails.begin(), results[0].abuse_emails.end(), "abuse@example-operator.test") != results[0].abuse_emails.end());
+    }
+    CHECK(client.engineRestartCountForTest() == 1U);
+    CHECK(client.cliSpawnCountForTest() >= 1U);
+
+    const auto cli_before = client.cliSpawnCountForTest();
+    auto bad_promise = makeBatchPromise();
+    auto bad_future = bad_promise->get_future();
+    client.lookupRegistration({"-leading-option"}, spamkiller::core::OpSecMode::Passive,
+        [bad_promise](std::vector<spamkiller::core::WhodisResult> results) { bad_promise->set_value(std::move(results)); });
+    CHECK(bad_future.wait_for(2s) == std::future_status::ready);
+    if (bad_future.wait_for(0s) == std::future_status::ready) {
+        const auto results = bad_future.get();
+        CHECK(results.size() == 1U);
+        CHECK(!results[0].ok);
+        CHECK(results[0].error.find("beginning with '-'") != std::string::npos);
+    }
+    CHECK(client.cliSpawnCountForTest() == cli_before);
+}
+
+void testReviewRegressions() {
+    // 1. Reordered batch items must match by input name, never corrupting CidrTrie.
+    {
+        ScopedEnv rev("MOCK_WHODIS_REVERSE_TARGETS", "1");
+        ScopedEnv frag("MOCK_WHODIS_FRAGMENT", nullptr);
+        ScopedEnv ooo("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
+        ScopedEnv ov("MOCK_WHODIS_OVERSIZED", nullptr);
+        spamkiller::net::NetReactor reactor;
+        spamkiller::net::CidrTrie trie;
+        auto options = mockOptions();
+        options.cidr_trie = &trie;
+        spamkiller::net::WhodisClient client(reactor, options);
+        CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+
+        auto p = makeBatchPromise();
+        auto f = p->get_future();
+        client.lookupRegistration({"198.51.100.77", "example.test"}, spamkiller::core::OpSecMode::Passive,
+            [p](std::vector<spamkiller::core::WhodisResult> results) { p->set_value(std::move(results)); });
+        CHECK(f.wait_for(5s) == std::future_status::ready);
+        if (f.wait_for(0s) == std::future_status::ready) {
+            const auto results = f.get();
+            CHECK(results.size() == 2U);
+            CHECK(results[0].target == "198.51.100.77");
+            CHECK(results[0].cidr == "198.51.100.0/22");
+            CHECK(results[1].target == "example.test");
+            CHECK(results[1].cidr.empty());
+        }
+    }
+
+    // 2. Unusable c-ares channel must immediately invoke callbacks with ServFail (never hang).
+    {
+        spamkiller::net::NetReactor reactor;
+        spamkiller::net::DnsAresOptions dns_opts;
+        dns_opts.servers = {"not-a-valid-ip-address:::"};
+        spamkiller::net::DnsAresClient dns(reactor, dns_opts);
+        auto p = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        auto f = p->get_future();
+        dns.resolve("example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Passive,
+            [p](spamkiller::core::DnsResponse resp) { p->set_value(std::move(resp)); });
+        CHECK(f.wait_for(3s) == std::future_status::ready);
+        if (f.wait_for(0s) == std::future_status::ready) {
+            const auto resp = f.get();
+            CHECK(resp.status == spamkiller::core::DnsStatus::ServFail);
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    testReactor();
+    testCidrTrie();
+    testDnsStaticsAndCanary();
+    testDnsAresOfflineServer();
+    testWhodisBatchingFragmentationAndExtraction();
+    testWhodisOversizePassiveAndCancel();
+    testWhodisCancelAndCrashRestart();
+    testWhodisCliFallback();
+    testReviewRegressions();
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " test assertion(s) failed\n";
+        return 1;
+    }
+    std::cout << "test_net_whodis: all tests passed\n";
+    return 0;
+}

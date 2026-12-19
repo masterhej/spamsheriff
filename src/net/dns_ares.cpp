@@ -1,0 +1,1070 @@
+#include "net/dns_ares.h"
+
+#include "core/sanitize.h"
+#include "net/cidr_trie.h"
+
+#include <ares.h>
+#include <nuski/core/json.h>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cctype>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+namespace spamkiller::net {
+namespace {
+
+using nuski::core::JsonValue;
+
+std::once_flag g_ares_once;
+
+void initAresLibrary() {
+    std::call_once(g_ares_once, []() { (void)::ares_library_init(ARES_LIB_INIT_ALL); });
+}
+
+std::string_view trimView(std::string_view value) noexcept {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+std::string trimTrailingDot(std::string value) {
+    while (!value.empty() && value.back() == '.') {
+        value.pop_back();
+    }
+    return value;
+}
+
+int64_t unixNow() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+const JsonValue::Object* objectOf(const JsonValue& value) {
+    return value.getIf<JsonValue::Object>();
+}
+
+const JsonValue::Array* arrayOf(const JsonValue& value) {
+    return value.getIf<JsonValue::Array>();
+}
+
+const JsonValue* memberOf(const JsonValue::Object* object, std::string_view key) {
+    if (object == nullptr) {
+        return nullptr;
+    }
+    const auto it = object->find(std::string(key));
+    return it == object->end() ? nullptr : &it->second;
+}
+
+std::string stringMember(const JsonValue::Object* object, std::string_view key) {
+    const JsonValue* value = memberOf(object, key);
+    if (value == nullptr) {
+        return {};
+    }
+    if (const auto* text = value->getIf<std::string>()) {
+        return *text;
+    }
+    return {};
+}
+
+int64_t intMember(const JsonValue::Object* object, std::string_view key, int64_t fallback = 0) {
+    const JsonValue* value = memberOf(object, key);
+    if (value == nullptr) {
+        return fallback;
+    }
+    if (const auto* number = value->getIf<int64_t>()) {
+        return *number;
+    }
+    return fallback;
+}
+
+int dnsTypeToAres(core::DnsRecordType type) {
+    switch (type) {
+        case core::DnsRecordType::A: return ARES_REC_TYPE_A;
+        case core::DnsRecordType::AAAA: return ARES_REC_TYPE_AAAA;
+        case core::DnsRecordType::PTR: return ARES_REC_TYPE_PTR;
+        case core::DnsRecordType::TXT: return ARES_REC_TYPE_TXT;
+        case core::DnsRecordType::MX: return ARES_REC_TYPE_MX;
+        case core::DnsRecordType::NS: return ARES_REC_TYPE_NS;
+        case core::DnsRecordType::SOA: return core::DnsRecordType::SOA == core::DnsRecordType::SOA ? ARES_REC_TYPE_SOA : ARES_REC_TYPE_SOA;
+        case core::DnsRecordType::CNAME: return ARES_REC_TYPE_CNAME;
+    }
+    return ARES_REC_TYPE_A;
+}
+
+core::DnsRecordType aresTypeToCore(int type) {
+    switch (type) {
+        case ARES_REC_TYPE_A: return core::DnsRecordType::A;
+        case ARES_REC_TYPE_AAAA: return core::DnsRecordType::AAAA;
+        case ARES_REC_TYPE_PTR: return core::DnsRecordType::PTR;
+        case ARES_REC_TYPE_TXT: return core::DnsRecordType::TXT;
+        case ARES_REC_TYPE_MX: return core::DnsRecordType::MX;
+        case ARES_REC_TYPE_NS: return core::DnsRecordType::NS;
+        case ARES_REC_TYPE_SOA: return core::DnsRecordType::SOA;
+        case ARES_REC_TYPE_CNAME: return core::DnsRecordType::CNAME;
+        default: return core::DnsRecordType::A;
+    }
+}
+
+int dnsTypeCode(core::DnsRecordType type) {
+    return static_cast<int>(type);
+}
+
+core::DnsRecordType dnsTypeFromCode(int64_t code) {
+    switch (static_cast<core::DnsRecordType>(code)) {
+        case core::DnsRecordType::A: return core::DnsRecordType::A;
+        case core::DnsRecordType::AAAA: return core::DnsRecordType::AAAA;
+        case core::DnsRecordType::PTR: return core::DnsRecordType::PTR;
+        case core::DnsRecordType::TXT: return core::DnsRecordType::TXT;
+        case core::DnsRecordType::MX: return core::DnsRecordType::MX;
+        case core::DnsRecordType::NS: return core::DnsRecordType::NS;
+        case core::DnsRecordType::SOA: return core::DnsRecordType::SOA;
+        case core::DnsRecordType::CNAME: return core::DnsRecordType::CNAME;
+    }
+    return core::DnsRecordType::A;
+}
+
+core::DnsStatus statusFromAres(ares_status_t status, const ares_dns_record_t* dnsrec) {
+    if (status == ARES_SUCCESS && dnsrec != nullptr) {
+        switch (::ares_dns_record_get_rcode(dnsrec)) {
+            case ARES_RCODE_NOERROR: return core::DnsStatus::Ok;
+            case ARES_RCODE_NXDOMAIN: return core::DnsStatus::NxDomain;
+            case ARES_RCODE_SERVFAIL: return core::DnsStatus::ServFail;
+            case ARES_RCODE_REFUSED: return core::DnsStatus::Refused;
+            case ARES_RCODE_FORMERR: return core::DnsStatus::FormatError;
+            default: return core::DnsStatus::Refused;
+        }
+    }
+
+    switch (status) {
+        case ARES_SUCCESS: return core::DnsStatus::Ok;
+        case ARES_ENODATA: return core::DnsStatus::NoData;
+        case ARES_ENOTFOUND: return core::DnsStatus::NxDomain;
+        case ARES_ESERVFAIL: return core::DnsStatus::ServFail;
+        case ARES_EREFUSED: return core::DnsStatus::Refused;
+        case ARES_EFORMERR:
+        case ARES_EBADQUERY:
+        case ARES_EBADNAME:
+        case ARES_EBADRESP: return core::DnsStatus::FormatError;
+        case ARES_ETIMEOUT:
+        case ARES_ECONNREFUSED:
+        case ARES_ENOSERVER: return core::DnsStatus::Timeout;
+        case ARES_ECANCELLED:
+        case ARES_EDESTRUCTION: return core::DnsStatus::Cancelled;
+        default: return core::DnsStatus::FormatError;
+    }
+}
+
+core::DnsResponse parseDnsRecord(ares_status_t status, const ares_dns_record_t* dnsrec) {
+    core::DnsResponse response;
+    response.status = statusFromAres(status, dnsrec);
+    if (status != ARES_SUCCESS) {
+        response.error_message = ::ares_strerror(static_cast<int>(status));
+    }
+
+    if (dnsrec == nullptr) {
+        return response;
+    }
+
+    const size_t count = ::ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER);
+    for (size_t i = 0; i < count; ++i) {
+        const ares_dns_rr_t* rr = ::ares_dns_record_rr_get_const(dnsrec, ARES_SECTION_ANSWER, i);
+        if (rr == nullptr) {
+            continue;
+        }
+        const int rr_type = static_cast<int>(::ares_dns_rr_get_type(rr));
+        core::DnsRecord out;
+        out.type = aresTypeToCore(rr_type);
+        out.name = core::sanitizeUtf8(::ares_dns_rr_get_name(rr) != nullptr ? ::ares_dns_rr_get_name(rr) : "");
+        out.ttl = ::ares_dns_rr_get_ttl(rr);
+
+        bool supported = true;
+        switch (rr_type) {
+            case ARES_REC_TYPE_A: {
+                const in_addr* addr = ::ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR);
+                char text[INET_ADDRSTRLEN] = {};
+                if (addr != nullptr && ::ares_inet_ntop(AF_INET, addr, text, sizeof(text)) != nullptr) {
+                    out.value = text;
+                }
+                break;
+            }
+            case ARES_REC_TYPE_AAAA: {
+                const ares_in6_addr* addr = ::ares_dns_rr_get_addr6(rr, ARES_RR_AAAA_ADDR);
+                char text[INET6_ADDRSTRLEN] = {};
+                if (addr != nullptr && ::ares_inet_ntop(AF_INET6, addr, text, sizeof(text)) != nullptr) {
+                    out.value = text;
+                }
+                break;
+            }
+            case ARES_REC_TYPE_PTR: {
+                const char* value = ::ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
+                out.value = core::sanitizeUtf8(value != nullptr ? value : "");
+                break;
+            }
+            case ARES_REC_TYPE_NS: {
+                const char* value = ::ares_dns_rr_get_str(rr, ARES_RR_NS_NSDNAME);
+                out.value = core::sanitizeUtf8(value != nullptr ? value : "");
+                break;
+            }
+            case ARES_REC_TYPE_CNAME: {
+                const char* value = ::ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+                out.value = core::sanitizeUtf8(value != nullptr ? value : "");
+                break;
+            }
+            case ARES_REC_TYPE_MX: {
+                const char* value = ::ares_dns_rr_get_str(rr, ARES_RR_MX_EXCHANGE);
+                out.priority = ::ares_dns_rr_get_u16(rr, ARES_RR_MX_PREFERENCE);
+                out.value = core::sanitizeUtf8(value != nullptr ? value : "");
+                break;
+            }
+            case ARES_REC_TYPE_TXT: {
+                const size_t parts = ::ares_dns_rr_get_abin_cnt(rr, ARES_RR_TXT_DATA);
+                std::string joined;
+                for (size_t part = 0; part < parts; ++part) {
+                    size_t len = 0;
+                    const unsigned char* data = ::ares_dns_rr_get_abin(rr, ARES_RR_TXT_DATA, part, &len);
+                    if (data != nullptr && len > 0U) {
+                        joined.append(reinterpret_cast<const char*>(data), len);
+                    }
+                }
+                out.value = core::sanitizeUtf8(joined);
+                break;
+            }
+            case ARES_REC_TYPE_SOA: {
+                const char* mname = ::ares_dns_rr_get_str(rr, ARES_RR_SOA_MNAME);
+                const char* rname = ::ares_dns_rr_get_str(rr, ARES_RR_SOA_RNAME);
+                out.value = core::sanitizeUtf8(
+                    std::string(mname != nullptr ? mname : "") + " " + (rname != nullptr ? rname : ""));
+                break;
+            }
+            default:
+                supported = false;
+                break;
+        }
+
+        if (supported) {
+            response.records.push_back(std::move(out));
+        }
+    }
+
+    if (response.status == core::DnsStatus::Ok && response.records.empty()) {
+        response.status = core::DnsStatus::NoData;
+    }
+    return response;
+}
+
+JsonValue responseToJson(const core::DnsResponse& response) {
+    JsonValue::Array records;
+    for (const auto& record : response.records) {
+        JsonValue::Object object;
+        object.emplace("type", JsonValue(static_cast<int64_t>(dnsTypeCode(record.type))));
+        object.emplace("name", JsonValue(core::sanitizeUtf8(record.name)));
+        object.emplace("value", JsonValue(core::sanitizeUtf8(record.value)));
+        object.emplace("ttl", JsonValue(static_cast<int64_t>(record.ttl)));
+        object.emplace("priority", JsonValue(static_cast<int64_t>(record.priority)));
+        records.emplace_back(std::move(object));
+    }
+    JsonValue::Object root;
+    root.emplace("status", JsonValue(static_cast<int64_t>(response.status)));
+    root.emplace("records", JsonValue(std::move(records)));
+    return JsonValue(std::move(root));
+}
+
+std::optional<core::DnsResponse> responseFromJson(std::string_view payload) {
+    const auto parsed = JsonValue::parse(payload);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    const auto* root = objectOf(*parsed);
+    if (root == nullptr) {
+        return std::nullopt;
+    }
+    core::DnsResponse response;
+    response.status = static_cast<core::DnsStatus>(intMember(root, "status", static_cast<int64_t>(core::DnsStatus::FormatError)));
+    const auto* records_value = memberOf(root, "records");
+    if (const auto* records = records_value != nullptr ? arrayOf(*records_value) : nullptr) {
+        for (const auto& item : *records) {
+            const auto* object = objectOf(item);
+            if (object == nullptr) {
+                continue;
+            }
+            core::DnsRecord record;
+            record.type = dnsTypeFromCode(intMember(object, "type"));
+            record.name = stringMember(object, "name");
+            record.value = stringMember(object, "value");
+            record.ttl = static_cast<uint32_t>(std::max<int64_t>(0, intMember(object, "ttl")));
+            record.priority = static_cast<uint16_t>(std::max<int64_t>(0, intMember(object, "priority")));
+            response.records.push_back(std::move(record));
+        }
+    }
+    return response;
+}
+
+bool parseIpv4Octets(std::string_view ip, uint8_t octets[4]) {
+    in_addr addr{};
+    const std::string text(ip);
+    if (::inet_pton(AF_INET, text.c_str(), &addr) != 1) {
+        return false;
+    }
+    std::memcpy(octets, &addr, 4U);
+    return true;
+}
+
+} // namespace
+
+struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
+    struct Query {
+        std::string key;
+        std::string name;
+        core::DnsRecordType type = core::DnsRecordType::A;
+        std::vector<core::DnsCallback> callbacks;
+    };
+
+    struct QueryContext {
+        std::shared_ptr<Impl> owner;
+        std::string key;
+    };
+
+    struct SocketWatch {
+        NetReactor::WatchId watch_id = 0;
+        short events = 0;
+    };
+
+    NetReactor& reactor;
+    DnsAresOptions options;
+    ares_channel_t* channel = nullptr;
+    bool closing = false;
+    std::atomic<bool> shutdown_started{false};
+    std::atomic<bool> channel_ready{false};
+    std::atomic<bool> channel_init_failed{false};
+    std::atomic<size_t> active_count{0};
+    std::atomic<size_t> queued_count{0};
+    std::unordered_map<ares_socket_t, SocketWatch> sockets;
+    std::deque<std::shared_ptr<Query>> queued;
+    std::unordered_map<std::string, std::shared_ptr<Query>> requests;
+    uint64_t timer_generation = 0;
+
+    explicit Impl(NetReactor& reactor_ref, DnsAresOptions opts)
+        : reactor(reactor_ref), options(std::move(opts)) {
+        options.edns_payload_size = std::max(1232, options.edns_payload_size);
+        if (options.max_in_flight == 0U) {
+            options.max_in_flight = 1U;
+        }
+        options.max_in_flight = std::min<size_t>(options.max_in_flight, 128U);
+    }
+
+    ~Impl() {
+        shutdownOnReactor();
+    }
+
+    void initialize() {
+        initAresLibrary();
+
+        ares_options ares_opts{};
+        ares_opts.flags = ARES_FLAG_EDNS | ARES_FLAG_NOSEARCH;
+        if (!options.tcp_fallback) {
+            ares_opts.flags |= ARES_FLAG_IGNTC;
+        }
+        ares_opts.timeout = options.timeout_ms;
+        ares_opts.tries = options.tries;
+        ares_opts.ndots = 0;
+        ares_opts.ednspsz = options.edns_payload_size;
+        ares_opts.sock_state_cb = &Impl::socketStateCallback;
+        ares_opts.sock_state_cb_data = this;
+        ares_opts.udp_max_queries = static_cast<int>(std::min<size_t>(options.max_in_flight, 128U));
+        ares_opts.evsys = ARES_EVSYS_POLL;
+
+        const int mask = ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES |
+                         ARES_OPT_NDOTS | ARES_OPT_SOCK_STATE_CB | ARES_OPT_EDNSPSZ |
+                         ARES_OPT_UDP_MAX_QUERIES;
+        ares_channel_t* created = nullptr;
+        const int rc = ::ares_init_options(&created, &ares_opts, mask);
+        if (rc != ARES_SUCCESS || created == nullptr) {
+            channel_ready.store(false, std::memory_order_release);
+            channel_init_failed.store(true, std::memory_order_release);
+            failAllQueued("c-ares channel initialization failed");
+            return;
+        }
+        channel = created;
+
+        bool servers_ok = true;
+        if (!options.servers.empty()) {
+            std::string csv;
+            for (const auto& server : options.servers) {
+                if (!csv.empty()) {
+                    csv.push_back(',');
+                }
+                csv += server;
+            }
+            servers_ok = ::ares_set_servers_ports_csv(channel, csv.c_str()) == ARES_SUCCESS;
+        }
+
+        channel_ready.store(servers_ok, std::memory_order_release);
+        if (!servers_ok) {
+            channel_init_failed.store(true, std::memory_order_release);
+            failAllQueued("c-ares server configuration failed");
+            return;
+        }
+        scheduleAresProcessing();
+        pumpQueue();
+    }
+
+    void failAllQueued(const std::string& reason) {
+        auto pending = std::move(queued);
+        queued.clear();
+        queued_count.store(0, std::memory_order_release);
+        core::DnsResponse response;
+        response.status = core::DnsStatus::ServFail;
+        response.error_message = reason;
+        for (const auto& query : pending) {
+            requests.erase(query->key);
+            completeQuery(query, response);
+        }
+    }
+
+    void shutdownOnReactor() {
+        if (shutdown_started.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        closing = true;
+        channel_ready.store(false, std::memory_order_release);
+
+        auto pending = std::move(queued);
+        queued.clear();
+        queued_count.store(0, std::memory_order_release);
+        for (const auto& query : pending) {
+            requests.erase(query->key);
+            completeQuery(query, cancelledResponse());
+        }
+
+        if (channel != nullptr) {
+            ::ares_destroy(channel);
+            channel = nullptr;
+        }
+        sockets.clear();
+        active_count.store(0, std::memory_order_release);
+    }
+
+    static core::DnsResponse cancelledResponse() {
+        core::DnsResponse response;
+        response.status = core::DnsStatus::Cancelled;
+        response.error_message = "cancelled";
+        return response;
+    }
+
+    static void socketStateCallback(void* data, ares_socket_t socket_fd, int readable, int writable) {
+        auto* impl = static_cast<Impl*>(data);
+        if (impl == nullptr) {
+            return;
+        }
+        impl->onSocketState(socket_fd, readable != 0, writable != 0);
+    }
+
+    void onSocketState(ares_socket_t socket_fd, bool readable, bool writable) {
+        short events = 0;
+        if (readable) {
+            events = static_cast<short>(events | NetReactor::kEventRead);
+        }
+        if (writable) {
+            events = static_cast<short>(events | NetReactor::kEventWrite);
+        }
+
+        auto it = sockets.find(socket_fd);
+        if (events == 0) {
+            if (it != sockets.end()) {
+                const NetReactor::WatchId id = it->second.watch_id;
+                sockets.erase(it);
+                reactor.removeWatch(id);
+            }
+            return;
+        }
+
+        if (it == sockets.end()) {
+            std::weak_ptr<Impl> weak;
+            try {
+                weak = shared_from_this();
+            } catch (...) {
+                return;
+            }
+            const NetReactor::WatchId id = reactor.addWatch(
+                static_cast<int>(socket_fd),
+                events,
+                [weak, socket_fd](int, short revents) {
+                    if (auto owner = weak.lock()) {
+                        owner->processSocket(socket_fd, revents);
+                    }
+                });
+            SocketWatch watch;
+            watch.watch_id = id;
+            watch.events = events;
+            sockets.emplace(socket_fd, watch);
+            return;
+        }
+
+        if (it->second.events != events) {
+            it->second.events = events;
+            reactor.updateWatch(it->second.watch_id, events);
+        }
+    }
+
+    void processSocket(ares_socket_t socket_fd, short revents) {
+        if (closing || channel == nullptr) {
+            return;
+        }
+        unsigned int flags = 0;
+        if ((revents & NetReactor::kEventRead) != 0) {
+            flags |= ARES_FD_EVENT_READ;
+        }
+        if ((revents & NetReactor::kEventWrite) != 0) {
+            flags |= ARES_FD_EVENT_WRITE;
+        }
+        ares_fd_events_t event{};
+        event.fd = socket_fd;
+        event.events = flags;
+        (void)::ares_process_fds(channel, &event, 1U, ARES_PROCESS_FLAG_NONE);
+        scheduleAresProcessing();
+    }
+
+    void scheduleAresProcessing() {
+        if (closing || channel == nullptr) {
+            return;
+        }
+        timeval max_tv{};
+        max_tv.tv_sec = 0;
+        max_tv.tv_usec = 100000;
+        timeval tv{};
+        const timeval* selected = ::ares_timeout(channel, &max_tv, &tv);
+        if (selected == nullptr) {
+            return;
+        }
+        int64_t micros = static_cast<int64_t>(selected->tv_sec) * 1000000LL + selected->tv_usec;
+        micros = std::clamp<int64_t>(micros, 1000, 100000);
+        const uint64_t generation = ++timer_generation;
+        std::weak_ptr<Impl> weak;
+        try {
+            weak = shared_from_this();
+        } catch (...) {
+            return;
+        }
+        (void)reactor.callAfter(std::chrono::milliseconds((micros + 999) / 1000), [weak, generation]() {
+            auto owner = weak.lock();
+            if (!owner || owner->closing || owner->channel == nullptr || generation != owner->timer_generation) {
+                return;
+            }
+            (void)::ares_process_fds(owner->channel, nullptr, 0U, ARES_PROCESS_FLAG_NONE);
+            owner->scheduleAresProcessing();
+        });
+    }
+
+    static void queryCallback(void* arg, ares_status_t status, size_t, const ares_dns_record_t* dnsrec) {
+        std::unique_ptr<QueryContext> context(static_cast<QueryContext*>(arg));
+        if (!context || !context->owner) {
+            return;
+        }
+        auto owner = context->owner;
+        owner->onAresComplete(context->key, status, dnsrec);
+    }
+
+    std::string cacheKey(std::string_view name, core::DnsRecordType type) const {
+        return "dns:" + std::to_string(dnsTypeCode(type)) + ":" + core::toLowerAscii(trimTrailingDot(std::string(name)));
+    }
+
+    std::optional<core::DnsResponse> readCache(const std::string& key) {
+        if (options.store == nullptr || !options.store->isOpen()) {
+            return std::nullopt;
+        }
+        const auto entry = options.store->getIntelCache(key);
+        if (!entry.has_value()) {
+            return std::nullopt;
+        }
+        const int64_t now = unixNow();
+        if (entry->ttl_s < 0 || entry->fetched_at + entry->ttl_s <= now) {
+            return std::nullopt;
+        }
+        return responseFromJson(entry->payload_json);
+    }
+
+    void writeCache(const std::string& key, const core::DnsResponse& response) {
+        if (options.store == nullptr || !options.store->isOpen()) {
+            return;
+        }
+        int64_t ttl = 0;
+        if (response.status == core::DnsStatus::Ok && !response.records.empty()) {
+            uint32_t minimum = std::numeric_limits<uint32_t>::max();
+            for (const auto& record : response.records) {
+                if (record.ttl > 0U) {
+                    minimum = std::min(minimum, record.ttl);
+                }
+            }
+            ttl = minimum == std::numeric_limits<uint32_t>::max() ? 60 : static_cast<int64_t>(minimum);
+            ttl = std::clamp<int64_t>(ttl, 1, 3600);
+        } else if (response.status == core::DnsStatus::NxDomain || response.status == core::DnsStatus::NoData) {
+            ttl = 15 * 60;
+        } else if (response.status == core::DnsStatus::Timeout ||
+                   response.status == core::DnsStatus::ServFail ||
+                   response.status == core::DnsStatus::Refused) {
+            ttl = 60;
+        } else {
+            return;
+        }
+
+        core::IntelCacheEntry entry;
+        entry.cache_key = key;
+        entry.source = "dns";
+        entry.payload_json = responseToJson(response).serialize();
+        entry.fetched_at = unixNow();
+        entry.ttl_s = ttl;
+        std::string error;
+        (void)options.store->putIntelCache(entry, &error);
+    }
+
+    void deliver(core::DnsCallback cb, core::DnsResponse response) {
+        if (cb) {
+            cb(std::move(response));
+        }
+    }
+
+    bool suppressesCanary(const std::string& name, core::OpSecMode mode) const {
+        if (mode != core::OpSecMode::Passive || options.psl == nullptr) {
+            return false;
+        }
+        const auto check = core::detectCanaryDomain(name, *options.psl, options.user_identities);
+        return check.is_canary;
+    }
+
+    void startResolve(
+        std::string name,
+        core::DnsRecordType type,
+        core::OpSecMode mode,
+        core::DnsCallback cb) {
+        name = trimTrailingDot(core::toLowerAscii(core::sanitizeUtf8(trimView(name))));
+        if (name.empty()) {
+            core::DnsResponse response;
+            response.status = core::DnsStatus::FormatError;
+            response.error_message = "empty DNS name";
+            deliver(std::move(cb), std::move(response));
+            return;
+        }
+
+        if (suppressesCanary(name, mode)) {
+            core::DnsResponse response;
+            response.status = core::DnsStatus::SkippedCanaryRisk;
+            response.error_message = "passive canary-risk subdomain suppressed";
+            deliver(std::move(cb), std::move(response));
+            return;
+        }
+
+        const std::string key = cacheKey(name, type);
+        if (const auto cached = readCache(key)) {
+            deliver(std::move(cb), *cached);
+            return;
+        }
+
+        if (channel_init_failed.load(std::memory_order_acquire) || closing) {
+            core::DnsResponse response;
+            response.status = closing ? core::DnsStatus::Cancelled : core::DnsStatus::ServFail;
+            response.error_message = closing ? "cancelled" : "c-ares channel unavailable";
+            deliver(std::move(cb), std::move(response));
+            return;
+        }
+
+        auto existing = requests.find(key);
+        if (existing != requests.end()) {
+            existing->second->callbacks.push_back(std::move(cb));
+            return;
+        }
+
+        auto query = std::make_shared<Query>();
+        query->key = key;
+        query->name = name;
+        query->type = type;
+        query->callbacks.push_back(std::move(cb));
+        requests.emplace(key, query);
+        queued.push_back(std::move(query));
+        queued_count.store(queued.size(), std::memory_order_release);
+        pumpQueue();
+    }
+
+    void pumpQueue() {
+        if (closing || channel == nullptr || !channel_ready.load(std::memory_order_acquire)) {
+            return;
+        }
+        while (!queued.empty() && active_count.load(std::memory_order_acquire) < options.max_in_flight) {
+            auto query = queued.front();
+            queued.pop_front();
+            queued_count.store(queued.size(), std::memory_order_release);
+            issueQuery(std::move(query));
+        }
+    }
+
+    void issueQuery(const std::shared_ptr<Query>& query) {
+        if (!query || closing || channel == nullptr) {
+            return;
+        }
+        auto context = std::make_unique<QueryContext>();
+        context->owner = shared_from_this();
+        context->key = query->key;
+        const ares_status_t rc = ::ares_query_dnsrec(
+            channel,
+            query->name.c_str(),
+            ARES_CLASS_IN,
+            static_cast<ares_dns_rec_type_t>(dnsTypeToAres(query->type)),
+            &Impl::queryCallback,
+            context.get(),
+            nullptr);
+        if (rc == ARES_EFORMERR) {
+            requests.erase(query->key);
+            core::DnsResponse response;
+            response.status = statusFromAres(rc, nullptr);
+            response.error_message = ::ares_strerror(static_cast<int>(rc));
+            completeQuery(query, std::move(response));
+            return;
+        }
+        // c-ares 1.34 documents that submission errors other than API misuse
+        // are also delivered through the completion callback.
+        (void)context.release();
+        active_count.fetch_add(1, std::memory_order_acq_rel);
+        scheduleAresProcessing();
+    }
+
+    void onAresComplete(const std::string& key, ares_status_t status, const ares_dns_record_t* dnsrec) {
+        active_count.store(active_count.load(std::memory_order_acquire) > 0U ?
+            active_count.load(std::memory_order_acquire) - 1U : 0U,
+            std::memory_order_release);
+        auto it = requests.find(key);
+        if (it == requests.end()) {
+            pumpQueue();
+            return;
+        }
+        auto query = it->second;
+        requests.erase(it);
+        completeQuery(query, parseDnsRecord(status, dnsrec));
+    }
+
+    void completeQuery(const std::shared_ptr<Query>& query, core::DnsResponse response) {
+        if (!query) {
+            return;
+        }
+        if (response.status != core::DnsStatus::Cancelled) {
+            writeCache(query->key, response);
+        }
+        pumpQueue();
+        for (auto& cb : query->callbacks) {
+            if (cb) {
+                cb(response);
+            }
+        }
+    }
+
+    void cancelAllOnReactor() {
+        auto pending = std::move(queued);
+        queued.clear();
+        queued_count.store(0, std::memory_order_release);
+        for (const auto& query : pending) {
+            requests.erase(query->key);
+            completeQuery(query, cancelledResponse());
+        }
+        if (channel != nullptr) {
+            ::ares_cancel(channel);
+        }
+    }
+};
+
+DnsAresClient::DnsAresClient(NetReactor& reactor, DnsAresOptions options)
+    : impl_(std::make_shared<Impl>(reactor, std::move(options))) {
+    auto impl = impl_;
+    impl_->reactor.post([impl]() { impl->initialize(); });
+}
+
+DnsAresClient::~DnsAresClient() {
+    auto impl = impl_;
+    if (!impl) {
+        return;
+    }
+    if (impl->reactor.isReactorThread() || !impl->reactor.isRunning()) {
+        impl->shutdownOnReactor();
+        return;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    std::future<void> future = done->get_future();
+    impl->reactor.post([impl, done]() {
+        impl->shutdownOnReactor();
+        done->set_value();
+    });
+    future.wait();
+}
+
+void DnsAresClient::resolve(
+    std::string name,
+    core::DnsRecordType type,
+    core::OpSecMode mode,
+    core::DnsCallback cb) {
+    auto impl = impl_;
+    impl->reactor.post([impl, name = std::move(name), type, mode, cb = std::move(cb)]() mutable {
+        impl->startResolve(std::move(name), type, mode, std::move(cb));
+    });
+}
+
+void DnsAresClient::queryDnsbl(
+    std::string provider,
+    std::string target,
+    core::OpSecMode mode,
+    core::DnsblCallback cb) {
+    auto impl = impl_;
+    impl->reactor.post([impl, provider = std::move(provider), target = std::move(target), mode, cb = std::move(cb)]() mutable {
+        core::DnsblResult result;
+        result.provider = provider;
+        result.query_target = target;
+
+        const std::string clean_target = trimTrailingDot(core::toLowerAscii(core::sanitizeUtf8(trimView(target))));
+        std::vector<uint8_t> ip_bytes;
+        if (mode == core::OpSecMode::Passive && impl->options.psl != nullptr &&
+            !CidrTrie::parseIp(clean_target, ip_bytes, nullptr)) {
+            const auto canary = core::detectCanaryDomain(clean_target, *impl->options.psl, impl->options.user_identities);
+            if (canary.is_canary) {
+                result.status = core::DnsblStatus::Error;
+                result.txt_reason = "passive canary-risk subdomain suppressed";
+                if (cb) {
+                    cb(std::move(result));
+                }
+                return;
+            }
+        }
+
+        const std::string query = buildDnsblQueryName(provider, clean_target);
+        impl->startResolve(query, core::DnsRecordType::A, mode,
+            [provider, target = std::move(target), cb = std::move(cb)](core::DnsResponse response) mutable {
+                core::DnsblResult out;
+                out.provider = provider;
+                out.query_target = target;
+                if (response.status == core::DnsStatus::Ok) {
+                    for (const auto& record : response.records) {
+                        if (record.type == core::DnsRecordType::A) {
+                            out.return_codes.push_back(record.value);
+                        }
+                    }
+                    out.status = classifyDnsblAnswers(provider, out.return_codes);
+                } else if (response.status == core::DnsStatus::NxDomain || response.status == core::DnsStatus::NoData) {
+                    out.status = core::DnsblStatus::NotListed;
+                } else if (response.status == core::DnsStatus::Timeout) {
+                    out.status = core::DnsblStatus::Timeout;
+                } else {
+                    out.status = core::DnsblStatus::Error;
+                    out.txt_reason = response.error_message;
+                }
+                if (cb) {
+                    cb(std::move(out));
+                }
+            });
+    });
+}
+
+void DnsAresClient::cancelAll() {
+    auto impl = impl_;
+    impl->reactor.post([impl]() { impl->cancelAllOnReactor(); });
+}
+
+void DnsAresClient::queryBgpAsn(
+    std::string ip,
+    core::OpSecMode mode,
+    std::function<void(std::optional<uint32_t>, core::DnsResponse)> cb) {
+    auto impl = impl_;
+    impl->reactor.post([impl, ip = std::move(ip), mode, cb = std::move(cb)]() mutable {
+        const std::string query = buildCymruQueryName(ip);
+        impl->startResolve(query, core::DnsRecordType::TXT, mode,
+            [cb = std::move(cb)](core::DnsResponse response) mutable {
+                std::optional<uint32_t> asn;
+                for (const auto& record : response.records) {
+                    if (record.type == core::DnsRecordType::TXT) {
+                        asn = parseCymruAsnTxt(record.value);
+                        if (asn.has_value()) {
+                            break;
+                        }
+                    }
+                }
+                if (cb) {
+                    cb(asn, std::move(response));
+                }
+            });
+    });
+}
+
+core::DnsblStatus DnsAresClient::classifyDnsblAnswers(
+    std::string_view provider,
+    const std::vector<std::string>& ipv4_answers) {
+    const std::string provider_lower = core::toLowerAscii(provider);
+    const bool spamhaus = provider_lower.find("spamhaus") != std::string::npos;
+    const bool uribl = provider_lower.find("uribl") != std::string::npos;
+    bool listed = false;
+
+    for (const auto& answer : ipv4_answers) {
+        uint8_t octets[4] = {};
+        if (!parseIpv4Octets(answer, octets)) {
+            continue;
+        }
+        if (spamhaus && octets[0] == 127U && octets[1] == 255U && octets[2] == 255U) {
+            return core::DnsblStatus::RefusedError;
+        }
+        if (uribl && octets[0] == 127U && octets[1] == 0U && octets[2] == 0U && octets[3] == 1U) {
+            return core::DnsblStatus::RefusedError;
+        }
+        if (octets[0] == 127U) {
+            if (spamhaus) {
+                if (octets[1] == 0U && octets[2] == 0U && octets[3] >= 2U && octets[3] <= 11U) {
+                    listed = true;
+                }
+            } else if (uribl) {
+                if (octets[1] == 0U && octets[2] == 0U && octets[3] >= 2U && octets[3] <= 14U) {
+                    listed = true;
+                }
+            } else {
+                listed = true;
+            }
+        }
+    }
+    return listed ? core::DnsblStatus::Listed : core::DnsblStatus::NotListed;
+}
+
+std::optional<uint32_t> DnsAresClient::parseCymruAsnTxt(std::string_view txt) noexcept {
+    std::string_view first = trimView(txt);
+    const size_t pipe = first.find('|');
+    if (pipe != std::string_view::npos) {
+        first = trimView(first.substr(0, pipe));
+    } else {
+        const size_t space = first.find_first_of(" \t");
+        if (space != std::string_view::npos) {
+            first = trimView(first.substr(0, space));
+        }
+    }
+    if (first.size() >= 2U && (first[0] == 'A' || first[0] == 'a') && (first[1] == 'S' || first[1] == 's')) {
+        first.remove_prefix(2U);
+    }
+    if (first.empty() || !std::all_of(first.begin(), first.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        })) {
+        return std::nullopt;
+    }
+    uint64_t value = 0;
+    for (const char c : first) {
+        value = value * 10U + static_cast<uint64_t>(c - '0');
+        if (value > std::numeric_limits<uint32_t>::max()) {
+            return std::nullopt;
+        }
+    }
+    return static_cast<uint32_t>(value);
+}
+
+bool DnsAresClient::isNullMx(const core::DnsResponse& response) {
+    if (response.status != core::DnsStatus::Ok) {
+        return false;
+    }
+    size_t mx_count = 0;
+    bool null_mx = false;
+    for (const auto& record : response.records) {
+        if (record.type != core::DnsRecordType::MX) {
+            continue;
+        }
+        ++mx_count;
+        const std::string exchange = trimTrailingDot(core::toLowerAscii(trimView(record.value)));
+        null_mx = record.priority == 0U && (exchange.empty() || exchange == ".");
+    }
+    return mx_count == 1U && null_mx;
+}
+
+std::string DnsAresClient::reverseIpv4ForDns(std::string_view ipv4) {
+    uint8_t octets[4] = {};
+    if (!parseIpv4Octets(ipv4, octets)) {
+        return {};
+    }
+    return std::to_string(octets[3]) + "." + std::to_string(octets[2]) + "." +
+           std::to_string(octets[1]) + "." + std::to_string(octets[0]);
+}
+
+std::string DnsAresClient::reverseIpv6ForDns(std::string_view ipv6) {
+    in6_addr addr{};
+    const std::string text(ipv6);
+    if (::inet_pton(AF_INET6, text.c_str(), &addr) != 1) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64U);
+    for (int byte = 15; byte >= 0; --byte) {
+        const uint8_t value = addr.s6_addr[byte];
+        if (!out.empty()) {
+            out.push_back('.');
+        }
+        out.push_back(kHex[value & 0x0FU]);
+        out.push_back('.');
+        out.push_back(kHex[(value >> 4U) & 0x0FU]);
+    }
+    return out;
+}
+
+std::string DnsAresClient::buildDnsblQueryName(std::string_view provider, std::string_view target) {
+    std::string clean_provider = trimTrailingDot(core::toLowerAscii(core::sanitizeUtf8(trimView(provider))));
+    std::string clean_target = trimTrailingDot(core::toLowerAscii(core::sanitizeUtf8(trimView(target))));
+    if (clean_provider.empty() || clean_target.empty()) {
+        return {};
+    }
+    std::string reversed = reverseIpv4ForDns(clean_target);
+    if (reversed.empty()) {
+        reversed = reverseIpv6ForDns(clean_target);
+    }
+    if (!reversed.empty()) {
+        return reversed + "." + clean_provider;
+    }
+    return clean_target + "." + clean_provider;
+}
+
+std::string DnsAresClient::buildCymruQueryName(std::string_view ip) {
+    const std::string clean_ip = trimTrailingDot(core::toLowerAscii(core::sanitizeUtf8(trimView(ip))));
+    if (const std::string reversed = reverseIpv4ForDns(clean_ip); !reversed.empty()) {
+        return reversed + ".origin.asn.cymru.com";
+    }
+    if (const std::string reversed = reverseIpv6ForDns(clean_ip); !reversed.empty()) {
+        return reversed + ".origin6.asn.cymru.com";
+    }
+    return {};
+}
+
+size_t DnsAresClient::inFlightCountForTest() const noexcept {
+    return impl_ ? impl_->active_count.load(std::memory_order_acquire) : 0U;
+}
+
+size_t DnsAresClient::queuedCountForTest() const noexcept {
+    return impl_ ? impl_->queued_count.load(std::memory_order_acquire) : 0U;
+}
+
+int DnsAresClient::ednsPayloadSizeForTest() const noexcept {
+    return impl_ ? impl_->options.edns_payload_size : 0;
+}
+
+bool DnsAresClient::tcpFallbackEnabledForTest() const noexcept {
+    return impl_ ? impl_->options.tcp_fallback : false;
+}
+
+bool DnsAresClient::noSearchEnabledForTest() const noexcept {
+    return true;
+}
+
+bool DnsAresClient::channelReadyForTest() const noexcept {
+    return impl_ && impl_->channel_ready.load(std::memory_order_acquire);
+}
+
+} // namespace spamkiller::net
