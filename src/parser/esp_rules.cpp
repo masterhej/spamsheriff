@@ -657,6 +657,48 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
                     rule.tenant_extract.field_index));
             }
         }
+        // SendGrid embeds its numeric customer account ID in VERP Return-Path
+        // ("bounces+<uid>-...") and base64-encoded in the "(SG)" HTTP pickup Received hop.
+        if (rule.id == "sendgrid" && m.tenant_id.empty()) {
+            const std::string rp_lower = core::toLowerAscii(msg.return_path_address);
+            if (rp_lower.rfind("bounces+", 0) == 0U) {
+                std::size_t p = 8U;
+                while (p < rp_lower.size() && rp_lower[p] >= '0' && rp_lower[p] <= '9') {
+                    ++p;
+                }
+                if (p > 8U) {
+                    m.tenant_id = rp_lower.substr(8U, p - 8U);
+                }
+            }
+            if (m.tenant_id.empty()) {
+                for (const auto& h : msg.headers) {
+                    if (h.name_lower != "received") continue;
+                    if (h.value_utf8.find("(SG)") == std::string::npos) continue;
+                    const std::size_t fpos = h.value_utf8.find("from ");
+                    if (fpos == std::string::npos) continue;
+                    std::size_t s = fpos + 5U;
+                    while (s < h.value_utf8.size() && (h.value_utf8[s] == ' ' || h.value_utf8[s] == '\t')) ++s;
+                    std::size_t e = s;
+                    while (e < h.value_utf8.size() && h.value_utf8[e] != ' ' && h.value_utf8[e] != '\t' &&
+                           h.value_utf8[e] != '(' && h.value_utf8[e] != '\r' && h.value_utf8[e] != '\n') {
+                        ++e;
+                    }
+                    if (e > s) {
+                        if (auto dec = core::base64Decode(std::string_view(h.value_utf8).substr(s, e - s));
+                            dec.has_value() && !dec->empty()) {
+                            std::string digits(reinterpret_cast<const char*>(dec->data()), dec->size());
+                            const bool all_digits = std::all_of(digits.begin(), digits.end(), [](unsigned char c) {
+                                return c >= '0' && c <= '9';
+                            });
+                            if (all_digits) {
+                                m.tenant_id = std::move(digits);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (m.campaign_or_msg_id.empty() && !msg.feedback_id.empty()) {
             m.campaign_or_msg_id = msg.feedback_id;
         }

@@ -44,11 +44,13 @@ public:
     void refreshNow();
 
     // Modals & primary commands
+    void pasteFromClipboard();
     PasteDrawer* openPasteDrawer();
-    SettingsDialog* openSettingsDialog();
+    SettingsDialog* openSettingsDialog(std::string_view initial_tab = "profiles");
     nuski::ui::CommandPalette* openCommandPalette();
     void openFilePicker();
     void triggerSendBatch();
+    void triggerSendMessageReports(int64_t msg_id);
     bool undoLastSuppression();
     void toggleTheme();
     void setTheme(nuski::Theme theme);
@@ -112,10 +114,13 @@ private:
     void handleToggleApproveHoldMessage(int64_t msg_id);
     void handleSuppressMessage(int64_t msg_id);
     void handleSuppressContact(std::string contact);
+    void handleTrustMailhost(std::string hostname);
+    void handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResult result);
 
     void refreshSmtpProfiles();
     void syncOpSecBadge();
     void syncAutoSendToggle();
+    void syncInferredMailhostHint(const std::optional<core::MessageDetail>& detail);
     void updateStatusBar();
     void dismissUndoBanner();
 
@@ -131,6 +136,7 @@ private:
     nuski::ui::ToggleSwitch* auto_send_toggle_ = nullptr;
     nuski::ui::FlexBox* smtp_slot_ = nullptr;
     nuski::ui::ComboBox* smtp_combo_ = nullptr;
+    nuski::ui::Button* send_batch_btn_ = nullptr;
     nuski::ui::FlexBox* undo_banner_ = nullptr;
     nuski::ui::Label* undo_banner_label_ = nullptr;
     nuski::ui::Splitter* main_splitter_ = nullptr;
@@ -152,6 +158,8 @@ private:
     std::optional<UndoSuppressionState> last_suppression_undo_;
     bool syncing_auto_send_ = false;
     bool dry_run_dispatch_ = false;
+    bool select_newest_on_next_snapshot_ = false;
+    int64_t highest_seen_msg_id_ = 0;
     nuski::Theme current_theme_ = nuski::Theme::Midnight;
 
     // Coalescing state (0 repeating timers)

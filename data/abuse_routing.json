@@ -126,6 +126,51 @@
       "asns": [],
       "webform_url": "https://www.namesilo.com/report_abuse.php",
       "prefers_arf": true
+    },
+    {
+      "name": "Calendly",
+      "role": "saas",
+      "abuse_email": "abuse@calendly.com",
+      "domains": ["calendly.com"],
+      "asns": [],
+      "webform_url": "https://help.calendly.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Telegram",
+      "role": "saas",
+      "abuse_email": "abuse@telegram.org",
+      "domains": ["telegram.org", "t.me", "telegram.me"],
+      "asns": [],
+      "webform_url": "https://telegram.org/support",
+      "prefers_arf": true
+    },
+    {
+      "name": "WhatsApp",
+      "role": "saas",
+      "abuse_email": "abuse@whatsapp.com",
+      "domains": ["whatsapp.com", "wa.me"],
+      "asns": [],
+      "webform_url": "https://www.whatsapp.com/contact/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Discord",
+      "role": "saas",
+      "abuse_email": "abuse@discordapp.com",
+      "domains": ["discord.com", "discordapp.com", "discord.gg"],
+      "asns": [],
+      "webform_url": "https://support.discord.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Linktree",
+      "role": "saas",
+      "abuse_email": "abuse@linktr.ee",
+      "domains": ["linktr.ee"],
+      "asns": [],
+      "webform_url": "https://linktr.ee/s/about/trust-center/",
+      "prefers_arf": true
     }
   ],
   "cdn_asns": [

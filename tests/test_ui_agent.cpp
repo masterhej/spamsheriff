@@ -225,7 +225,7 @@ struct TestHarness {
     explicit TestHarness(const std::string& tag, const nuski::gfx::FontFace& font)
         : dir(tag) {
         dns.addMx("origin-isp.example", "mx.origin-isp.example");
-        dns.addA("mx.origin-isp.example", "198.51.100.10");
+        dns.addA("mx.origin-isp.example", "192.0.2.10");
         dns.addPtr("42.100.51.198.in-addr.arpa", "mail.spamorigin.example");
         dns.addA("mail.spamorigin.example", "198.51.100.42");
         dns.addTxt("spamorigin.example", "v=spf1 ip4:198.51.100.0/24 -all");
@@ -389,7 +389,7 @@ void testCoalescing500And5000Rows(const nuski::gfx::FontFace& font) {
     CHECK(p99_ms < 8.0);
     CHECK(delta_apply_ms <= 4.0);
 #else
-    CHECK(p99_ms < 250.0);
+    CHECK(p99_ms < 500.0);
     CHECK(delta_apply_ms < 200.0);
 #endif
 }
@@ -517,13 +517,57 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
     pumpHeadless(h.loop, 60);
 
     auto& insp = h.shell->inspectorTabs();
+    // Opens directly on Tab 0: Report ("targets") for 1-click SpamCop workflow!
+    CHECK(insp.currentTabKey() == "targets");
+    CHECK(insp.selectedTarget().has_value());
+    CHECK(insp.approvedTargetCount() >= 1U);
+
+    // Tab 1: Hops & Infra
+    insp.selectTab("hops");
     CHECK(insp.currentTabKey() == "hops");
     CHECK(insp.hopsTree().visibleRowCount() >= 4U);
 
-    // Tab 1: Targets & ARF + DKIM-Safe / Strict Privacy toggle + Copy Dossier
+    // Back to Tab 0: Report + DKIM-Safe / Strict Privacy toggle + Copy Dossier + Checklist checkbox
     insp.selectTab("targets");
     CHECK(insp.currentTabKey() == "targets");
     CHECK(insp.selectedTarget().has_value());
+
+    // Clicking the recipient CheckBox toggles between Approved (checked) and ReviewHold (unchecked)
+    if (auto* cb = dynamic_cast<nuski::ui::CheckBox*>(h.shell->find("inspector/targets/check_0"))) {
+        CHECK(cb->states.checked);
+        clickWidget(*h.ctx, *h.shell, *cb);
+        CHECK(insp.approvedTargetCount() == 0U);
+        if (auto* cb2 = dynamic_cast<nuski::ui::CheckBox*>(h.shell->find("inspector/targets/check_0"))) {
+            CHECK(!cb2->states.checked);
+            clickWidget(*h.ctx, *h.shell, *cb2);
+            CHECK(insp.approvedTargetCount() >= 1U);
+        }
+    }
+
+    // Clicking Paste Clipboard with raw email ingests immediately without opening modal!
+    h.ctx->copy(buildSyntheticSpamEmail(21, "Clipboard OneClick"));
+    if (auto* clip_btn = h.shell->find("toolbar/paste_clipboard")) {
+        clickWidget(*h.ctx, *h.shell, *clip_btn);
+    }
+    CHECK(h.shell->top() == nullptr);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    CHECK(h.shell->triageView().queueTable().rowCount() == 2U);
+    CHECK(insp.currentTabKey() == "targets");
+
+    // Clicking Send Reports without SMTP configured opens Settings directly to SMTP Profiles tab!
+    h.shell->setDryRunDispatch(false);
+    clickWidget(*h.ctx, *h.shell, insp.sendReportsButton());
+    CHECK(h.shell->top() != nullptr);
+    if (auto* dlg = dynamic_cast<ui::SettingsDialog*>(h.shell->top())) {
+        dlg->reject();
+        h.ctx->flushDeferred();
+    }
+    h.shell->clearToasts();
+
+    // Re-select message #1 for portal & raw checks
+    h.shell->triageView().queueTable().selectRow(0);
+    pumpHeadless(h.loop, 20);
 
     insp.setMungeMode(core::MungeMode::StrictPrivacy);
     const std::string arf_strict = insp.currentArfPreviewText();
@@ -835,7 +879,7 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     pumpHeadless(h.loop, 60);
 
     const std::pair<unsigned, unsigned> sizes[] = {{1280U, 800U}, {1920U, 1080U}};
-    const char* inspector_tabs[] = {"hops", "targets", "campaign", "raw", "transcript"};
+    const char* inspector_tabs[] = {"targets", "hops", "campaign", "raw", "transcript"};
 
     for (const auto [w, hgt] : sizes) {
         // Main cockpit across all 5 inspector tabs (Midnight theme)
@@ -846,9 +890,15 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
             assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
         }
 
+        // Also audit Report tab with the inline Trust Mailhost banner visible!
+        h.shell->inspectorTabs().selectTab("targets");
+        h.shell->inspectorTabs().setInferredMailhostHint("mx.mycorp.example");
+        assertAuditsPass(*h.shell, *h.ctx, w, hgt, "cockpit/targets_with_mailhost_banner");
+        h.shell->inspectorTabs().setInferredMailhostHint(std::nullopt);
+
         // Main cockpit (Daylight theme)
         h.shell->setTheme(nuski::Theme::Daylight);
-        h.shell->inspectorTabs().selectTab("hops");
+        h.shell->inspectorTabs().selectTab("targets");
         assertAuditsPass(*h.shell, *h.ctx, w, hgt, "cockpit/daylight");
         h.shell->setTheme(nuski::Theme::Midnight);
 

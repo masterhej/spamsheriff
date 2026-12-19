@@ -797,7 +797,8 @@ void testEndToEndDkimSafeArfCryptoVerification() {
             int64_t origin_target_id = 0;
             for (const auto& t : detail->targets) {
                 if (t.role == core::TargetRole::OriginNetwork &&
-                    t.decision_state == core::DecisionState::Draft) {
+                    (t.decision_state == core::DecisionState::Draft ||
+                     t.decision_state == core::DecisionState::Approved)) {
                     origin_target_id = t.id;
                     break;
                 }
@@ -1422,6 +1423,129 @@ void testDirectoryWatcherHardening() {
     reactor.stop();
 }
 
+// --- Test (f): Zero-Config First Paste, DKIM _domainkey Passive Safety, ESP/SaaS Dedup & Trust Mailhost ---
+void testZeroConfigEspSaasDedupAndDkimCanary() {
+    std::cout << "[RUN] testZeroConfigEspSaasDedupAndDkimCanary\n";
+
+    // 1. Standard DNS service underscore labels (_domainkey, _dmarc) must NOT trigger canary false positives,
+    //    while high-entropy per-recipient selectors MUST still be flagged!
+    {
+        const auto clean_dkim = core::detectCanarySubdomain("s1._domainkey", {});
+        CHECK(!clean_dkim.is_canary);
+        const auto clean_dmarc = core::detectCanarySubdomain("_dmarc", {});
+        CHECK(!clean_dmarc.is_canary);
+        const auto real_canary = core::detectCanarySubdomain("9f8e7d6c5b4a._domainkey", {});
+        CHECK(real_canary.is_canary);
+    }
+
+    // 2. Zero-config first paste (0 configured mailhosts):
+    //    - Top LMTP hop skipped, external injection IP inferred (198.51.100.77 -> mx.myhost.example)
+    //    - SendGrid numeric account ID (118475432) extracted into operator_name & ARF X-ESP-Account-Ref
+    //    - Calendly + Telegram matched as SaaS abuse desks (not registrar lookups)
+    //    - Clean targets deduplicated & pre-approved while Auto-Send remains strictly locked!
+    TempDir tmp("zero_config_dedup");
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 90);
+
+    const std::string raw_spam =
+        "Return-Path: <bounces+118475432-abcd-victim=example.org@em5106.spammershop.example>\r\n"
+        "Delivered-To: victim@example.org\r\n"
+        "Received: from mx.myhost.example\r\n"
+        " by mx.myhost.example with LMTP id LMTP001\r\n"
+        " for <victim@example.org>; " + recent_date + "\r\n"
+        "Received: from o1.outbound-mail.sendgrid.net ([198.51.100.77])\r\n"
+        " by mx.myhost.example with esmtps id QZCFG77\r\n"
+        " for victim@example.org; " + recent_date + "\r\n"
+        "Received: from MTE4NDc1NDMy (unknown) by geopod-ismtpd-25 (SG) with HTTP\r\n"
+        " id sg-test-1; " + recent_date + "\r\n"
+        "From: Promo <noreply@spammershop.example>\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Partnership offer\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <zcfg-1@geopod-ismtpd-25>\r\n"
+        "X-SG-EID: u001.test-eid-token\r\n"
+        "\r\n"
+        "Book a call: https://calendly.com/spammeracct/30min\r\n"
+        "Telegram: https://t.me/spammer_handle\r\n";
+
+    test::MockDnsResolver mock_dns;
+    mock_dns.addTxt("em5106.spammershop.example", "v=spf1 ip4:198.51.100.0/24 -all");
+    mock_dns.addMx("sendgrid.com", "mx.sendgrid.com", 10);
+    mock_dns.addA("mx.sendgrid.com", "192.0.2.10");
+    mock_dns.addMx("calendly.com", "mx.calendly.com", 10);
+    mock_dns.addA("mx.calendly.com", "192.0.2.11");
+    mock_dns.addMx("telegram.org", "mx.telegram.org", 10);
+    mock_dns.addA("mx.telegram.org", "192.0.2.12");
+    mock_dns.addMx("example-operator.test", "mx.example-operator.test", 10);
+    mock_dns.addA("mx.example-operator.test", "192.0.2.13");
+
+    cli::EngineOptions opts;
+    opts.data_dir = tmp.path / "data";
+    opts.dns_override = &mock_dns;
+    opts.whodis_engine_path = SPAMKILLER_MOCK_WHODIS;
+    opts.evaluation_time_override = now_ts;
+
+    cli::EngineFacade engine(opts);
+    CHECK(engine.initialize());
+    CHECK(engine.listMailhosts().empty());
+
+    engine.ingestRawBytes(raw_spam, core::IngestSource::Paste);
+    CHECK(engine.waitUntilIdle(15s));
+
+    // Auto-Send MUST remain locked until mailhost is trusted + Canary verified!
+    CHECK(!engine.canEnableAutoSend(0));
+
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 1U);
+    if (!rows.empty()) {
+        CHECK(rows[0].injection_ip == "198.51.100.77");
+        const auto detail = engine.getMessageDetail(rows[0].msg_id);
+        CHECK(detail.has_value());
+        if (detail.has_value()) {
+            bool saw_sendgrid = false;
+            bool saw_calendly = false;
+            bool saw_telegram = false;
+            int64_t sendgrid_tid = 0;
+            std::unordered_set<std::string> seen_contacts;
+            for (const auto& t : detail->targets) {
+                CHECK(!t.abuse_contact.empty());
+                CHECK(seen_contacts.insert(core::toLowerAscii(t.abuse_contact)).second);
+                if (t.abuse_contact == "abuse@sendgrid.com") {
+                    saw_sendgrid = true;
+                    sendgrid_tid = t.id;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("118475432") != std::string::npos);
+                } else if (t.abuse_contact == "abuse@calendly.com") {
+                    saw_calendly = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.abuse_contact == "abuse@telegram.org") {
+                    saw_telegram = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+            }
+            CHECK(saw_sendgrid);
+            CHECK(saw_calendly);
+            CHECK(saw_telegram);
+
+            if (sendgrid_tid > 0) {
+                const auto arf = engine.buildArfForTarget(sendgrid_tid);
+                CHECK(arf.ok);
+                CHECK(arf.rfc5322_message.find("X-ESP-Account-Ref: 118475432") != std::string::npos);
+                CHECK(arf.rfc5322_message.find("Source-IP: 198.51.100.77") != std::string::npos);
+            }
+        }
+    }
+
+    // 1-click trustMailhostDomain saves DirectIngress mailhost without duplicating on repeat call.
+    const auto mh_id = engine.trustMailhostDomain("mx.myhost.example");
+    CHECK(mh_id.has_value());
+    const auto mh_id_dup = engine.trustMailhostDomain("MX.MYHOST.EXAMPLE.");
+    CHECK(mh_id_dup.has_value() && mh_id.has_value() && *mh_id_dup == *mh_id);
+    CHECK(engine.listMailhosts().size() == 1U);
+
+    engine.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -1433,6 +1557,7 @@ int main() {
     testConcurrentTwoProcessDispatchRace();
     testDispatchDigestMissingBlobMultiProfileAndRestart();
     testDirectoryWatcherHardening();
+    testZeroConfigEspSaasDedupAndDkimCanary();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

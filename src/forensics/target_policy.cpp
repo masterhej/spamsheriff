@@ -589,6 +589,27 @@ const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperator(
     return nullptr;
 }
 
+const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperatorByOrgName(
+    std::string_view org_name) const {
+    const std::string norm = core::toLowerAscii(trimAscii(org_name));
+    if (norm.size() < 4U) {
+        return nullptr;
+    }
+    for (const auto& op : verified_operators_) {
+        const std::string op_low = core::toLowerAscii(trimAscii(op.name));
+        if (op_low.empty()) {
+            continue;
+        }
+        if (norm == op_low) {
+            return &op;
+        }
+        if (op_low.size() >= 6U && norm.find(op_low) != std::string::npos) {
+            return &op;
+        }
+    }
+    return nullptr;
+}
+
 AutoSendLockStatus TargetPolicyEngine::evaluateAutoSendLock(
     const std::vector<core::MailhostRecord>& mailhosts,
     const std::optional<core::ProfileRecord>& active_smtp_profile) {
@@ -828,8 +849,30 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             const uint32_t eff_asn = (candidate.resource_asn != 0U)
                 ? candidate.resource_asn
                 : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
-            if (const auto* op = findVerifiedOperator({}, resource_host, eff_asn);
-                op != nullptr && !op->abuse_email.empty()) {
+            const VerifiedOperatorEntry* op = findVerifiedOperator({}, resource_host, eff_asn);
+            if (op == nullptr && candidate.role == core::TargetRole::OriginNetwork &&
+                candidate.whodis.has_value() && candidate.whodis->ok) {
+                op = findVerifiedOperatorByOrgName(candidate.whodis->org_name);
+                if (op == nullptr) {
+                    for (const auto& ent : candidate.whodis->entities) {
+                        bool is_org_role = false;
+                        for (const auto& r : ent.roles) {
+                            const std::string rl = core::toLowerAscii(r);
+                            if (rl == "registrant" || rl == "organization" || rl == "network") {
+                                is_org_role = true;
+                                break;
+                            }
+                        }
+                        if (is_org_role) {
+                            op = findVerifiedOperatorByOrgName(ent.name);
+                            if (op != nullptr) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (op != nullptr && !op->abuse_email.empty()) {
                 (void)tryAcceptEmailCandidate(op->abuse_email, "curated_abuse_routing");
                 if (out.record.operator_name.empty()) {
                     out.record.operator_name = op->name;

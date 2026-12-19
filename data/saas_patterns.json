@@ -186,6 +186,70 @@
       "host_suffixes": ["notion.site", "notion.so"],
       "abuse_email": "abuse@makenotion.com",
       "webform_url": "https://www.notion.so/help"
+    },
+    {
+      "id": "calendly",
+      "operator": "Calendly",
+      "kind": "scheduling",
+      "host_suffixes": ["calendly.com"],
+      "abuse_email": "abuse@calendly.com",
+      "webform_url": "https://help.calendly.com/"
+    },
+    {
+      "id": "cal_com",
+      "operator": "Cal.com",
+      "kind": "scheduling",
+      "host_suffixes": ["cal.com"],
+      "abuse_email": "abuse@cal.com",
+      "webform_url": "https://cal.com/"
+    },
+    {
+      "id": "telegram",
+      "operator": "Telegram",
+      "kind": "messaging",
+      "host_exact": ["t.me", "telegram.me", "telegram.dog", "telegram.org"],
+      "abuse_email": "abuse@telegram.org",
+      "webform_url": "https://telegram.org/support"
+    },
+    {
+      "id": "whatsapp",
+      "operator": "WhatsApp",
+      "kind": "messaging",
+      "host_exact": ["wa.me", "chat.whatsapp.com", "api.whatsapp.com"],
+      "abuse_email": "abuse@whatsapp.com",
+      "webform_url": "https://www.whatsapp.com/contact/"
+    },
+    {
+      "id": "discord",
+      "operator": "Discord",
+      "kind": "messaging",
+      "host_exact": ["discord.gg", "discord.com", "discordapp.com"],
+      "abuse_email": "abuse@discordapp.com",
+      "webform_url": "https://support.discord.com/"
+    },
+    {
+      "id": "linktree",
+      "operator": "Linktree",
+      "kind": "landing",
+      "host_exact": ["linktr.ee"],
+      "abuse_email": "abuse@linktr.ee",
+      "webform_url": "https://linktr.ee/s/about/trust-center/"
+    },
+    {
+      "id": "airtable",
+      "operator": "Airtable",
+      "kind": "form",
+      "host_suffixes": ["airtable.com"],
+      "abuse_email": "abuse@airtable.com",
+      "webform_url": "https://www.airtable.com/company/trust"
+    },
+    {
+      "id": "tally",
+      "operator": "Tally",
+      "kind": "form",
+      "host_suffixes": ["tally.so"],
+      "abuse_email": "abuse@tally.so",
+      "webform_url": "https://tally.so/help/report-abuse"
     }
   ]
 }

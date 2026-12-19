@@ -167,6 +167,8 @@ public:
         std::string_view contact_email,
         std::string_view domain,
         uint32_t asn) const;
+    [[nodiscard]] const VerifiedOperatorEntry* findVerifiedOperatorByOrgName(
+        std::string_view org_name) const;
 
     // Evaluates the Fail-Closed Auto-Send Lock:
     // locked OFF unless >= 1 DirectIngress mailhost AND active SMTP profile canary_verified_at > 0.

@@ -1083,6 +1083,127 @@ ReceivedChainResult walkReceivedChain(
     return result;
 }
 
+ReceivedChainResult inferInboundBoundaryWhenUncalibrated(const core::ParsedMessage& msg) {
+    ReceivedChainResult result;
+
+    struct IndexedReceived {
+        uint32_t header_index = 0;
+        core::ReceivedHop hop;
+    };
+    std::vector<IndexedReceived> parsed_hops;
+    uint32_t hop_idx = 0;
+    for (const auto& h : msg.headers) {
+        if (h.name_lower == "received") {
+            parsed_hops.push_back(IndexedReceived{
+                h.header_index,
+                parseReceivedHeader(h.value_utf8, hop_idx++),
+            });
+        }
+    }
+    if (parsed_hops.empty() && !msg.received_hops.empty()) {
+        for (const auto& rh : msg.received_hops) {
+            parsed_hops.push_back(IndexedReceived{
+                rh.hop_index,
+                parseReceivedHeader(rh.raw_line_utf8, hop_idx++),
+            });
+        }
+    }
+
+    // Detect non-ARC forwarder markers across headers (same guard as walkReceivedChain).
+    for (const auto& h : msg.headers) {
+        if (h.name_lower == "x-forwarded-to") {
+            result.forwarder_detected = true;
+            pushUnique(result.forwarder_markers, "x-forwarded-to");
+        } else if (h.name_lower == "list-id") {
+            result.forwarder_detected = true;
+            pushUnique(result.forwarder_markers, "list-id");
+        } else if (h.name_lower.rfind("resent-", 0) == 0U) {
+            result.forwarder_detected = true;
+            pushUnique(result.forwarder_markers, h.name_lower);
+        } else if (h.name_lower == "return-path" || h.name_lower == "received" ||
+                   h.name_lower == "delivered-to" || h.name_lower == "x-original-to" ||
+                   h.name_lower == "from" || h.name_lower == "to") {
+            if (containsCaseInsensitive(h.value_utf8, "srs0=")) {
+                result.forwarder_detected = true;
+                pushUnique(result.forwarder_markers, "srs0");
+            }
+            if (containsCaseInsensitive(h.value_utf8, "srs1=")) {
+                result.forwarder_detected = true;
+                pushUnique(result.forwarder_markers, "srs1");
+            }
+        }
+    }
+    if (msg.has_forwarder_markers && !result.forwarder_detected) {
+        result.forwarder_detected = true;
+        pushUnique(result.forwarder_markers, "parser_forwarder_marker");
+    }
+    if (result.forwarder_detected) {
+        pushUnique(result.anomalies, "FORWARDER_DETECTED_HOLD");
+    }
+
+    // Walk top-down skipping internal/LMTP/no-IP/private-IP delivery hops to find the
+    // first externally connected public IPv4/IPv6 peer.
+    bool boundary_found = false;
+    int64_t earliest_ts = 0;
+
+    for (std::size_t i = 0; i < parsed_hops.size(); ++i) {
+        auto& hop = parsed_hops[i].hop;
+        if (boundary_found) {
+            hop.trust_class = core::TrustClass::UntrustedBelowBoundary;
+            continue;
+        }
+        if (hop.timestamp_utc > 0) {
+            earliest_ts = hop.timestamp_utc;
+        }
+        if (hop.from_ip.empty() || isPrivateOrSpecialIp(hop.from_ip)) {
+            hop.trust_class = core::TrustClass::TrustedIngress;
+            continue;
+        }
+        if (isGlobalUnicastIp(hop.from_ip)) {
+            boundary_found = true;
+            result.has_trusted_boundary = true;
+            result.inferred_boundary = true;
+            result.injection_hop_index = static_cast<int32_t>(i);
+            result.injection_ip = hop.from_ip;
+            result.injection_helo = hop.helo;
+            result.injection_rdns = hop.rdns;
+            result.injection_queue_id = hop.queue_id;
+            result.trusted_by_host = hop.by_host;
+            result.arrival_date_utc = (hop.timestamp_utc > 0) ? hop.timestamp_utc : earliest_ts;
+            hop.trust_class = core::TrustClass::InjectionBoundary;
+            pushUnique(result.anomalies, "INFERRED_BOUNDARY_UNCONFIGURED_MAILHOST");
+            continue;
+        }
+        hop.trust_class = core::TrustClass::UntrustedBelowBoundary;
+    }
+
+    if (!boundary_found) {
+        pushUnique(result.anomalies, "NO_TRUSTED_MAILHOST_CONFIGURED");
+        for (auto& ih : parsed_hops) {
+            ih.hop.trust_class = core::TrustClass::UntrustedBelowBoundary;
+            pushUnique(ih.hop.anomaly_flags, "NO_TRUSTED_MAILHOST_CONFIGURED");
+        }
+    } else {
+        const std::size_t skew_limit = static_cast<std::size_t>(result.injection_hop_index);
+        for (std::size_t i = 0; i < skew_limit && i + 1U < parsed_hops.size(); ++i) {
+            const int64_t newer_ts = parsed_hops[i].hop.timestamp_utc;
+            const int64_t older_ts = parsed_hops[i + 1U].hop.timestamp_utc;
+            if (newer_ts > 0 && older_ts > 0 &&
+                (older_ts - newer_ts) > kClockSkewBackwardThresholdSeconds) {
+                result.has_clock_skew = true;
+                pushUnique(parsed_hops[i].hop.anomaly_flags, "CLOCK_SKEW_BACKWARD");
+                pushUnique(result.anomalies, "CLOCK_SKEW_BACKWARD");
+            }
+        }
+    }
+
+    result.hops.reserve(parsed_hops.size());
+    for (auto& ih : parsed_hops) {
+        result.hops.push_back(std::move(ih.hop));
+    }
+    return result;
+}
+
 MailhostCalibrationResult calibrateMailhostsFromSamples(
     const std::vector<core::ParsedMessage>& samples,
     const core::IPslLookup* psl,

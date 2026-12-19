@@ -880,13 +880,19 @@ CanaryCheckResult detectCanarySubdomain(
     std::string concat;
     concat.reserve(lower.size());
 
+    auto isDnsProtocolLabel = [](std::string_view lbl) noexcept {
+        return lbl == "_domainkey" || lbl == "_dmarc" || lbl == "_spf" ||
+               lbl == "_mta-sts" || lbl == "_smtp" || lbl == "_tls" ||
+               lbl == "_bimi" || lbl == "_adsp";
+    };
+
     std::size_t pos = 0;
     while (pos <= lower.size()) {
         const std::size_t dot = lower.find('.', pos);
         const std::string_view lbl = (dot == std::string::npos)
             ? std::string_view(lower).substr(pos)
             : std::string_view(lower).substr(pos, dot - pos);
-        if (!lbl.empty()) {
+        if (!lbl.empty() && !isDnsProtocolLabel(lbl)) {
             labels.emplace_back(lbl);
             concat.append(lbl);
         }

@@ -7,6 +7,7 @@
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/layout.h>
+#include <nuski/ui/scroll_area.h>
 #include <nuski/ui/text_controls.h>
 
 #include <cstdint>
@@ -18,9 +19,9 @@
 
 namespace spamkiller::ui {
 
-// Right-pane 5-tab forensic inspector:
-//   Tab 0 ("hops"):       Received chain TreeView + Auth summary + Extracted artifacts
-//   Tab 1 ("targets"):    Target selector, DKIM-Safe / Strict Privacy toggle, triage/dossier/portal actions, ARF preview
+// Right-pane 5-tab forensic inspector (opens directly on Report for 1-click workflow):
+//   Tab 0 ("targets"):    1-click recipient checklist, Send Reports (N), privacy toggle, dossier/portal, ARF preview
+//   Tab 1 ("hops"):       Received chain TreeView + Auth summary + Extracted artifacts
 //   Tab 2 ("campaign"):   Campaign cluster metadata
 //   Tab 3 ("raw"):        Read-only sanitized raw source preview
 //   Tab 4 ("transcript"): Read-only redacted SMTP/IMAP wire transcript
@@ -35,6 +36,7 @@ public:
     InspectorTabs();
 
     void setMessageDetail(std::optional<core::MessageDetail> detail);
+    void setInferredMailhostHint(std::optional<std::string> hostname);
     void appendLiveTranscriptLine(std::string_view line);
     void clearLiveTranscript();
 
@@ -43,6 +45,7 @@ public:
     [[nodiscard]] core::MungeMode selectedMungeMode() const noexcept;
     void setMungeMode(core::MungeMode mode);
     [[nodiscard]] std::optional<core::TargetRecord> selectedTarget() const;
+    [[nodiscard]] std::size_t approvedTargetCount() const noexcept;
     [[nodiscard]] std::string currentArfPreviewText() const;
     [[nodiscard]] std::string currentRawPreviewText() const;
     [[nodiscard]] std::string currentTranscriptText() const;
@@ -58,9 +61,14 @@ public:
     [[nodiscard]] nuski::ui::TabBar& tabBar() noexcept { return *tab_bar_; }
     [[nodiscard]] nuski::ui::TreeView& hopsTree() noexcept { return *hops_tree_; }
     [[nodiscard]] nuski::ui::SegmentedControl& mungeControl() noexcept { return *munge_seg_; }
+    [[nodiscard]] nuski::ui::Button& sendReportsButton() noexcept { return *send_reports_btn_; }
 
     nuski::Signal<int64_t> approveTargetRequested;
     nuski::Signal<int64_t> holdTargetRequested;
+    nuski::Signal<int64_t> selectAllTargetsRequested;
+    nuski::Signal<int64_t> selectNoTargetsRequested;
+    nuski::Signal<int64_t> sendMessageReportsRequested;
+    nuski::Signal<std::string> trustMailhostRequested;
     nuski::Signal<std::string> suppressContactRequested;
     nuski::Signal<int64_t, core::MungeMode> mungeModeChanged;
     nuski::Signal<std::string> statusNotification;
@@ -68,7 +76,8 @@ public:
 private:
     void rebuildHopsTab();
     void rebuildTargetsTab();
-    void rebuildTargetSelector();
+    void rebuildChecklist();
+    void selectTargetIndex(std::size_t idx);
     void refreshSelectedTargetView();
     void rebuildCampaignTab();
     void rebuildRawTab();
@@ -78,20 +87,32 @@ private:
     void onOpenPortal();
 
     nuski::ui::Label* header_label_ = nullptr;
+    nuski::ui::FlexBox* mailhost_banner_ = nullptr;
+    nuski::ui::Label* mailhost_banner_label_ = nullptr;
+    nuski::ui::Button* trust_mailhost_btn_ = nullptr;
     nuski::ui::TabBar* tab_bar_ = nullptr;
     nuski::ui::StackBox* stack_ = nullptr;
 
-    // Tab 0: Hops
-    nuski::ui::Label* auth_summary_label_ = nullptr;
-    nuski::ui::TreeView* hops_tree_ = nullptr;
+    struct ChecklistRowWidgets {
+        int64_t target_id = 0;
+        nuski::ui::CheckBox* check = nullptr;
+        nuski::ui::Button* select_btn = nullptr;
+    };
 
-    // Tab 1: Targets & ARF
-    nuski::ui::FlexBox* target_selector_slot_ = nullptr;
-    nuski::ui::ComboBox* target_selector_ = nullptr;
+    // Tab 0: Report (Checklist + 1-click Send + ARF preview)
+    nuski::ui::Label* recipients_header_label_ = nullptr;
+    nuski::ui::ScrollArea* checklist_scroll_ = nullptr;
+    nuski::ui::FlexBox* checklist_items_ = nullptr;
+    std::vector<ChecklistRowWidgets> checklist_rows_;
+    nuski::ui::Button* send_reports_btn_ = nullptr;
     nuski::ui::Label* target_meta_label_ = nullptr;
     nuski::ui::SegmentedControl* munge_seg_ = nullptr;
     nuski::ui::Label* target_status_label_ = nullptr;
     nuski::ui::TextEdit* arf_preview_edit_ = nullptr;
+
+    // Tab 1: Hops
+    nuski::ui::Label* auth_summary_label_ = nullptr;
+    nuski::ui::TreeView* hops_tree_ = nullptr;
 
     // Tab 2: Campaign
     nuski::ui::Label* camp_cluster_label_ = nullptr;
@@ -109,8 +130,10 @@ private:
     nuski::ui::TextEdit* transcript_edit_ = nullptr;
 
     std::optional<core::MessageDetail> detail_;
+    std::optional<std::string> inferred_mailhost_;
     std::size_t selected_target_index_ = 0;
     bool syncing_munge_control_ = false;
+    bool syncing_checklist_ = false;
     std::string live_transcript_lines_;
 
     ArfPreviewBuilder arf_builder_;

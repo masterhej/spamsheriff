@@ -121,6 +121,7 @@ public:
         std::string kind,
         std::string reason) override;
     void sendApprovedBatch(int64_t smtp_profile_id, bool dry_run) override;
+    void sendApprovedForMessage(int64_t msg_id, int64_t smtp_profile_id, bool dry_run);
 
     [[nodiscard]] std::vector<core::RowSummary> listRowSummaries() const override;
     [[nodiscard]] std::optional<core::MessageDetail> getMessageDetail(int64_t msg_id) const override;
@@ -155,7 +156,8 @@ public:
         int64_t profile_id,
         bool dry_run,
         std::vector<DispatchItemResult>* results_out = nullptr,
-        std::string* error = nullptr);
+        std::string* error = nullptr,
+        std::optional<int64_t> filter_msg_id = std::nullopt);
 
     // Mailhost Calibration, IMAP Pull & Watch Folder
     [[nodiscard]] forensics::MailhostCalibrationResult calibrateMailhostsFromDir(
@@ -191,6 +193,9 @@ public:
 
     [[nodiscard]] std::optional<int64_t> addMailhost(
         const core::MailhostRecord& mh,
+        std::string* error = nullptr);
+    [[nodiscard]] std::optional<int64_t> trustMailhostDomain(
+        std::string_view hostname,
         std::string* error = nullptr);
     [[nodiscard]] bool deleteMailhost(int64_t mailhost_id, std::string* error = nullptr);
     [[nodiscard]] std::vector<core::MailhostRecord> listMailhosts() const;

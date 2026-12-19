@@ -20,38 +20,99 @@ std::string formatConfidence(double conf) {
     return std::string(buf);
 }
 
-std::string formatTargetOption(const core::TargetRecord& t, std::size_t index) {
-    std::string label = "#" + std::to_string(index + 1U) + " [" +
-                        std::string(core::toString(t.role)) + "] ";
-    if (!t.operator_name.empty()) {
-        label += toSafeAsciiLine(t.operator_name, 32U) + " - ";
+std::string shortDecisionTag(core::DecisionState st) {
+    switch (st) {
+        case core::DecisionState::Approved: return "Ready";
+        case core::DecisionState::Accepted: return "Sent";
+        case core::DecisionState::Queued: return "Queued";
+        case core::DecisionState::Sending: return "Sending";
+        case core::DecisionState::Draft: return "Draft";
+        case core::DecisionState::ReviewHold: return "Held";
+        case core::DecisionState::Suppressed: return "Suppressed";
+        case core::DecisionState::Deferred: return "Retry";
+        case core::DecisionState::Rejected: return "Bounced";
+        case core::DecisionState::DeliveryUnknown: return "Unconfirmed";
+        case core::DecisionState::Skipped: return "Skipped";
     }
-    label += toSafeAsciiLine(t.abuse_contact.empty() ? "(no contact)" : t.abuse_contact, 48U);
+    return "Held";
+}
+
+std::string formatChecklistRowLabel(const core::TargetRecord& t) {
+    const std::string contact =
+        toSafeAsciiLine(t.abuse_contact.empty() ? "(no contact)" : t.abuse_contact, 48U);
+    std::string label = contact;
+    if (!t.operator_name.empty()) {
+        label += "  -  " + toSafeAsciiLine(t.operator_name, 80U);
+    }
+    label += "  [" + shortDecisionTag(t.decision_state) + "]";
     return label;
+}
+
+bool isTargetCheckedInChecklist(const core::TargetRecord& t) noexcept {
+    return t.decision_state == core::DecisionState::Approved ||
+           t.decision_state == core::DecisionState::Queued ||
+           t.decision_state == core::DecisionState::Sending ||
+           t.decision_state == core::DecisionState::Accepted;
+}
+
+bool isTargetCheckable(const core::TargetRecord& t) noexcept {
+    return !t.abuse_contact.empty() &&
+           t.decision_state != core::DecisionState::Accepted &&
+           t.decision_state != core::DecisionState::Queued &&
+           t.decision_state != core::DecisionState::Sending &&
+           t.decision_state != core::DecisionState::Suppressed;
 }
 
 } // namespace
 
 InspectorTabs::InspectorTabs()
-    : nuski::ui::FlexBox(nuski::ui::Direction::Column, 8.f, 6.f) {
+    : nuski::ui::FlexBox(nuski::ui::Direction::Column, 6.f, 6.f) {
     semanticId = "inspector";
     accessibleName = "Message Inspector";
     curated_portal_urls_ = dispatch::WebformDossierExporter::loadCuratedPortalUrls();
 
-    auto& hdr = emplace<nuski::ui::Label>("Select a message to inspect", 14.f, false);
+    auto& hdr = emplace<nuski::ui::Label>("Paste or drop spam to inspect & report", 14.f, false);
     hdr.semanticId = "inspector/header";
     hdr.allowElide = true;
     hdr.flexShrink = 0.f;
     header_label_ = &hdr;
 
+    // Optional 1-click inline banner when SPAMKILLER auto-detected the user's inbound MX on first run.
+    auto& mh_bar = emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 4.f);
+    mh_bar.semanticId = "inspector/mailhost_banner";
+    mh_bar.align = nuski::ui::Align::Center;
+    mh_bar.flexShrink = 0.f;
+    mh_bar.visible = false;
+    mailhost_banner_ = &mh_bar;
+
+    auto& mh_lbl = mh_bar.emplace<nuski::ui::Label>("", 12.f, true);
+    mh_lbl.semanticId = "inspector/mailhost_banner/label";
+    mh_lbl.allowElide = true;
+    mh_lbl.flexGrow = 1.f;
+    mailhost_banner_label_ = &mh_lbl;
+
+    auto& trust_btn = mh_bar.emplace<nuski::ui::Button>("Trust Mailhost", nuski::ui::ButtonVariant::Tonal);
+    trust_btn.semanticId = "inspector/trust_mailhost";
+    trust_btn.minSize = {118.f, 28.f};
+    trust_btn.flexShrink = 0.f;
+    trust_mailhost_btn_ = &trust_btn;
+
+    keep(trust_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                   [](InspectorTabs& self) {
+                                       if (self.inferred_mailhost_.has_value() &&
+                                           !self.inferred_mailhost_->empty()) {
+                                           self.trustMailhostRequested.emit(*self.inferred_mailhost_);
+                                       }
+                                   }));
+
     auto& tabs = emplace<nuski::ui::TabBar>();
     tabs.semanticId = "inspector/tabs";
     tabs.flexShrink = 0.f;
-    auto& t0 = tabs.addTab("hops", "Hops");
-    t0.minSize = {48.f, 30.f};
+    auto& t0 = tabs.addTab("targets", "Report");
+    t0.minSize = {64.f, 30.f};
     t0.flexShrink = 0.f;
-    auto& t1 = tabs.addTab("targets", "Targets & ARF");
-    t1.minSize = {96.f, 30.f};
+    auto& t1 = tabs.addTab("hops", "Hops");
+    t1.minSize = {48.f, 30.f};
     t1.flexShrink = 0.f;
     auto& t2 = tabs.addTab("campaign", "Campaign");
     t2.minSize = {72.f, 30.f};
@@ -70,7 +131,153 @@ InspectorTabs::InspectorTabs()
     stack.minSize = {240.f, 180.f};
     stack_ = &stack;
 
-    // --- Page 0: Hops & Infra ---
+    // --- Page 0: Report (Default Tab - SpamCop-simple 1-click checklist & Send) ---
+    {
+        auto& page = stack.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 6.f, 2.f);
+        page.semanticId = "inspector/page_targets";
+
+        auto& list_hdr = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
+        list_hdr.semanticId = "inspector/targets/checklist_header";
+        list_hdr.align = nuski::ui::Align::Center;
+        list_hdr.flexShrink = 0.f;
+
+        auto& r_lbl = list_hdr.emplace<nuski::ui::Label>(
+            "Paste or drop spam to identify abuse desks:", 13.f, false);
+        r_lbl.semanticId = "inspector/targets/recipients_header";
+        r_lbl.allowElide = true;
+        r_lbl.flexGrow = 1.f;
+        recipients_header_label_ = &r_lbl;
+
+        auto& all_btn = list_hdr.emplace<nuski::ui::Button>("All", nuski::ui::ButtonVariant::Ghost);
+        all_btn.semanticId = "inspector/targets/check_all";
+        all_btn.minSize = {44.f, 28.f};
+        all_btn.flexShrink = 0.f;
+
+        auto& none_btn = list_hdr.emplace<nuski::ui::Button>("None", nuski::ui::ButtonVariant::Ghost);
+        none_btn.semanticId = "inspector/targets/check_none";
+        none_btn.minSize = {52.f, 28.f};
+        none_btn.flexShrink = 0.f;
+
+        auto& scroll = page.emplace<nuski::ui::ScrollArea>();
+        scroll.semanticId = "inspector/targets/checklist_scroll";
+        scroll.accessibleName = "Abuse Report Recipients";
+        scroll.preferred = {320.f, 152.f};
+        scroll.minSize = {220.f, 112.f};
+        scroll.flexShrink = 0.f;
+        checklist_scroll_ = &scroll;
+
+        auto& items = scroll.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 4.f, 4.f);
+        items.semanticId = "inspector/targets/checklist_items";
+        checklist_items_ = &items;
+
+        auto& primary_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
+        primary_row.semanticId = "inspector/targets/primary_actions";
+        primary_row.align = nuski::ui::Align::Center;
+        primary_row.flexShrink = 0.f;
+
+        auto& send_btn = primary_row.emplace<nuski::ui::Button>(
+            "Send Reports", nuski::ui::ButtonVariant::Primary);
+        send_btn.semanticId = "inspector/targets/send_reports";
+        send_btn.minSize = {144.f, 34.f};
+        send_btn.flexShrink = 0.f;
+        send_reports_btn_ = &send_btn;
+
+        auto& copy_btn = primary_row.emplace<nuski::ui::Button>(
+            "Copy Dossier", nuski::ui::ButtonVariant::Tonal);
+        copy_btn.semanticId = "inspector/targets/copy_dossier";
+        copy_btn.minSize = {104.f, 30.f};
+        copy_btn.flexShrink = 0.f;
+
+        auto& open_btn = primary_row.emplace<nuski::ui::Button>(
+            "Open Portal", nuski::ui::ButtonVariant::Tonal);
+        open_btn.semanticId = "inspector/targets/open_portal";
+        open_btn.minSize = {96.f, 30.f};
+        open_btn.flexShrink = 0.f;
+
+        auto& suppress_btn = primary_row.emplace<nuski::ui::Button>(
+            "Suppress", nuski::ui::ButtonVariant::Danger);
+        suppress_btn.semanticId = "inspector/targets/suppress";
+        suppress_btn.minSize = {82.f, 30.f};
+        suppress_btn.flexShrink = 0.f;
+
+        auto& munge_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+        munge_row.semanticId = "inspector/targets/munge_row";
+        munge_row.align = nuski::ui::Align::Center;
+        munge_row.flexShrink = 0.f;
+
+        auto& munge_lbl = munge_row.emplace<nuski::ui::Label>("Privacy:", 12.f, true);
+        munge_lbl.semanticId = "inspector/targets/munge_label";
+        munge_lbl.flexShrink = 0.f;
+
+        auto& munge = munge_row.emplace<nuski::ui::SegmentedControl>(
+            std::vector<std::string>{"DKIM-Safe", "Strict Privacy"}, 0U);
+        munge.semanticId = "inspector/targets/munge";
+        munge.accessibleName = "ARF Privacy Munge Mode";
+        munge.flexShrink = 0.f;
+        munge_seg_ = &munge;
+
+        auto& status_lbl = munge_row.emplace<nuski::ui::Label>("Ready.", 12.f, true);
+        status_lbl.semanticId = "inspector/targets/status";
+        status_lbl.allowElide = true;
+        status_lbl.flexGrow = 1.f;
+        target_status_label_ = &status_lbl;
+
+        auto& meta_lbl = page.emplace<nuski::ui::Label>("No target selected.", 12.f, true);
+        meta_lbl.semanticId = "inspector/targets/meta";
+        meta_lbl.allowElide = true;
+        meta_lbl.flexShrink = 0.f;
+        target_meta_label_ = &meta_lbl;
+
+        auto& arf_edit = page.emplace<nuski::ui::TextEdit>();
+        arf_edit.semanticId = "inspector/targets/arf_preview";
+        arf_edit.accessibleName = "ARF Report Preview";
+        arf_edit.placeholder = "Click any recipient above to preview the exact ARF abuse email.";
+        arf_edit.readOnly = true;
+        arf_edit.flexGrow = 1.f;
+        arf_edit.minSize = {200.f, 110.f};
+        arf_preview_edit_ = &arf_edit;
+
+        keep(all_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                     [](InspectorTabs& self) {
+                                         if (self.detail_.has_value()) {
+                                             self.selectAllTargetsRequested.emit(self.detail_->message.id);
+                                         }
+                                     }));
+        keep(none_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                      [](InspectorTabs& self) {
+                                          if (self.detail_.has_value()) {
+                                              self.selectNoTargetsRequested.emit(self.detail_->message.id);
+                                          }
+                                      }));
+        keep(send_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                      [](InspectorTabs& self) {
+                                          if (self.detail_.has_value()) {
+                                              self.sendMessageReportsRequested.emit(self.detail_->message.id);
+                                          }
+                                      }));
+        keep(munge.changed.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                   [](InspectorTabs& self, std::size_t) {
+                                       if (!self.syncing_munge_control_) {
+                                           if (auto t = self.selectedTarget(); t.has_value()) {
+                                               self.mungeModeChanged.emit(t->id, self.selectedMungeMode());
+                                           }
+                                       }
+                                       self.refreshSelectedTargetView();
+                                   }));
+        keep(suppress_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                          [](InspectorTabs& self) {
+                                              if (auto t = self.selectedTarget();
+                                                  t.has_value() && !t->abuse_contact.empty()) {
+                                                  self.suppressContactRequested.emit(t->abuse_contact);
+                                              }
+                                          }));
+        keep(copy_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                      [](InspectorTabs& self) { self.onCopyDossier(); }));
+        keep(open_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                      [](InspectorTabs& self) { self.onOpenPortal(); }));
+    }
+
+    // --- Page 1: Hops & Infra ---
     {
         auto& page = stack.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 6.f, 2.f);
         page.semanticId = "inspector/page_hops";
@@ -88,132 +295,6 @@ InspectorTabs::InspectorTabs()
         tree.flexGrow = 1.f;
         tree.minSize = {200.f, 140.f};
         hops_tree_ = &tree;
-    }
-
-    // --- Page 1: Targets & ARF ---
-    {
-        auto& page = stack.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 8.f, 2.f);
-        page.semanticId = "inspector/page_targets";
-
-        auto& sel_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
-        sel_row.semanticId = "inspector/targets/selector_row";
-        sel_row.align = nuski::ui::Align::Center;
-        sel_row.flexShrink = 0.f;
-
-        auto& sel_lbl = sel_row.emplace<nuski::ui::Label>("Target:", 13.f, true);
-        sel_lbl.semanticId = "inspector/targets/selector_label";
-        sel_lbl.flexShrink = 0.f;
-
-        auto& slot = sel_row.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 0.f, 0.f);
-        slot.semanticId = "inspector/targets/selector_slot";
-        slot.flexGrow = 1.f;
-        slot.minSize = {140.f, 34.f};
-        target_selector_slot_ = &slot;
-
-        auto& meta_lbl = page.emplace<nuski::ui::Label>("No targets for selected message.", 12.f, true);
-        meta_lbl.semanticId = "inspector/targets/meta";
-        meta_lbl.allowElide = true;
-        meta_lbl.flexShrink = 0.f;
-        target_meta_label_ = &meta_lbl;
-
-        auto& munge_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
-        munge_row.semanticId = "inspector/targets/munge_row";
-        munge_row.align = nuski::ui::Align::Center;
-        munge_row.flexShrink = 0.f;
-
-        auto& munge_lbl = munge_row.emplace<nuski::ui::Label>("Privacy:", 13.f, true);
-        munge_lbl.semanticId = "inspector/targets/munge_label";
-        munge_lbl.flexShrink = 0.f;
-
-        auto& munge = munge_row.emplace<nuski::ui::SegmentedControl>(
-            std::vector<std::string>{"DKIM-Safe", "Strict Privacy"}, 1U);
-        munge.semanticId = "inspector/targets/munge";
-        munge.accessibleName = "ARF Privacy Munge Mode";
-        munge.flexShrink = 0.f;
-        munge_seg_ = &munge;
-
-        auto& triage_btns = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
-        triage_btns.semanticId = "inspector/targets/triage_actions";
-        triage_btns.align = nuski::ui::Align::Center;
-        triage_btns.flexShrink = 0.f;
-
-        auto& approve_btn = triage_btns.emplace<nuski::ui::Button>("Approve", nuski::ui::ButtonVariant::Primary);
-        approve_btn.semanticId = "inspector/targets/approve";
-        approve_btn.minSize = {76.f, 30.f};
-        approve_btn.flexShrink = 0.f;
-
-        auto& hold_btn = triage_btns.emplace<nuski::ui::Button>("Hold", nuski::ui::ButtonVariant::Tonal);
-        hold_btn.semanticId = "inspector/targets/hold";
-        hold_btn.minSize = {60.f, 30.f};
-        hold_btn.flexShrink = 0.f;
-
-        auto& suppress_btn = triage_btns.emplace<nuski::ui::Button>("Suppress", nuski::ui::ButtonVariant::Danger);
-        suppress_btn.semanticId = "inspector/targets/suppress";
-        suppress_btn.minSize = {82.f, 30.f};
-        suppress_btn.flexShrink = 0.f;
-
-        auto& portal_btns = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
-        portal_btns.semanticId = "inspector/targets/portal_actions";
-        portal_btns.align = nuski::ui::Align::Center;
-        portal_btns.flexShrink = 0.f;
-
-        auto& copy_btn = portal_btns.emplace<nuski::ui::Button>("Copy Dossier", nuski::ui::ButtonVariant::Tonal);
-        copy_btn.semanticId = "inspector/targets/copy_dossier";
-        copy_btn.minSize = {104.f, 30.f};
-        copy_btn.flexShrink = 0.f;
-
-        auto& open_btn = portal_btns.emplace<nuski::ui::Button>("Open Portal", nuski::ui::ButtonVariant::Tonal);
-        open_btn.semanticId = "inspector/targets/open_portal";
-        open_btn.minSize = {98.f, 30.f};
-        open_btn.flexShrink = 0.f;
-
-        auto& status_lbl = page.emplace<nuski::ui::Label>("Ready.", 12.f, true);
-        status_lbl.semanticId = "inspector/targets/status";
-        status_lbl.allowElide = true;
-        status_lbl.flexShrink = 0.f;
-        target_status_label_ = &status_lbl;
-
-        auto& arf_edit = page.emplace<nuski::ui::TextEdit>();
-        arf_edit.semanticId = "inspector/targets/arf_preview";
-        arf_edit.accessibleName = "ARF Report Preview";
-        arf_edit.placeholder = "ARF preview will appear here when a target is selected.";
-        arf_edit.readOnly = true;
-        arf_edit.flexGrow = 1.f;
-        arf_edit.minSize = {200.f, 110.f};
-        arf_preview_edit_ = &arf_edit;
-
-        keep(munge.changed.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                   [](InspectorTabs& self, std::size_t) {
-                                       if (!self.syncing_munge_control_) {
-                                           if (auto t = self.selectedTarget(); t.has_value()) {
-                                               self.mungeModeChanged.emit(t->id, self.selectedMungeMode());
-                                           }
-                                       }
-                                       self.refreshSelectedTargetView();
-                                   }));
-        keep(approve_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                         [](InspectorTabs& self) {
-                                             if (auto t = self.selectedTarget(); t.has_value()) {
-                                                 self.approveTargetRequested.emit(t->id);
-                                             }
-                                         }));
-        keep(hold_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                      [](InspectorTabs& self) {
-                                          if (auto t = self.selectedTarget(); t.has_value()) {
-                                              self.holdTargetRequested.emit(t->id);
-                                          }
-                                      }));
-        keep(suppress_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                          [](InspectorTabs& self) {
-                                              if (auto t = self.selectedTarget();
-                                                  t.has_value() && !t->abuse_contact.empty()) {
-                                                  self.suppressContactRequested.emit(t->abuse_contact);
-                                              }
-                                          }));
-        keep(copy_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                      [](InspectorTabs& self) { self.onCopyDossier(); }));
-        keep(open_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                      [](InspectorTabs& self) { self.onOpenPortal(); }));
     }
 
     // --- Page 2: Campaign ---
@@ -281,14 +362,14 @@ InspectorTabs::InspectorTabs()
     keep(tabs.changed.connect(nuski::WeakRef<InspectorTabs>(*this),
                               [](InspectorTabs& self, std::string key) {
                                   if (!self.stack_) return;
-                                  if (key == "hops") self.stack_->active = 0;
-                                  else if (key == "targets") self.stack_->active = 1;
+                                  if (key == "targets") self.stack_->active = 0;
+                                  else if (key == "hops") self.stack_->active = 1;
                                   else if (key == "campaign") self.stack_->active = 2;
                                   else if (key == "raw") self.stack_->active = 3;
                                   else if (key == "transcript") self.stack_->active = 4;
                               }));
 
-    rebuildTargetSelector();
+    rebuildTargetsTab();
     rebuildHopsTab();
 }
 
@@ -312,21 +393,38 @@ void InspectorTabs::setMessageDetail(std::optional<core::MessageDetail> detail) 
 
     if (header_label_) {
         if (!detail_.has_value()) {
-            header_label_->accessibleName = "Select a message to inspect";
+            header_label_->accessibleName = "Paste or drop spam to inspect & report";
         } else {
             const std::string subj = toSafeAsciiLine(detail_->message.subject_utf8, 80U);
+            const std::string ip_part = detail_->message.injection_ip.empty()
+                ? std::string{}
+                : (" | IP " + toSafeAsciiLine(detail_->message.injection_ip, 45U));
             header_label_->accessibleName =
-                "Msg #" + std::to_string(detail_->message.id) + " [" +
-                std::string(core::toString(detail_->message.state)) + "] " +
-                (subj.empty() ? std::string("(no subject)") : subj);
+                "#" + std::to_string(detail_->message.id) + " " +
+                (subj.empty() ? std::string("(no subject)") : subj) + ip_part;
         }
     }
 
-    rebuildHopsTab();
     rebuildTargetsTab();
+    rebuildHopsTab();
     rebuildCampaignTab();
     rebuildRawTab();
     rebuildTranscriptTab();
+}
+
+void InspectorTabs::setInferredMailhostHint(std::optional<std::string> hostname) {
+    inferred_mailhost_ = std::move(hostname);
+    if (!mailhost_banner_ || !mailhost_banner_label_) {
+        return;
+    }
+    if (inferred_mailhost_.has_value() && !inferred_mailhost_->empty()) {
+        mailhost_banner_label_->accessibleName =
+            "Auto-detected mail server: " + toSafeAsciiLine(*inferred_mailhost_, 64U);
+        mailhost_banner_->visible = true;
+    } else {
+        mailhost_banner_label_->accessibleName.clear();
+        mailhost_banner_->visible = false;
+    }
 }
 
 void InspectorTabs::appendLiveTranscriptLine(std::string_view line) {
@@ -390,6 +488,19 @@ std::optional<core::TargetRecord> InspectorTabs::selectedTarget() const {
     return detail_->targets[selected_target_index_];
 }
 
+std::size_t InspectorTabs::approvedTargetCount() const noexcept {
+    if (!detail_.has_value()) {
+        return 0U;
+    }
+    std::size_t count = 0U;
+    for (const auto& t : detail_->targets) {
+        if (t.decision_state == core::DecisionState::Approved && !t.abuse_contact.empty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::string InspectorTabs::currentArfPreviewText() const {
     return arf_preview_edit_ ? arf_preview_edit_->text() : std::string{};
 }
@@ -430,6 +541,227 @@ void InspectorTabs::setCuratedPortalUrls(std::vector<std::string> urls) {
 
 void InspectorTabs::setPortalSpawnOverride(dispatch::WebformDossierExporter::SpawnFn fn) {
     portal_spawn_override_ = std::move(fn);
+}
+
+void InspectorTabs::rebuildChecklist() {
+    if (!checklist_items_) {
+        return;
+    }
+
+    const std::size_t approved = approvedTargetCount();
+    const std::size_t total = detail_.has_value() ? detail_->targets.size() : 0U;
+
+    if (recipients_header_label_) {
+        if (!detail_.has_value()) {
+            recipients_header_label_->accessibleName = "Paste or drop spam to identify abuse desks:";
+        } else if (total == 0U) {
+            recipients_header_label_->accessibleName = "No abuse desks resolved for this email:";
+        } else {
+            recipients_header_label_->accessibleName =
+                "Report recipients (" + std::to_string(approved) + " of " +
+                std::to_string(total) + " selected):";
+        }
+    }
+
+    if (send_reports_btn_) {
+        send_reports_btn_->accessibleName =
+            approved > 0U ? ("Send Reports (" + std::to_string(approved) + ")") : "Send Reports";
+    }
+
+    if (detail_.has_value() && !detail_->targets.empty() &&
+        selected_target_index_ >= detail_->targets.size()) {
+        selected_target_index_ = 0U;
+    }
+
+    // Fast path: when target IDs are unchanged (e.g. checkbox toggled or state updated),
+    // update existing row widgets in place — avoids re-entrant widget destruction during
+    // CheckBox::activate() and preserves keyboard focus + scroll offset!
+    if (detail_.has_value() && !detail_->targets.empty() &&
+        checklist_rows_.size() == detail_->targets.size()) {
+        bool same_ids = true;
+        for (std::size_t i = 0; i < detail_->targets.size(); ++i) {
+            if (checklist_rows_[i].target_id != detail_->targets[i].id) {
+                same_ids = false;
+                break;
+            }
+        }
+        if (same_ids) {
+            syncing_checklist_ = true;
+            for (std::size_t i = 0; i < detail_->targets.size(); ++i) {
+                const auto& t = detail_->targets[i];
+                if (auto* cb = checklist_rows_[i].check) {
+                    cb->states.checked = isTargetCheckedInChecklist(t);
+                    cb->states.enabled = isTargetCheckable(t);
+                }
+                if (auto* btn = checklist_rows_[i].select_btn) {
+                    btn->accessibleName = formatChecklistRowLabel(t);
+                    btn->states.selected = (i == selected_target_index_);
+                }
+            }
+            syncing_checklist_ = false;
+            return;
+        }
+    }
+
+    checklist_rows_.clear();
+    if (auto* c = contextPtr()) {
+        auto clearSemanticIds = [](auto&& self, nuski::ui::Widget& w) -> void {
+            w.semanticId.clear();
+            for (const auto& ch : w.children()) {
+                self(self, *ch);
+            }
+        };
+        for (const auto& child : checklist_items_->children()) {
+            if (child->visible) {
+                clearSemanticIds(clearSemanticIds, *child);
+                c->destroyLater(*child);
+            }
+        }
+    } else {
+        while (!checklist_items_->children().empty()) {
+            (void)checklist_items_->take(*checklist_items_->children().back());
+        }
+    }
+
+    if (!detail_.has_value() || detail_->targets.empty()) {
+        auto& empty_lbl = checklist_items_->emplace<nuski::ui::Label>(
+            detail_.has_value()
+                ? "No abuse contacts found. Inspect Hops or Raw tabs for details."
+                : "Click 'Paste Clipboard' or drop .eml files anywhere to start.",
+            12.f,
+            true);
+        empty_lbl.semanticId = "inspector/targets/checklist_empty";
+        empty_lbl.allowElide = true;
+        empty_lbl.flexShrink = 0.f;
+        return;
+    }
+
+    syncing_checklist_ = true;
+    for (std::size_t i = 0; i < detail_->targets.size(); ++i) {
+        const auto& t = detail_->targets[i];
+        const int64_t tid = t.id;
+
+        auto& row = checklist_items_->emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
+        row.semanticId = "inspector/targets/row_" + std::to_string(i);
+        row.align = nuski::ui::Align::Center;
+        row.minSize = {200.f, 32.f};
+        row.flexShrink = 0.f;
+
+        auto& cb = row.emplace<nuski::ui::CheckBox>(
+            "Report " + toSafeAsciiLine(t.abuse_contact, 48U),
+            isTargetCheckedInChecklist(t));
+        cb.semanticId = "inspector/targets/check_" + std::to_string(i);
+        cb.showLabel = false;
+        cb.minSize = {28.f, 28.f};
+        cb.preferred = {28.f, 28.f};
+        cb.flexShrink = 0.f;
+        cb.states.enabled = isTargetCheckable(t);
+
+        cb.keep(cb.toggled.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                   [tid](InspectorTabs& self, bool checked) {
+                                       if (self.syncing_checklist_) {
+                                           return;
+                                       }
+                                       if (checked) {
+                                           self.approveTargetRequested.emit(tid);
+                                       } else {
+                                           self.holdTargetRequested.emit(tid);
+                                       }
+                                   }));
+
+        auto& item_btn = row.emplace<nuski::ui::Button>(
+            formatChecklistRowLabel(t), nuski::ui::ButtonVariant::Ghost);
+        item_btn.semanticId = "inspector/targets/item_" + std::to_string(i);
+        item_btn.centered = false;
+        item_btn.allowElide = true;
+        item_btn.flexGrow = 1.f;
+        item_btn.minSize = {140.f, 30.f};
+        item_btn.states.selected = (i == selected_target_index_);
+
+        checklist_rows_.push_back(ChecklistRowWidgets{tid, &cb, &item_btn});
+
+        item_btn.keep(item_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                               [i](InspectorTabs& self) {
+                                                   self.selectTargetIndex(i);
+                                               }));
+    }
+    syncing_checklist_ = false;
+}
+
+void InspectorTabs::selectTargetIndex(std::size_t idx) {
+    if (!detail_.has_value() || idx >= detail_->targets.size()) {
+        return;
+    }
+    selected_target_index_ = idx;
+    for (std::size_t i = 0; i < checklist_rows_.size(); ++i) {
+        if (checklist_rows_[i].select_btn) {
+            checklist_rows_[i].select_btn->states.selected = (i == selected_target_index_);
+        }
+    }
+    if (auto t = selectedTarget(); t.has_value() && munge_mode_provider_ && munge_seg_) {
+        if (const auto stored = munge_mode_provider_(t->id); stored.has_value()) {
+            syncing_munge_control_ = true;
+            munge_seg_->select(*stored == core::MungeMode::DkimSafe ? 0U : 1U);
+            syncing_munge_control_ = false;
+        }
+    }
+    refreshSelectedTargetView();
+}
+
+void InspectorTabs::rebuildTargetsTab() {
+    rebuildChecklist();
+    if (auto t = selectedTarget(); t.has_value() && munge_mode_provider_ && munge_seg_) {
+        if (const auto stored = munge_mode_provider_(t->id); stored.has_value()) {
+            syncing_munge_control_ = true;
+            munge_seg_->select(*stored == core::MungeMode::DkimSafe ? 0U : 1U);
+            syncing_munge_control_ = false;
+        }
+    }
+    refreshSelectedTargetView();
+}
+
+void InspectorTabs::refreshSelectedTargetView() {
+    if (!target_meta_label_ || !arf_preview_edit_) {
+        return;
+    }
+    const auto t = selectedTarget();
+    if (!t.has_value()) {
+        target_meta_label_->accessibleName = "No target selected.";
+        arf_preview_edit_->setText("");
+        if (target_status_label_) {
+            target_status_label_->accessibleName = "Ready.";
+        }
+        return;
+    }
+
+    target_meta_label_->accessibleName =
+        "To: " + toSafeAsciiLine(t->abuse_contact.empty() ? "(none)" : t->abuse_contact, 48U) +
+        " | Role: " + std::string(core::toString(t->role)) +
+        " | State: " + shortDecisionTag(t->decision_state) +
+        " | Conf: " + formatConfidence(t->confidence);
+
+    if (arf_builder_) {
+        const auto res = arf_builder_(t->id, selectedMungeMode());
+        if (res.ok) {
+            arf_preview_edit_->setText(toSafeAsciiMultiline(res.rfc5322_message, 32768U));
+            if (target_status_label_) {
+                target_status_label_->accessibleName =
+                    "ARF ready (" +
+                    std::string(res.effective_munge_mode == core::MungeMode::DkimSafe ? "DKIM-Safe" : "Strict Privacy") +
+                    (res.used_headers_only_fallback ? ", headers-only" : "") + ")";
+            }
+            return;
+        }
+        if (target_status_label_) {
+            target_status_label_->accessibleName = "Preview unavailable: " + toSafeAsciiLine(res.error, 64U);
+        }
+    }
+
+    if (detail_.has_value() && !detail_->arf_preview.empty()) {
+        arf_preview_edit_->setText(toSafeAsciiMultiline(detail_->arf_preview, 32768U));
+    } else {
+        arf_preview_edit_->setText("(ARF preview unavailable for this target)");
+    }
 }
 
 void InspectorTabs::rebuildHopsTab() {
@@ -541,100 +873,6 @@ void InspectorTabs::rebuildHopsTab() {
     roots.push_back(std::move(art_node));
 
     hops_tree_->setRoots(std::move(roots));
-}
-
-void InspectorTabs::rebuildTargetSelector() {
-    if (!target_selector_slot_) {
-        return;
-    }
-    if (target_selector_) {
-        target_selector_slot_->take(*target_selector_);
-        target_selector_ = nullptr;
-    }
-
-    std::vector<std::string> options;
-    if (detail_.has_value() && !detail_->targets.empty()) {
-        options.reserve(detail_->targets.size());
-        for (std::size_t i = 0; i < detail_->targets.size(); ++i) {
-            options.push_back(formatTargetOption(detail_->targets[i], i));
-        }
-        if (selected_target_index_ >= options.size()) {
-            selected_target_index_ = 0;
-        }
-    } else {
-        options.push_back("(no targets)");
-        selected_target_index_ = 0;
-    }
-
-    auto& combo = target_selector_slot_->emplace<nuski::ui::ComboBox>(std::move(options), selected_target_index_);
-    combo.semanticId = "inspector/targets/selector";
-    combo.accessibleName = "Target Selector";
-    combo.allowElide = true;
-    combo.flexGrow = 1.f;
-    combo.minSize = {140.f, 32.f};
-    target_selector_ = &combo;
-
-    combo.keep(combo.changed.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                     [](InspectorTabs& self, std::size_t idx) {
-                                         self.selected_target_index_ = idx;
-                                         if (auto t = self.selectedTarget();
-                                             t.has_value() && self.munge_mode_provider_ && self.munge_seg_) {
-                                             if (const auto stored = self.munge_mode_provider_(t->id);
-                                                 stored.has_value()) {
-                                                 self.syncing_munge_control_ = true;
-                                                 self.munge_seg_->select(
-                                                     *stored == core::MungeMode::DkimSafe ? 0U : 1U);
-                                                 self.syncing_munge_control_ = false;
-                                             }
-                                         }
-                                         self.refreshSelectedTargetView();
-                                     }));
-}
-
-void InspectorTabs::rebuildTargetsTab() {
-    rebuildTargetSelector();
-    refreshSelectedTargetView();
-}
-
-void InspectorTabs::refreshSelectedTargetView() {
-    if (!target_meta_label_ || !arf_preview_edit_) {
-        return;
-    }
-    const auto t = selectedTarget();
-    if (!t.has_value()) {
-        target_meta_label_->accessibleName = "No targets available for this message.";
-        arf_preview_edit_->setText("");
-        return;
-    }
-
-    target_meta_label_->accessibleName =
-        "State: " + std::string(core::toString(t->decision_state)) +
-        " | Class: " + std::string(core::toString(t->evidence_class)) +
-        " | Conf: " + formatConfidence(t->confidence) +
-        " | Contact: " + toSafeAsciiLine(t->abuse_contact, 64U);
-
-    if (arf_builder_) {
-        const auto res = arf_builder_(t->id, selectedMungeMode());
-        if (res.ok) {
-            arf_preview_edit_->setText(toSafeAsciiMultiline(res.rfc5322_message, 32768U));
-            if (target_status_label_) {
-                target_status_label_->accessibleName =
-                    "ARF ready (" +
-                    std::string(res.effective_munge_mode == core::MungeMode::DkimSafe ? "DKIM-Safe" : "Strict Privacy") +
-                    (res.used_headers_only_fallback ? ", headers-only fallback" : "") + ")";
-            }
-            return;
-        }
-        if (target_status_label_) {
-            target_status_label_->accessibleName = "ARF preview unavailable: " + toSafeAsciiLine(res.error, 80U);
-        }
-    }
-
-    if (detail_.has_value() && !detail_->arf_preview.empty()) {
-        arf_preview_edit_->setText(toSafeAsciiMultiline(detail_->arf_preview, 32768U));
-    } else {
-        arf_preview_edit_->setText("(ARF preview unavailable for this target)");
-    }
 }
 
 void InspectorTabs::rebuildCampaignTab() {

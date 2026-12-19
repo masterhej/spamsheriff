@@ -70,6 +70,19 @@ void AppShell::registerActions() {
     });
 
     actions_.registerAction({
+        "file.paste_clipboard",
+        "Paste Email from Clipboard",
+        {},
+        {},
+        nuski::window::Key::Unknown,
+        nuski::window::ModNone,
+        true,
+        false,
+        false,
+        [this]() { pasteFromClipboard(); },
+    });
+
+    actions_.registerAction({
         "file.paste",
         "Paste Raw Email Source...",
         "Ctrl+Shift+V",
@@ -248,7 +261,8 @@ void AppShell::buildChrome() {
     auto& menubar = main_col.emplace<nuski::ui::MenuBar>(&actions_);
     menubar.semanticId = "shell/menubar";
     menubar.flexShrink = 0.f;
-    menubar.addMenu("file", "File", {"file.open", "file.paste", "file.settings", "", "file.quit"});
+    menubar.addMenu("file", "File",
+                    {"file.paste_clipboard", "file.paste", "file.open", "file.settings", "", "file.quit"});
     menubar.addMenu("triage", "Triage",
                     {"triage.approve", "triage.hold", "triage.suppress", "triage.undo_suppress", "",
                      "dispatch.send_batch"});
@@ -264,19 +278,25 @@ void AppShell::buildChrome() {
     toolbar.flexShrink = 0.f;
     tool_bar_ = &toolbar;
 
-    auto& open_btn = toolbar.emplace<nuski::ui::Button>("Open", nuski::ui::ButtonVariant::Tonal);
-    open_btn.semanticId = "toolbar/open";
-    open_btn.minSize = {64.f, 30.f};
-    open_btn.flexShrink = 0.f;
+    auto& clip_btn = toolbar.emplace<nuski::ui::Button>(
+        "Paste Clipboard", nuski::ui::ButtonVariant::Primary);
+    clip_btn.semanticId = "toolbar/paste_clipboard";
+    clip_btn.minSize = {124.f, 30.f};
+    clip_btn.flexShrink = 0.f;
 
     auto& paste_btn = toolbar.emplace<nuski::ui::Button>("Paste", nuski::ui::ButtonVariant::Tonal);
     paste_btn.semanticId = "toolbar/paste";
-    paste_btn.minSize = {64.f, 30.f};
+    paste_btn.minSize = {60.f, 30.f};
     paste_btn.flexShrink = 0.f;
+
+    auto& open_btn = toolbar.emplace<nuski::ui::Button>("Open", nuski::ui::ButtonVariant::Tonal);
+    open_btn.semanticId = "toolbar/open";
+    open_btn.minSize = {58.f, 30.f};
+    open_btn.flexShrink = 0.f;
 
     auto& settings_btn = toolbar.emplace<nuski::ui::Button>("Settings", nuski::ui::ButtonVariant::Tonal);
     settings_btn.semanticId = "toolbar/settings";
-    settings_btn.minSize = {80.f, 30.f};
+    settings_btn.minSize = {76.f, 30.f};
     settings_btn.flexShrink = 0.f;
 
     toolbar.addSeparator();
@@ -298,7 +318,7 @@ void AppShell::buildChrome() {
 
     auto& smtp_slot = toolbar.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 0.f, 0.f);
     smtp_slot.semanticId = "toolbar/smtp_slot";
-    smtp_slot.preferred = {180.f, 34.f};
+    smtp_slot.preferred = {168.f, 34.f};
     smtp_slot.minSize = {140.f, 34.f};
     smtp_slot.flexShrink = 0.f;
     smtp_slot_ = &smtp_slot;
@@ -308,11 +328,14 @@ void AppShell::buildChrome() {
     spacer.flexGrow = 1.f;
     spacer.minSize = {8.f, 1.f};
 
-    auto& send_btn = toolbar.emplace<nuski::ui::Button>("Send Batch", nuski::ui::ButtonVariant::Primary);
+    auto& send_btn = toolbar.emplace<nuski::ui::Button>("Report All", nuski::ui::ButtonVariant::Primary);
     send_btn.semanticId = "toolbar/send_batch";
-    send_btn.minSize = {104.f, 30.f};
+    send_btn.minSize = {132.f, 30.f};
     send_btn.flexShrink = 0.f;
+    send_batch_btn_ = &send_btn;
 
+    keep(clip_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
+                                  [](AppShell& self) { self.pasteFromClipboard(); }));
     keep(open_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
                                   [](AppShell& self) { self.openFilePicker(); }));
     keep(paste_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
@@ -371,7 +394,7 @@ void AppShell::buildChrome() {
                                      [](AppShell& self) { self.dismissUndoBanner(); }));
 
     // 4. Main 3-Pane Nested Splitter
-    auto& split = main_col.emplace<nuski::ui::Splitter>(nuski::ui::Direction::Row, 0.58f);
+    auto& split = main_col.emplace<nuski::ui::Splitter>(nuski::ui::Direction::Row, 0.50f);
     split.semanticId = "shell/splitter";
     split.accessibleName = "Main Workspace Splitter";
     split.minPaneSize = 360.f;
@@ -442,6 +465,22 @@ void AppShell::buildChrome() {
                                                    self.engine_.holdTarget(target_id, "Held by operator");
                                                    self.refreshNow();
                                                }));
+    keep(inspector.selectAllTargetsRequested.connect(nuski::WeakRef<AppShell>(*this),
+                                                     [](AppShell& self, int64_t msg_id) {
+                                                         self.handleApproveMessage(msg_id);
+                                                     }));
+    keep(inspector.selectNoTargetsRequested.connect(nuski::WeakRef<AppShell>(*this),
+                                                    [](AppShell& self, int64_t msg_id) {
+                                                        self.handleHoldMessage(msg_id);
+                                                    }));
+    keep(inspector.sendMessageReportsRequested.connect(nuski::WeakRef<AppShell>(*this),
+                                                       [](AppShell& self, int64_t msg_id) {
+                                                           self.triggerSendMessageReports(msg_id);
+                                                       }));
+    keep(inspector.trustMailhostRequested.connect(nuski::WeakRef<AppShell>(*this),
+                                                  [](AppShell& self, std::string hostname) {
+                                                      self.handleTrustMailhost(std::move(hostname));
+                                                  }));
     keep(inspector.suppressContactRequested.connect(nuski::WeakRef<AppShell>(*this),
                                                     [](AppShell& self, std::string contact) {
                                                         self.handleSuppressContact(std::move(contact));
@@ -479,6 +518,20 @@ void AppShell::wireEngineObservers() {
             return;
         }
         enqueueTranscriptLine(std::move(line));
+    };
+    obs.on_dispatch_complete = [this, alive](int64_t target_id, dispatch::SmtpSendResult res) {
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        nuski::WeakRef<AppShell> self(*this);
+        poster_.post([self, alive, target_id, res = std::move(res)]() mutable {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            self.invoke([target_id, res = std::move(res)](AppShell& shell) mutable {
+                shell.handleDispatchComplete(target_id, std::move(res));
+            });
+        });
     };
     engine_.setObservers(std::move(obs));
 }
@@ -575,9 +628,27 @@ void AppShell::flushCoalescedUpdates() {
 void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
     const auto t0 = std::chrono::steady_clock::now();
 
+    int64_t max_id = 0;
+    for (const auto& r : rows) {
+        if (r.msg_id > max_id) {
+            max_id = r.msg_id;
+        }
+    }
+    const bool has_newer_msg = (max_id > highest_seen_msg_id_);
+    if (max_id > highest_seen_msg_id_) {
+        highest_seen_msg_id_ = max_id;
+    }
+
     auto campaigns = engine_.listCampaigns();
     if (triage_) {
         triage_->updateData(std::move(rows), std::move(campaigns));
+        if (select_newest_on_next_snapshot_ && has_newer_msg && max_id > 0) {
+            select_newest_on_next_snapshot_ = false;
+            triage_->queueTable().selectMessageId(max_id);
+            if (inspector_) {
+                inspector_->selectTab("targets");
+            }
+        }
     }
     if (const auto sel = triage_ ? triage_->queueTable().selectedSummary() : std::nullopt;
         sel.has_value()) {
@@ -593,13 +664,16 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
         if (summary_changed) {
             last_inspected_summary_ = *sel;
             if (inspector_) {
-                inspector_->setMessageDetail(engine_.getMessageDetail(sel->msg_id));
+                auto detail = engine_.getMessageDetail(sel->msg_id);
+                syncInferredMailhostHint(detail);
+                inspector_->setMessageDetail(std::move(detail));
             }
         }
     } else {
         selected_msg_id_.reset();
         last_inspected_summary_.reset();
         if (inspector_) {
+            inspector_->setInferredMailhostHint(std::nullopt);
             inspector_->setMessageDetail(std::nullopt);
         }
     }
@@ -620,7 +694,9 @@ void AppShell::onMessageSelected(int64_t msg_id) {
     selected_msg_id_ = msg_id;
     last_inspected_summary_ = triage_ ? triage_->queueTable().selectedSummary() : std::nullopt;
     if (inspector_) {
-        inspector_->setMessageDetail(engine_.getMessageDetail(msg_id));
+        auto detail = engine_.getMessageDetail(msg_id);
+        syncInferredMailhostHint(detail);
+        inspector_->setMessageDetail(std::move(detail));
     }
 }
 
@@ -628,6 +704,7 @@ void AppShell::onSelectionCleared() {
     selected_msg_id_.reset();
     last_inspected_summary_.reset();
     if (inspector_) {
+        inspector_->setInferredMailhostHint(std::nullopt);
         inspector_->setMessageDetail(std::nullopt);
     }
 }
@@ -755,6 +832,30 @@ void AppShell::dismissUndoBanner() {
     }
 }
 
+void AppShell::pasteFromClipboard() {
+    const std::string clip = ctx_.paste();
+    const bool looks_like_email =
+        !clip.empty() &&
+        clip.find(':') != std::string::npos &&
+        (clip.find('\n') != std::string::npos || clip.find('\r') != std::string::npos);
+    if (!looks_like_email) {
+        (void)openPasteDrawer();
+        showToast(
+            "Paste Raw Email",
+            "Clipboard has no email headers. Paste raw source below and click Ingest & Analyze.",
+            nuski::ui::ToastSeverity::Info,
+            3500);
+        return;
+    }
+    select_newest_on_next_snapshot_ = true;
+    engine_.ingestRawBytes(clip, core::IngestSource::Paste);
+    showToast(
+        "Analyzing Email",
+        "Looking up sender IP, domain registrar, and abuse desks...",
+        nuski::ui::ToastSeverity::Info,
+        2500);
+}
+
 PasteDrawer* AppShell::openPasteDrawer() {
     while (top() != nullptr) {
         close(ctx_);
@@ -764,6 +865,7 @@ PasteDrawer* AppShell::openPasteDrawer() {
     drawer->keep(drawer->rawSubmitted.connect(
         nuski::WeakRef<AppShell>(*this),
         [](AppShell& self, std::string raw_bytes) {
+            self.select_newest_on_next_snapshot_ = true;
             self.engine_.ingestRawBytes(std::move(raw_bytes), core::IngestSource::Paste);
         }));
     push(std::move(drawer), ctx_);
@@ -771,12 +873,15 @@ PasteDrawer* AppShell::openPasteDrawer() {
     return ptr;
 }
 
-SettingsDialog* AppShell::openSettingsDialog() {
+SettingsDialog* AppShell::openSettingsDialog(std::string_view initial_tab) {
     while (top() != nullptr) {
         close(ctx_);
     }
     auto dlg = std::make_unique<SettingsDialog>(&engine_, &loop_);
     SettingsDialog* ptr = dlg.get();
+    if (!initial_tab.empty()) {
+        dlg->selectTab(initial_tab);
+    }
     dlg->keep(dlg->profilesChanged.connect(nuski::WeakRef<AppShell>(*this),
                                            [](AppShell& self) { self.refreshSmtpProfiles(); }));
     dlg->keep(dlg->opsecModeChanged.connect(nuski::WeakRef<AppShell>(*this),
@@ -817,13 +922,153 @@ void AppShell::openFilePicker() {
     for (const auto& p : picked) {
         paths.emplace_back(p);
     }
+    select_newest_on_next_snapshot_ = true;
     engine_.ingestFiles(std::move(paths), core::IngestSource::FilePicker);
 }
 
 void AppShell::triggerSendBatch() {
     ++send_batch_invocations_;
-    engine_.sendApprovedBatch(selectedSmtpProfileId(), dry_run_dispatch_);
+    const int64_t smtp_pid = selectedSmtpProfileId();
+    if (!dry_run_dispatch_) {
+        if (smtp_pid <= 0) {
+            (void)openSettingsDialog("profiles");
+            showToast(
+                "Add SMTP Server Once",
+                "Enter your SMTP host, username, and password to send abuse reports.",
+                nuski::ui::ToastSeverity::Warning,
+                4500);
+            return;
+        }
+        const auto ready_targets = engine_.listTargetsByState(core::DecisionState::Approved);
+        if (ready_targets.empty()) {
+            showToast(
+                "No Reports Selected",
+                "Paste spam or check at least one abuse desk in the Report tab first.",
+                nuski::ui::ToastSeverity::Warning,
+                3500);
+            return;
+        }
+        showToast(
+            "Sending Reports",
+            "Dispatching " + std::to_string(ready_targets.size()) + " abuse report(s)...",
+            nuski::ui::ToastSeverity::Info,
+            3000);
+    }
+    engine_.sendApprovedBatch(smtp_pid, dry_run_dispatch_);
     updateStatusBar();
+}
+
+void AppShell::triggerSendMessageReports(int64_t msg_id) {
+    ++send_batch_invocations_;
+    const int64_t smtp_pid = selectedSmtpProfileId();
+    if (!dry_run_dispatch_) {
+        if (smtp_pid <= 0) {
+            (void)openSettingsDialog("profiles");
+            showToast(
+                "Add SMTP Server Once",
+                "Enter your SMTP host, username, and password to send abuse reports.",
+                nuski::ui::ToastSeverity::Warning,
+                4500);
+            return;
+        }
+        std::size_t ready_count = 0U;
+        for (const auto& t : engine_.listTargetsForMessage(msg_id)) {
+            if (t.decision_state == core::DecisionState::Approved && !t.abuse_contact.empty()) {
+                ++ready_count;
+            }
+        }
+        if (ready_count == 0U) {
+            showToast(
+                "No Recipients Checked",
+                "Check at least one abuse desk above before clicking Send Reports.",
+                nuski::ui::ToastSeverity::Warning,
+                3500);
+            return;
+        }
+        showToast(
+            "Sending Reports",
+            "Sending " + std::to_string(ready_count) + " report(s) for Msg #" +
+                std::to_string(msg_id) + "...",
+            nuski::ui::ToastSeverity::Info,
+            3000);
+    }
+    engine_.sendApprovedForMessage(msg_id, smtp_pid, dry_run_dispatch_);
+    updateStatusBar();
+}
+
+void AppShell::handleTrustMailhost(std::string hostname) {
+    std::string err;
+    const auto id = engine_.trustMailhostDomain(hostname, &err);
+    if (!id.has_value()) {
+        showToast(
+            "Mailhost Error",
+            toSafeAsciiLine(err, 120U),
+            nuski::ui::ToastSeverity::Error,
+            4000);
+        return;
+    }
+    if (inspector_) {
+        inspector_->setInferredMailhostHint(std::nullopt);
+    }
+    syncAutoSendToggle();
+    updateStatusBar();
+    showToast(
+        "Mailhost Trusted",
+        "Saved " + toSafeAsciiLine(hostname, 64U) + " as your inbound mail server.",
+        nuski::ui::ToastSeverity::Success,
+        3500);
+}
+
+void AppShell::handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResult result) {
+    std::string contact;
+    if (const auto t = engine_.store().getTargetById(target_id); t.has_value()) {
+        contact = t->abuse_contact;
+    }
+    refreshNow();
+    if (result.final_state == core::DecisionState::Accepted) {
+        showToast(
+            "Report Sent",
+            "Delivered ARF abuse report to " +
+                toSafeAsciiLine(contact.empty() ? std::string("abuse desk") : contact, 64U),
+            nuski::ui::ToastSeverity::Success,
+            3500);
+    } else if (result.delivery_unknown) {
+        showToast(
+            "Delivery Unconfirmed",
+            "Connection dropped after DATA for " + toSafeAsciiLine(contact, 48U) +
+                " (not auto-retried).",
+            nuski::ui::ToastSeverity::Warning,
+            4500);
+    } else if (!result.error_detail.empty()) {
+        showToast(
+            "Report Delivery Issue",
+            toSafeAsciiLine(contact + ": " + result.error_detail, 120U),
+            nuski::ui::ToastSeverity::Error,
+            4500);
+    }
+}
+
+void AppShell::syncInferredMailhostHint(const std::optional<core::MessageDetail>& detail) {
+    if (!inspector_) {
+        return;
+    }
+    if (!detail.has_value()) {
+        inspector_->setInferredMailhostHint(std::nullopt);
+        return;
+    }
+    for (const auto& mh : engine_.listMailhosts()) {
+        if (mh.kind == core::MailhostKind::DirectIngress) {
+            inspector_->setInferredMailhostHint(std::nullopt);
+            return;
+        }
+    }
+    for (const auto& h : detail->hops) {
+        if (h.trust_class == core::TrustClass::InjectionBoundary && !h.by_host.empty()) {
+            inspector_->setInferredMailhostHint(h.by_host);
+            return;
+        }
+    }
+    inspector_->setInferredMailhostHint(std::nullopt);
 }
 
 void AppShell::toggleTheme() {
@@ -883,6 +1128,7 @@ bool AppShell::onFileDrop(const nuski::window::FileDropEvent& e, nuski::ui::UiCo
     if (paths.empty()) {
         return false;
     }
+    select_newest_on_next_snapshot_ = true;
     engine_.ingestFiles(std::move(paths), core::IngestSource::FileDrop);
     updateStatusBar();
     return true;
@@ -971,19 +1217,29 @@ void AppShell::syncAutoSendToggle() {
 }
 
 void AppShell::updateStatusBar() {
-    if (!status_bar_) {
-        return;
-    }
     std::size_t total = 0;
     std::size_t ready = 0;
+    std::size_t ready_targets_total = 0;
     std::size_t held = 0;
     if (triage_) {
         const auto& rows = triage_->allSummaries();
         total = rows.size();
         for (const auto& r : rows) {
             if (r.state == core::MessageState::Approved || r.approved_count > 0U) ++ready;
+            ready_targets_total += r.approved_count;
             if (r.state == core::MessageState::Held || r.held_count > 0U) ++held;
         }
+    }
+
+    if (send_batch_btn_) {
+        send_batch_btn_->accessibleName =
+            ready_targets_total > 0U
+                ? ("Report All (" + std::to_string(ready_targets_total) + ")")
+                : "Report All";
+    }
+
+    if (!status_bar_) {
+        return;
     }
 
     const auto st = engine_.status();

@@ -31,6 +31,7 @@ struct TrustedAuthResults {
 struct ReceivedChainResult {
     std::vector<core::ReceivedHop> hops;
     bool has_trusted_boundary = false;
+    bool inferred_boundary = false;
     int32_t injection_hop_index = -1;
     std::string injection_ip;
     std::string injection_helo;
@@ -86,6 +87,13 @@ struct MailhostCalibrationResult {
 [[nodiscard]] ReceivedChainResult walkReceivedChain(
     const core::ParsedMessage& msg,
     const std::vector<core::MailhostRecord>& mailhosts);
+
+// Zero-config fallback used ONLY when no DirectIngress mailhost is calibrated yet
+// and the user explicitly submitted spam (UserConfirmed): walks past top internal/LMTP/
+// private-IP delivery hops to infer the first globally routable external injection IP.
+// Keeps Auto-Send strictly locked until the user trusts/calibrates their mailhost.
+[[nodiscard]] ReceivedChainResult inferInboundBoundaryWhenUncalibrated(
+    const core::ParsedMessage& msg);
 
 // Parses an RFC 8601 Authentication-Results header value.
 [[nodiscard]] std::optional<TrustedAuthResults> parseAuthenticationResultsHeader(

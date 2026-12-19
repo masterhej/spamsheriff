@@ -54,6 +54,59 @@ std::string extractEmailDomain(std::string_view email) {
     return dom;
 }
 
+std::string extractHostFromUrl(std::string_view url) {
+    std::string_view s = trimAscii(url);
+    const std::size_t scheme = s.find("://");
+    if (scheme != std::string_view::npos) {
+        s = s.substr(scheme + 3U);
+    }
+    const std::size_t slash = s.find_first_of("/?#");
+    if (slash != std::string_view::npos) {
+        s = s.substr(0, slash);
+    }
+    const std::size_t at = s.rfind('@');
+    if (at != std::string_view::npos) {
+        s = s.substr(at + 1U);
+    }
+    if (!s.empty() && s.front() == '[') {
+        const std::size_t rb = s.find(']');
+        if (rb != std::string_view::npos) {
+            s = s.substr(1U, rb - 1U);
+        }
+    } else {
+        const std::size_t colon = s.rfind(':');
+        if (colon != std::string_view::npos) {
+            s = s.substr(0, colon);
+        }
+    }
+    std::string host = core::toLowerAscii(trimAscii(s));
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    return host;
+}
+
+std::string formatShortResource(std::string_view raw) {
+    std::string_view s = trimAscii(raw);
+    const std::size_t scheme = s.find("://");
+    if (scheme != std::string_view::npos) {
+        s = s.substr(scheme + 3U);
+    }
+    const std::size_t q = s.find_first_of("?#");
+    if (q != std::string_view::npos) {
+        s = s.substr(0, q);
+    }
+    while (!s.empty() && s.back() == '/') {
+        s.remove_suffix(1);
+    }
+    std::string out = core::sanitizeUtf8(s);
+    if (out.size() > 48U) {
+        out.resize(45U);
+        out += "...";
+    }
+    return out;
+}
+
 bool readFileBytes(const std::filesystem::path& path, std::string& out, std::size_t max_bytes) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
@@ -335,6 +388,12 @@ std::string selectPrimaryAbuseEmail(
     if (const auto* op = policy.findVerifiedOperator({}, resource_host, asn);
         op != nullptr && !op->abuse_email.empty()) {
         return core::toLowerAscii(op->abuse_email);
+    }
+    if (whodis.has_value() && whodis->ok) {
+        if (const auto* op = policy.findVerifiedOperatorByOrgName(whodis->org_name);
+            op != nullptr && !op->abuse_email.empty()) {
+            return core::toLowerAscii(op->abuse_email);
+        }
     }
     if (!fallback.empty()) {
         return core::toLowerAscii(fallback);
@@ -871,8 +930,22 @@ void EngineFacade::runPhaseARawMessage(
         ctx->parsed.sha256_hex = sha256;
     }
 
-    // Pure-CPU top-down Received: trust-boundary walk
-    ctx->received_chain = forensics::walkReceivedChain(ctx->parsed, ctx->mailhosts);
+    // Pure-CPU top-down Received: trust-boundary walk.
+    // On first run (0 calibrated DirectIngress mailhosts) for user-submitted spam,
+    // infer the external injection boundary automatically so SPAMKILLER works out-of-the-box
+    // while keeping Auto-Send strictly locked until the user trusts/calibrates their mailhost.
+    bool has_direct_mailhost = false;
+    for (const auto& mh : ctx->mailhosts) {
+        if (mh.kind == core::MailhostKind::DirectIngress) {
+            has_direct_mailhost = true;
+            break;
+        }
+    }
+    if (!has_direct_mailhost && ctx->trust == core::IngestOriginTrust::UserConfirmed) {
+        ctx->received_chain = forensics::inferInboundBoundaryWhenUncalibrated(ctx->parsed);
+    } else {
+        ctx->received_chain = forensics::walkReceivedChain(ctx->parsed, ctx->mailhosts);
+    }
 
     // Pure-CPU DKIM/ARC canonical body & header pre-hashing
     ctx->prehashed = forensics::prehashDkimAndArc(
@@ -889,6 +962,20 @@ void EngineFacade::runPhaseARawMessage(
         ctx->injection_ip = ctx->received_chain.injection_ip;
     }
 
+    // Domains handled directly by SaaS abuse desks (e.g. calendly.com, t.me) must NOT
+    // also generate redundant registrar lookups (which would point at GoDaddy/etc.).
+    std::unordered_set<std::string> saas_domains;
+    for (const auto& sm : ctx->parsed.saas_matches) {
+        const std::string host = extractHostFromUrl(sm.url);
+        if (!host.empty()) {
+            saas_domains.insert(host);
+            const std::string reg = psl_.registrableDomain(host, true);
+            if (!reg.empty()) {
+                saas_domains.insert(reg);
+            }
+        }
+    }
+
     std::unordered_set<std::string> seen_domains;
     for (const auto& u : ctx->parsed.urls) {
         if (u.is_benign || u.is_ip_literal) {
@@ -897,9 +984,13 @@ void EngineFacade::runPhaseARawMessage(
         if (ctx->opsec_mode == core::OpSecMode::Passive && u.is_canary) {
             continue;
         }
+        const std::string host_low = core::toLowerAscii(u.host_ascii);
         const std::string dom = core::toLowerAscii(
             !u.etld_plus_one.empty() ? u.etld_plus_one : u.host_ascii);
         if (dom.empty() || policy_engine_.isBenignDomain(dom) || policy_engine_.isFreemailDomain(dom)) {
+            continue;
+        }
+        if (saas_domains.count(dom) > 0U || (!host_low.empty() && saas_domains.count(host_low) > 0U)) {
             continue;
         }
         if (seen_domains.insert(dom).second && ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
@@ -909,6 +1000,33 @@ void EngineFacade::runPhaseARawMessage(
             ctx->unroll_urls.size() < kMaxUnrollUrlsPerMessage &&
             (u.canonical_url.rfind("http://", 0) == 0U || u.canonical_url.rfind("https://", 0) == 0U)) {
             ctx->unroll_urls.push_back(u.canonical_url);
+        }
+    }
+
+    // Ensure the spammer's own DKIM-signed From: domain (e.g. spammer.example) is also
+    // resolved via Whodis even if its unsubscribe link was skipped as a tracking/canary URL.
+    if (!ctx->parsed.from_domain.empty() && ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
+        const std::string from_low = core::toLowerAscii(ctx->parsed.from_domain);
+        const std::string from_reg_raw = psl_.registrableDomain(from_low, true);
+        const std::string from_reg = !from_reg_raw.empty() ? from_reg_raw : from_low;
+        if (!from_reg.empty() &&
+            !policy_engine_.isBenignDomain(from_reg) &&
+            !policy_engine_.isFreemailDomain(from_reg) &&
+            saas_domains.count(from_reg) == 0U &&
+            seen_domains.count(from_reg) == 0U) {
+            bool has_matching_dkim = false;
+            for (const auto& sig : ctx->prehashed.dkim_sigs) {
+                const std::string sd = core::toLowerAscii(sig.info.domain_d);
+                const std::string sreg = psl_.registrableDomain(sd, true);
+                if (sd == from_low || sd == from_reg || (!sreg.empty() && sreg == from_reg)) {
+                    has_matching_dkim = true;
+                    break;
+                }
+            }
+            if (has_matching_dkim || ctx->payload_domains.empty()) {
+                seen_domains.insert(from_reg);
+                ctx->payload_domains.push_back(from_reg);
+            }
         }
     }
 
@@ -1184,6 +1302,9 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
             if (const auto* op = policy_engine_.findVerifiedOperator({}, resource_host, wr.asn);
                 op != nullptr && !op->abuse_email.empty()) {
                 collectEmail(op->abuse_email);
+            } else if (const auto* op_by_name = policy_engine_.findVerifiedOperatorByOrgName(wr.org_name);
+                       op_by_name != nullptr && !op_by_name->abuse_email.empty()) {
+                collectEmail(op_by_name->abuse_email);
             }
         }
     };
@@ -1946,6 +2067,9 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             cand.resource_value = em.provider_id;
         }
         cand.operator_name = em.provider_name;
+        if (!em.tenant_id.empty()) {
+            cand.operator_name += " (Acct " + em.tenant_id + ")";
+        }
         cand.fallback_contact = em.abuse_email;
         cand.webform_url = em.webform_url;
         if (em.abuse_email.empty() && !em.webform_url.empty()) {
@@ -1966,8 +2090,10 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         cand.resource_value = dom;
         if (const auto it = ctx->domain_whodis.find(dom); it != ctx->domain_whodis.end()) {
             cand.whodis = it->second;
-            if (it->second.ok) {
-                cand.operator_name = it->second.registrar_name;
+            if (it->second.ok && !it->second.registrar_name.empty()) {
+                cand.operator_name = it->second.registrar_name + " (" + dom + ")";
+            } else {
+                cand.operator_name = dom;
             }
         }
         const std::string probe_email = selectPrimaryAbuseEmail(
@@ -1983,7 +2109,15 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         cand.role = core::TargetRole::SaasBackend;
         cand.attribution_source = forensics::AttributionSource::SaasResource;
         cand.resource_value = sm.url;
-        cand.operator_name = sm.provider_id;
+        std::string display_name = sm.provider_id;
+        if (const auto* op = policy_engine_.findVerifiedOperator(sm.abuse_email, sm.provider_id, 0U);
+            op != nullptr && !op->name.empty()) {
+            display_name = op->name;
+        } else if (!display_name.empty() && display_name[0] >= 'a' && display_name[0] <= 'z') {
+            display_name[0] = static_cast<char>(display_name[0] - 'a' + 'A');
+        }
+        const std::string short_res = formatShortResource(sm.url);
+        cand.operator_name = short_res.empty() ? display_name : (display_name + " (" + short_res + ")");
         cand.fallback_contact = sm.abuse_email;
         cand.webform_url = sm.webform_url;
         if (sm.abuse_email.empty() && !sm.webform_url.empty()) {
@@ -2029,7 +2163,142 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     policy_in.campaign_cluster_id = cluster_res.canonical_cluster_id;
     policy_in.psl = &psl_;
 
-    const forensics::PolicyEvaluationOutput policy_out = policy_engine_.evaluateAll(policy_in, candidates);
+    forensics::PolicyEvaluationOutput policy_out = policy_engine_.evaluateAll(policy_in, candidates);
+
+    // 4b. Consolidate duplicate abuse contacts into one clean target per abuse desk,
+    // prune blank-contact clutter when real targets exist, and pre-approve clean
+    // user-confirmed targets for 1-click reporting (Auto-Send remains strictly locked).
+    {
+        auto rankTarget = [](const forensics::EvaluatedTarget& et) -> int {
+            int score = et.eligible ? 1000 : 0;
+            if (et.record.evidence_class == core::EvidenceClass::ClassA_TrustedIngress) {
+                score += 300;
+            } else if (et.record.evidence_class == core::EvidenceClass::ClassB_CryptoOrAuthoritative) {
+                score += 200;
+            }
+            switch (et.record.role) {
+                case core::TargetRole::OriginNetwork: score += 60; break;
+                case core::TargetRole::EspOperator: score += 50; break;
+                case core::TargetRole::CompromisedHost: score += 45; break;
+                case core::TargetRole::SaasBackend: score += 40; break;
+                case core::TargetRole::Registrar: score += 20; break;
+                default: score += 10; break;
+            }
+            score += static_cast<int>(et.record.confidence * 10.0);
+            return score;
+        };
+
+        std::vector<forensics::EvaluatedTarget> deduped;
+        std::unordered_map<std::string, std::size_t> by_contact;
+        bool has_non_empty_contact = false;
+        for (const auto& et : policy_out.targets) {
+            if (!et.record.abuse_contact.empty()) {
+                has_non_empty_contact = true;
+                break;
+            }
+        }
+
+        for (auto& et : policy_out.targets) {
+            const std::string contact_key = core::toLowerAscii(et.record.abuse_contact);
+            if (contact_key.empty()) {
+                // Keep blank-contact diagnostic targets ONLY when zero real contacts were resolved.
+                if (!has_non_empty_contact && deduped.empty()) {
+                    deduped.push_back(std::move(et));
+                }
+                continue;
+            }
+
+            if (const auto it = by_contact.find(contact_key); it != by_contact.end()) {
+                auto& existing = deduped[it->second];
+                const bool incoming_wins = rankTarget(et) > rankTarget(existing);
+                auto& primary = incoming_wins ? et : existing;
+                auto& secondary = incoming_wins ? existing : et;
+
+                primary.record.eligibility_flags |= secondary.record.eligibility_flags;
+                primary.record.confidence = std::max(primary.record.confidence, secondary.record.confidence);
+
+                // Combine ESP account ref with OriginNetwork IP when both route to the same abuse desk.
+                if (primary.record.role == core::TargetRole::OriginNetwork &&
+                    secondary.record.role == core::TargetRole::EspOperator &&
+                    !secondary.record.operator_name.empty()) {
+                    if (!ctx->injection_ip.empty() &&
+                        secondary.record.operator_name.find(ctx->injection_ip) == std::string::npos) {
+                        const std::size_t lp = secondary.record.operator_name.rfind('(');
+                        if (lp != std::string::npos && secondary.record.operator_name.back() == ')') {
+                            primary.record.operator_name =
+                                secondary.record.operator_name.substr(0, lp) +
+                                "(IP " + ctx->injection_ip + ", " +
+                                secondary.record.operator_name.substr(lp + 1U);
+                        } else {
+                            primary.record.operator_name =
+                                secondary.record.operator_name + " (IP " + ctx->injection_ip + ")";
+                        }
+                    } else {
+                        primary.record.operator_name = secondary.record.operator_name;
+                    }
+                } else if (primary.record.operator_name.empty() && !secondary.record.operator_name.empty()) {
+                    primary.record.operator_name = secondary.record.operator_name;
+                }
+
+                if (incoming_wins) {
+                    existing = std::move(et);
+                }
+            } else {
+                by_contact.emplace(contact_key, deduped.size());
+                deduped.push_back(std::move(et));
+            }
+        }
+
+        // Enrich standalone OriginNetwork / EspOperator target labels with the injection IP.
+        for (auto& et : deduped) {
+            if ((et.record.role == core::TargetRole::OriginNetwork ||
+                 et.record.role == core::TargetRole::EspOperator) &&
+                !ctx->injection_ip.empty() &&
+                et.record.operator_name.find(ctx->injection_ip) == std::string::npos) {
+                if (et.record.operator_name.empty()) {
+                    et.record.operator_name = "Origin Network (IP " + ctx->injection_ip + ")";
+                } else {
+                    const std::size_t lp = et.record.operator_name.rfind('(');
+                    if (lp != std::string::npos && et.record.operator_name.back() == ')') {
+                        et.record.operator_name =
+                            et.record.operator_name.substr(0, lp) +
+                            "(IP " + ctx->injection_ip + ", " +
+                            et.record.operator_name.substr(lp + 1U);
+                    } else {
+                        et.record.operator_name += " (IP " + ctx->injection_ip + ")";
+                    }
+                }
+            }
+        }
+
+        // Pre-approve clean, non-spoofed targets for 1-click user-initiated reporting.
+        // Auto-Send remains strictly locked until calibrated mailhost + Canary Gate pass.
+        constexpr uint64_t kAllExceptGate9 =
+            forensics::EligibilityFlags::kAllTenGatesMask &
+            ~forensics::EligibilityFlags::kGate9_IcannAndPrivacy;
+        for (auto& et : deduped) {
+            if (et.record.abuse_contact.empty() ||
+                et.record.decision_state == core::DecisionState::Suppressed) {
+                continue;
+            }
+            if (ctx->trust == core::IngestOriginTrust::UserConfirmed ||
+                ctx->trust == core::IngestOriginTrust::CuratedFolder) {
+                if (et.eligible && et.record.decision_state == core::DecisionState::Draft) {
+                    et.record.decision_state = core::DecisionState::Approved;
+                } else if (ctx->trust == core::IngestOriginTrust::UserConfirmed &&
+                           et.record.role == core::TargetRole::Registrar &&
+                           et.record.evidence_class != core::EvidenceClass::ClassC_Unauthenticated &&
+                           (et.record.eligibility_flags & kAllExceptGate9) == kAllExceptGate9 &&
+                           et.why_held.size() == 1U &&
+                           et.why_held[0] == "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") {
+                    et.record.decision_state = core::DecisionState::Approved;
+                    et.record.confidence = std::max(et.record.confidence, 0.85);
+                }
+            }
+        }
+
+        policy_out.targets = std::move(deduped);
+    }
 
     // 5. Build Artifacts list
     std::vector<core::ArtifactRecord> artifacts;
@@ -2262,6 +2531,30 @@ void EngineFacade::sendApprovedBatch(int64_t smtp_profile_id, bool dry_run) {
     }
 }
 
+void EngineFacade::sendApprovedForMessage(int64_t msg_id, int64_t smtp_profile_id, bool dry_run) {
+    if (!initialized_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!dispatch_lane_) {
+        return;
+    }
+    try {
+        (void)dispatch_lane_->submit([this, msg_id, smtp_profile_id, dry_run]() {
+            if (!shutting_down_.load(std::memory_order_acquire)) {
+                (void)sendApprovedBatchSync(smtp_profile_id, dry_run, nullptr, nullptr, msg_id);
+            }
+        });
+    } catch (const std::length_error&) {
+        auto alive = alive_flag_;
+        (void)reactor_.callAfter(std::chrono::milliseconds(25), [this, alive, msg_id, smtp_profile_id, dry_run]() {
+            if (alive->load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
+                sendApprovedForMessage(msg_id, smtp_profile_id, dry_run);
+            }
+        });
+    } catch (...) {
+    }
+}
+
 std::vector<core::RowSummary> EngineFacade::listRowSummaries() const {
     std::vector<core::RowSummary> out;
     {
@@ -2421,10 +2714,17 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
 
     const auto artifacts = store_.listArtifacts(msg->id);
     std::vector<std::string> reported_uris;
+    std::string esp_account_ref;
     for (const auto& a : artifacts) {
         if (a.kind == core::ArtifactKind::Url && !a.canonical_value.empty()) {
-            reported_uris.push_back(a.canonical_value);
-            if (reported_uris.size() >= 10U) break;
+            if (reported_uris.size() < 10U) {
+                reported_uris.push_back(a.canonical_value);
+            }
+        } else if (a.kind == core::ArtifactKind::EspTenant && esp_account_ref.empty()) {
+            const std::size_t colon = a.canonical_value.find(':');
+            if (colon != std::string::npos && colon + 1U < a.canonical_value.size()) {
+                esp_account_ref = a.canonical_value.substr(colon + 1U);
+            }
         }
     }
 
@@ -2437,6 +2737,7 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
     req.source_ip = msg->injection_ip;
     req.source_asn = origin_asn;
     req.queue_id = queue_id;
+    req.esp_account_ref = std::move(esp_account_ref);
     req.reported_uris = std::move(reported_uris);
     req.target_operator = target->operator_name;
     req.target_role = target->role;
@@ -2531,13 +2832,27 @@ bool EngineFacade::sendApprovedBatchSync(
     int64_t profile_id,
     bool dry_run,
     std::vector<DispatchItemResult>* results_out,
-    std::string* error) {
+    std::string* error,
+    std::optional<int64_t> filter_msg_id) {
     if (!initialized_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
             *error = "engine is not initialized";
         }
         return false;
     }
+
+    auto collectApprovedTargets = [&]() {
+        auto list = store_.listTargetsByState(core::DecisionState::Approved);
+        if (filter_msg_id.has_value()) {
+            const int64_t want_msg = *filter_msg_id;
+            list.erase(
+                std::remove_if(list.begin(), list.end(), [want_msg](const core::TargetRecord& t) {
+                    return t.msg_id != want_msg;
+                }),
+                list.end());
+        }
+        return list;
+    };
 
     auto appendSkippedResult = [&](const core::TargetRecord& target, std::string detail) {
         if (results_out == nullptr) {
@@ -2556,7 +2871,7 @@ bool EngineFacade::sendApprovedBatchSync(
 
     // Dry-run path: compose ARFs without acquiring DispatchLock or touching SMTP.
     if (dry_run) {
-        const auto approved = store_.listTargetsByState(core::DecisionState::Approved);
+        const auto approved = collectApprovedTargets();
         for (const auto& t : approved) {
             if (t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty()) {
                 continue;
@@ -2628,7 +2943,7 @@ bool EngineFacade::sendApprovedBatchSync(
     };
 
     // Enqueue all currently Approved targets with deterministic dedup keys + CooldownCoalescer.
-    const auto approved = store_.listTargetsByState(core::DecisionState::Approved);
+    const auto approved = collectApprovedTargets();
     std::unordered_map<int64_t, dispatch::ArfBuildResult> prepared_arfs;
     std::unordered_map<int64_t, std::vector<core::TargetRecord>> targets_by_outbox;
     std::unordered_map<std::string, DigestGroup> digest_groups;
@@ -3183,6 +3498,36 @@ std::optional<int64_t> EngineFacade::addMailhost(const core::MailhostRecord& mh,
     return id;
 }
 
+std::optional<int64_t> EngineFacade::trustMailhostDomain(std::string_view hostname, std::string* error) {
+    std::string host = core::toLowerAscii(trimAscii(hostname));
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    if (host.empty()) {
+        if (error != nullptr) {
+            *error = "mailhost hostname is empty";
+        }
+        return std::nullopt;
+    }
+    for (const auto& existing : store_.listMailhosts()) {
+        if (existing.kind != core::MailhostKind::DirectIngress) {
+            continue;
+        }
+        for (const auto& td : existing.trusted_domains) {
+            if (core::toLowerAscii(td) == host) {
+                return existing.id;
+            }
+        }
+    }
+    core::MailhostRecord mh;
+    mh.kind = core::MailhostKind::DirectIngress;
+    mh.label = "My Mailhost (" + host + ")";
+    mh.trusted_domains = {host};
+    mh.authserv_ids = {host};
+    mh.calibrated_at = effectiveNowUtc();
+    return addMailhost(mh, error);
+}
+
 bool EngineFacade::deleteMailhost(int64_t mailhost_id, std::string* error) {
     const bool ok = store_.deleteMailhost(mailhost_id, error);
     if (ok) {
@@ -3532,6 +3877,7 @@ void EngineFacade::hydrateStateFromStore() {
         row.cluster_id = msg.cluster_id;
         row.arrived_at = msg.arrived_at;
         row.subject_utf8 = msg.subject_utf8;
+        row.from_domain = !auth.dmarc_domain.empty() ? auth.dmarc_domain : auth.spf_domain;
         row.injection_ip = msg.injection_ip;
         row.state = msg.state;
         row.target_count = static_cast<uint32_t>(targets.size());

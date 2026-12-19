@@ -939,15 +939,59 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                         entity.emails.push_back(email);
                     }
                     bool abuse_role = false;
+                    bool operator_contact_role = false;
                     for (const auto& role : entity.roles) {
-                        if (core::toLowerAscii(role).find("abuse") != std::string::npos) {
+                        const std::string role_lower = core::toLowerAscii(role);
+                        if (role_lower.find("abuse") != std::string::npos) {
                             abuse_role = true;
                             break;
                         }
+                        if (role_lower == "registrar" || role_lower == "noc" ||
+                            role_lower == "technical" || role_lower == "sponsor" ||
+                            role_lower == "network") {
+                            operator_contact_role = true;
+                        }
                     }
+                    auto isAbuseLocalPart = [](std::string_view mail) {
+                        const std::size_t at = mail.find('@');
+                        if (at == std::string_view::npos || at == 0U) {
+                            return false;
+                        }
+                        const std::string lp = core::toLowerAscii(mail.substr(0, at));
+                        return lp == "abuse" || lp == "security" || lp == "cert" ||
+                               lp == "soc" || lp == "noc" || lp == "trust" ||
+                               lp == "spam" || lp == "compliance" || lp == "fraud" ||
+                               lp == "domainabuse" || lp == "registrar-abuse" ||
+                               lp == "trust-and-safety" ||
+                               lp.rfind("abuse-", 0) == 0U ||
+                               lp.rfind("abuse.", 0) == 0U ||
+                               lp.rfind("abuse_", 0) == 0U;
+                    };
                     if (abuse_role) {
                         for (const auto& mail : entity.emails) {
                             pushUnique(out.abuse_emails, mail);
+                        }
+                    } else if (operator_contact_role) {
+                        for (const auto& mail : entity.emails) {
+                            if (isAbuseLocalPart(mail)) {
+                                pushUnique(out.abuse_emails, mail);
+                            }
+                        }
+                    }
+                    if (kind == "ip" && !entity.name.empty()) {
+                        bool is_org_role = false;
+                        for (const auto& role : entity.roles) {
+                            const std::string rl = core::toLowerAscii(role);
+                            if (rl == "registrant" || rl == "organization" || rl == "network") {
+                                is_org_role = true;
+                                break;
+                            }
+                        }
+                        if (is_org_role &&
+                            (out.org_name.empty() ||
+                             (!entity.handle.empty() &&
+                              core::toLowerAscii(out.org_name) == core::toLowerAscii(entity.handle)))) {
+                            out.org_name = entity.name;
                         }
                     }
                     out.entities.push_back(std::move(entity));
