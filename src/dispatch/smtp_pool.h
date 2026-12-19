@@ -204,6 +204,10 @@ public:
 
     [[nodiscard]] bool isProfileCanaryVerified(int64_t profile_id) const;
 
+    // Invalidates cached in-memory verification/pending challenge for profile_id
+    // (e.g. after SMTP host/port/TLS/credentials are modified).
+    void invalidateProfile(int64_t profile_id);
+
     // Auto-Send fail-closed gate: requires >= 1 DirectIngress mailhost AND verified Canary Gate.
     [[nodiscard]] bool canEnableAutoSend(store::Store& store, int64_t profile_id) const;
 

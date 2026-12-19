@@ -220,6 +220,12 @@ public:
         dispatch::SmtpSendResult* result_out = nullptr,
         std::string* error = nullptr);
 
+    void sendCanaryChallengeAsync(
+        int64_t smtp_profile_id,
+        std::string sender_email,
+        std::string test_mailbox_email,
+        std::function<void(bool ok, std::string challenge_token, dispatch::SmtpSendResult result, std::string error)> cb);
+
     [[nodiscard]] bool confirmCanaryChallenge(
         int64_t smtp_profile_id,
         std::string_view received_text);
@@ -231,6 +237,17 @@ public:
 
     [[nodiscard]] bool canEnableAutoSend(int64_t smtp_profile_id = 0) const;
     [[nodiscard]] bool isAutoSendEnabled() const noexcept { return auto_send_enabled_.load(std::memory_order_acquire); }
+
+    void setActiveSmtpProfileId(int64_t profile_id);
+    [[nodiscard]] int64_t activeSmtpProfileId() const noexcept {
+        return active_smtp_profile_id_.load(std::memory_order_acquire);
+    }
+
+    void setTargetMungeMode(int64_t target_id, core::MungeMode mode);
+    [[nodiscard]] std::optional<core::MungeMode> targetMungeMode(int64_t target_id) const;
+
+    void setUnrollerProxyUrl(std::string proxy_url);
+    [[nodiscard]] std::string unrollerProxyUrl() const;
 
     // Metrics & subsystem accessors
     [[nodiscard]] WhodisMetrics whodisMetrics() const;
@@ -350,6 +367,7 @@ private:
     std::atomic<bool> shutdown_done_{false};
     std::atomic<core::OpSecMode> opsec_mode_{core::OpSecMode::Passive};
     std::atomic<bool> auto_send_enabled_{false};
+    std::atomic<int64_t> active_smtp_profile_id_{0};
     std::shared_ptr<std::atomic<bool>> alive_flag_ = std::make_shared<std::atomic<bool>>(true);
 
     // Core / parser / forensics static engines (immutable after initialize())
@@ -406,6 +424,8 @@ private:
     std::vector<core::MailhostRecord> cached_mailhosts_;
     std::vector<core::UserIdentityRecord> cached_identities_;
     std::unordered_set<std::string> cached_suppressions_;
+    std::unordered_map<int64_t, core::MungeMode> target_munge_overrides_;
+    std::string active_unroller_proxy_url_;
 
     // Lightweight UI RowSummary snapshot & compact per-message auth cache
     mutable std::mutex rows_mu_;

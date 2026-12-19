@@ -522,6 +522,10 @@ bool EngineFacade::initialize(std::string* error) {
         dispatch::RedirectUnrollerOptions uopts;
         uopts.proxy_url = options_.unroller_proxy_url;
         uopts.allow_loopback_for_test = options_.allow_loopback_unroller_for_test;
+        {
+            std::lock_guard<std::mutex> lock(config_mu_);
+            active_unroller_proxy_url_ = options_.unroller_proxy_url;
+        }
         unroller_ = std::make_unique<dispatch::RedirectUnroller>(reactor_, std::move(uopts));
     }
 
@@ -1995,9 +1999,18 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     // 4. Evaluate all candidates through 10-point TargetPolicyEngine
     std::optional<core::ProfileRecord> active_smtp;
     {
-        const auto smtp_profiles = store_.listProfiles(core::ProfileKind::Smtp);
-        if (!smtp_profiles.empty()) {
-            active_smtp = smtp_profiles.front();
+        const int64_t active_pid = active_smtp_profile_id_.load(std::memory_order_acquire);
+        if (active_pid > 0) {
+            if (auto prof = store_.getProfile(active_pid);
+                prof.has_value() && prof->kind == core::ProfileKind::Smtp) {
+                active_smtp = std::move(prof);
+            }
+        }
+        if (!active_smtp.has_value()) {
+            const auto smtp_profiles = store_.listProfiles(core::ProfileKind::Smtp);
+            if (!smtp_profiles.empty()) {
+                active_smtp = smtp_profiles.front();
+            }
         }
     }
 
@@ -2435,6 +2448,8 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
 
     if (requested_munge.has_value()) {
         req.requested_munge_mode = requested_munge;
+    } else if (const auto override_mode = targetMungeMode(target_id); override_mode.has_value()) {
+        req.requested_munge_mode = *override_mode;
     } else if ((target->eligibility_flags & forensics::EligibilityFlags::kFlagStrictPrivacyMungeRequired) != 0ULL) {
         req.requested_munge_mode = core::MungeMode::StrictPrivacy;
     } else {
@@ -3111,6 +3126,20 @@ bool EngineFacade::updateProfile(
     core::ProfileRecord profile,
     std::optional<std::string_view> secret_plaintext,
     std::string* error) {
+    bool connection_changed = false;
+    if (const auto existing = store_.getProfile(profile.id); existing.has_value()) {
+        connection_changed =
+            existing->kind != profile.kind ||
+            existing->host != profile.host ||
+            existing->port != profile.port ||
+            existing->tls_mode != profile.tls_mode ||
+            existing->username != profile.username ||
+            secret_plaintext.has_value();
+        if (connection_changed && profile.kind == core::ProfileKind::Smtp) {
+            // Connection or credential changes invalidate prior Canary Gate verification.
+            profile.canary_verified_at = 0;
+        }
+    }
     if (secret_plaintext.has_value()) {
         if (secret_plaintext->empty()) {
             profile.secret_ref.clear();
@@ -3122,7 +3151,15 @@ bool EngineFacade::updateProfile(
             profile.secret_ref = *enc;
         }
     }
-    return store_.updateProfile(profile, error);
+    const bool ok = store_.updateProfile(profile, error);
+    if (ok && connection_changed && profile.kind == core::ProfileKind::Smtp) {
+        canary_gate_.invalidateProfile(profile.id);
+        const int64_t active_pid = active_smtp_profile_id_.load(std::memory_order_acquire);
+        if ((active_pid == 0 || active_pid == profile.id) && !canEnableAutoSend(profile.id)) {
+            auto_send_enabled_.store(false, std::memory_order_release);
+        }
+    }
+    return ok;
 }
 
 bool EngineFacade::deleteProfile(int64_t profile_id, std::string* error) {
@@ -3267,6 +3304,109 @@ bool EngineFacade::sendCanaryChallenge(
         *error = outcome.smtp.error_detail;
     }
     return outcome.ok;
+}
+
+void EngineFacade::sendCanaryChallengeAsync(
+    int64_t smtp_profile_id,
+    std::string sender_email,
+    std::string test_mailbox_email,
+    std::function<void(bool ok, std::string challenge_token, dispatch::SmtpSendResult result, std::string error)> cb) {
+    if (!initialized_.load(std::memory_order_acquire) || !smtp_pool_) {
+        if (cb) {
+            cb(false, {}, dispatch::SmtpSendResult{}, "engine is not initialized");
+        }
+        return;
+    }
+
+    auto profile = store_.getProfile(smtp_profile_id);
+    if (!profile.has_value() || profile->kind != core::ProfileKind::Smtp) {
+        if (cb) {
+            cb(false, {}, dispatch::SmtpSendResult{}, "SMTP profile not found");
+        }
+        return;
+    }
+
+    core::SecureString secret;
+    if (!profile->secret_ref.empty()) {
+        std::string dec_err;
+        auto dec = vault_.decrypt(profile->id, kVaultPasswordField, profile->secret_ref, &dec_err);
+        if (!dec.has_value()) {
+            if (cb) {
+                cb(false, {}, dispatch::SmtpSendResult{}, dec_err);
+            }
+            return;
+        }
+        secret = std::move(*dec);
+    }
+
+    canary_gate_.sendCanary(
+        *smtp_pool_,
+        *profile,
+        secret.view(),
+        sender_email,
+        test_mailbox_email,
+        [cb = std::move(cb)](bool ok, std::string token, dispatch::SmtpSendResult res) mutable {
+            if (cb) {
+                std::string err = ok ? std::string{} : res.error_detail;
+                cb(ok, std::move(token), std::move(res), std::move(err));
+            }
+        },
+        options_.smtp_tls_override);
+}
+
+void EngineFacade::setActiveSmtpProfileId(int64_t profile_id) {
+    active_smtp_profile_id_.store(profile_id, std::memory_order_release);
+    if (auto_send_enabled_.load(std::memory_order_acquire) && !canEnableAutoSend(profile_id)) {
+        auto_send_enabled_.store(false, std::memory_order_release);
+    }
+}
+
+void EngineFacade::setTargetMungeMode(int64_t target_id, core::MungeMode mode) {
+    if (target_id <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(config_mu_);
+    target_munge_overrides_[target_id] = mode;
+}
+
+std::optional<core::MungeMode> EngineFacade::targetMungeMode(int64_t target_id) const {
+    std::lock_guard<std::mutex> lock(config_mu_);
+    const auto it = target_munge_overrides_.find(target_id);
+    if (it == target_munge_overrides_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+void EngineFacade::setUnrollerProxyUrl(std::string proxy_url) {
+    {
+        std::lock_guard<std::mutex> lock(config_mu_);
+        active_unroller_proxy_url_ = proxy_url;
+    }
+    if (!initialized_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
+        options_.unroller_proxy_url = std::move(proxy_url);
+        return;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    auto fut = done->get_future();
+    reactor_.post([this, proxy_url = std::move(proxy_url), done]() mutable {
+        options_.unroller_proxy_url = proxy_url;
+        if (unroller_) {
+            unroller_->cancelAll();
+            unroller_.reset();
+        }
+        dispatch::RedirectUnrollerOptions uopts;
+        uopts.proxy_url = std::move(proxy_url);
+        uopts.allow_loopback_for_test = options_.allow_loopback_unroller_for_test;
+        unroller_ = std::make_unique<dispatch::RedirectUnroller>(reactor_, std::move(uopts));
+        done->set_value();
+    });
+    (void)fut.wait_for(std::chrono::seconds(2));
+}
+
+std::string EngineFacade::unrollerProxyUrl() const {
+    std::lock_guard<std::mutex> lock(config_mu_);
+    return active_unroller_proxy_url_;
 }
 
 bool EngineFacade::confirmCanaryChallenge(int64_t smtp_profile_id, std::string_view received_text) {

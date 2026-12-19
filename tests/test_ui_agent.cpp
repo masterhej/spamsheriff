@@ -1,0 +1,903 @@
+#include "cli/engine_facade.h"
+#include "core/interfaces.h"
+#include "core/types.h"
+#include "dispatch/arf_builder.h"
+#include "mocks/mock_dns.h"
+#include "ui/app_shell.h"
+#include "ui/inspector_tabs.h"
+#include "ui/paste_drawer.h"
+#include "ui/settings_dialog.h"
+#include "ui/triage_view.h"
+
+#include <nuski/agent/agent_bridge.h>
+#include <nuski/agent/audits.h>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/json.h>
+#include <nuski/core/theme.h>
+#include <nuski/gfx/draw_list.h>
+#include <nuski/gfx/font.h>
+#include <nuski/ui/a11y_observer.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/input.h>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace spamkiller;
+using nuski::core::JsonValue;
+
+int g_failures = 0;
+
+void checkImpl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) checkImpl(static_cast<bool>(expr), #expr, __LINE__)
+
+constexpr int64_t kTestBaseUtc = 1797595200LL; // 2026-12-18 12:00:00 UTC
+
+struct TempDir {
+    std::filesystem::path path;
+
+    explicit TempDir(const std::string& tag) {
+        static std::atomic<uint64_t> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("spamkiller_ui_agent_" + tag + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void writeFile(const std::filesystem::path& p, std::string_view data) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+class MockWhodisClient final : public core::IWhodisClient {
+public:
+    uint64_t lookupRegistration(
+        std::vector<std::string> targets,
+        core::OpSecMode /*mode*/,
+        core::WhodisBatchCallback cb) override {
+        const uint64_t handle = ++next_handle_;
+        std::vector<core::WhodisResult> results;
+        results.reserve(targets.size());
+        for (const auto& t : targets) {
+            core::WhodisResult r;
+            r.target = t;
+            r.ok = true;
+            r.source_protocol = "rdap";
+            r.rir = "ARIN";
+            r.cidr = "198.51.100.0/24";
+            r.block_type = core::CidrBlockType::Assigned;
+            r.asn = 64512U;
+            r.org_name = "Origin ISP LLC";
+            r.abuse_emails = {"abuse@origin-isp.example"};
+            core::WhodisEntity ent;
+            ent.handle = "ABUSE-ORIG";
+            ent.name = "Origin ISP Abuse";
+            ent.roles = {"abuse"};
+            ent.emails = {"abuse@origin-isp.example"};
+            r.entities.push_back(std::move(ent));
+            r.fetched_at = kTestBaseUtc;
+            results.push_back(std::move(r));
+        }
+        if (cb) {
+            cb(std::move(results));
+        }
+        return handle;
+    }
+
+    uint64_t runOperation(
+        std::string /*operation*/,
+        std::vector<std::string> targets,
+        core::OpSecMode mode,
+        core::WhodisBatchCallback cb) override {
+        return lookupRegistration(std::move(targets), mode, std::move(cb));
+    }
+
+    void cancelRun(uint64_t /*run_handle*/) override {}
+
+    [[nodiscard]] bool isAvailable() const override { return true; }
+
+private:
+    std::atomic<uint64_t> next_handle_{0};
+};
+
+std::string buildSyntheticSpamEmail(int idx, std::string_view subject_suffix) {
+    const std::string date_str = dispatch::formatRfc5322UtcDate(kTestBaseUtc + idx);
+    std::string raw;
+    raw += "Received: from mail.spamorigin.example ([198.51.100.42])\r\n";
+    raw += "        by mx.mycorp.example with ESMTPS id QID" + std::to_string(1000 + idx) + "; " + date_str + "\r\n";
+    raw += "From: promo" + std::to_string(idx) + "@spamorigin.example\r\n";
+    raw += "To: victim@mycorp.example\r\n";
+    raw += "Date: " + date_str + "\r\n";
+    raw += "Message-ID: <msg-" + std::to_string(idx) + "@spamorigin.example>\r\n";
+    raw += "Subject: Urgent Offer " + std::string(subject_suffix) + "\r\n";
+    raw += "MIME-Version: 1.0\r\n";
+    raw += "Content-Type: text/plain; charset=UTF-8\r\n";
+    raw += "\r\n";
+    raw += "Claim your reward at https://spamorigin.example/claim/" + std::to_string(idx) + "\r\n";
+    return raw;
+}
+
+void pumpHeadless(nuski::HeadlessEventLoop& loop, int advance_ms = 50) {
+    for (int i = 0; i < 16 && loop.runOnce(); ++i) {}
+    if (advance_ms > 0) {
+        loop.advance(nuski::Clock::Time(advance_ms));
+    }
+    for (int i = 0; i < 32 && loop.runOnce(); ++i) {}
+}
+
+void sendKey(
+    nuski::ui::UiContext& ctx,
+    nuski::ui::Widget& root,
+    nuski::window::Key key,
+    std::uint8_t mods = nuski::window::ModNone,
+    std::string text = {}) {
+    nuski::window::KeyEvent ev;
+    ev.key = key;
+    ev.pressed = true;
+    ev.mods = mods;
+    ev.text = std::move(text);
+    (void)ctx.dispatch(root, nuski::window::InputEvent{ev});
+}
+
+void sendText(nuski::ui::UiContext& ctx, nuski::ui::Widget& root, std::string text) {
+    (void)ctx.dispatch(root, nuski::window::InputEvent{nuski::window::TextInputEvent{std::move(text)}});
+}
+
+void clickWidget(nuski::ui::UiContext& ctx, nuski::ui::Widget& root, nuski::ui::Widget& target) {
+    nuski::gfx::DrawList dl;
+    ctx.RenderFrame(root, dl, 1280.f, 800.f);
+    const auto b = target.clippedBounds;
+    const float cx = b.x + b.width * 0.5f;
+    const float cy = b.y + b.height * 0.5f;
+    (void)ctx.dispatch(root, nuski::window::InputEvent{
+        nuski::window::PointerButtonEvent{cx, cy, nuski::window::MouseButton::Left, true, nuski::window::ModNone, 1}});
+    (void)ctx.dispatch(root, nuski::window::InputEvent{
+        nuski::window::PointerButtonEvent{cx, cy, nuski::window::MouseButton::Left, false, nuski::window::ModNone, 1}});
+}
+
+void assertAuditsPass(
+    ui::AppShell& shell,
+    nuski::ui::UiContext& ctx,
+    unsigned width,
+    unsigned height,
+    const char* label) {
+    nuski::agent::AgentBridge bridge(shell, ctx, width, height, false);
+    const bool settled = bridge.settle();
+    if (!settled) {
+        std::cerr << "[AUDIT FAIL] " << label << " @ " << width << "x" << height
+                  << ": AgentBridge::settle() returned false (repeating timer or unstable layout)\n";
+    }
+    CHECK(settled);
+
+    const auto report = bridge.audit();
+    if (!report.passed) {
+        for (const auto& v : report.violations) {
+            std::cerr << "[AUDIT VIOLATION] " << label << " @ " << width << "x" << height
+                      << " | audit=" << v.audit
+                      << " | id=" << v.semanticId
+                      << " | msg=" << v.message
+                      << " | actual=" << v.actual
+                      << " | required=" << v.required << "\n";
+        }
+    }
+    CHECK(report.passed);
+}
+
+struct TestHarness {
+    TempDir dir;
+    test::MockDnsResolver dns;
+    MockWhodisClient whodis;
+    std::unique_ptr<cli::EngineFacade> engine;
+    nuski::HeadlessEventLoop loop;
+    std::unique_ptr<nuski::ui::UiContext> ctx;
+    std::unique_ptr<ui::AppShell> shell;
+
+    explicit TestHarness(const std::string& tag, const nuski::gfx::FontFace& font)
+        : dir(tag) {
+        dns.addMx("origin-isp.example", "mx.origin-isp.example");
+        dns.addA("mx.origin-isp.example", "198.51.100.10");
+        dns.addPtr("42.100.51.198.in-addr.arpa", "mail.spamorigin.example");
+        dns.addA("mail.spamorigin.example", "198.51.100.42");
+        dns.addTxt("spamorigin.example", "v=spf1 ip4:198.51.100.0/24 -all");
+        dns.addA("spamorigin.example", "198.51.100.42");
+
+        cli::EngineOptions opts;
+        opts.data_dir = dir.path / "state";
+        opts.auto_start_whodis = false;
+        opts.enable_whodis_cli_fallback = false;
+        opts.dns_override = &dns;
+        opts.whodis_override = &whodis;
+        opts.evaluation_time_override = kTestBaseUtc + 60;
+
+        engine = std::make_unique<cli::EngineFacade>(std::move(opts));
+        std::string err;
+        const bool ok = engine->initialize(&err);
+        if (!ok) {
+            std::cerr << "Engine initialize failed: " << err << "\n";
+        }
+        CHECK(ok);
+
+        core::MailhostRecord mh;
+        mh.kind = core::MailhostKind::DirectIngress;
+        mh.label = "Corp Direct MX";
+        mh.trusted_domains = {"mx.mycorp.example"};
+        CHECK(engine->addMailhost(mh).has_value());
+
+        ctx = std::make_unique<nuski::ui::UiContext>(
+            font, nuski::themeTokens(nuski::Theme::Midnight), &loop);
+        shell = std::make_unique<ui::AppShell>(*engine, loop, *ctx);
+
+        nuski::gfx::DrawList dl;
+        ctx->RenderFrame(*shell, dl, 1280.f, 800.f);
+    }
+
+    ~TestHarness() {
+        shell.reset();
+        ctx.reset();
+        if (engine) {
+            engine->shutdown();
+        }
+    }
+};
+
+void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
+    TestHarness h("drop_paste", font);
+
+    // (a) Synthetic FileDropEvent ingests .eml file into QueueTableView
+    const auto eml_path = h.dir.path / "dropped.eml";
+    writeFile(eml_path, buildSyntheticSpamEmail(1, "Dropped"));
+
+    nuski::window::FileDropEvent drop;
+    drop.x = 400.f;
+    drop.y = 400.f;
+    drop.paths = {eml_path.string()};
+    CHECK(h.ctx->dispatch(*h.shell, nuski::window::PlatformEvent{drop}));
+
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    CHECK(h.shell->triageView().queueTable().rowCount() == 1U);
+    CHECK(h.shell->triageView().queueTable().selectedMessageId().has_value());
+
+    // (b) Ctrl+Shift+V opens PasteDrawer; pasting raw email and clicking Ingest adds rows
+    sendKey(
+        *h.ctx,
+        *h.shell,
+        nuski::window::Key::V,
+        static_cast<std::uint8_t>(nuski::window::ModCtrl | nuski::window::ModShift));
+
+    auto* drawer_widget = h.shell->find("paste_drawer");
+    CHECK(drawer_widget != nullptr);
+    auto* drawer = dynamic_cast<ui::PasteDrawer*>(drawer_widget);
+    CHECK(drawer != nullptr);
+
+    if (drawer != nullptr) {
+        drawer->editor().setText(buildSyntheticSpamEmail(2, "Pasted"));
+        clickWidget(*h.ctx, *h.shell, drawer->ingestButton());
+        h.ctx->flushDeferred();
+    }
+
+    CHECK(h.shell->top() == nullptr);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    CHECK(h.shell->triageView().queueTable().rowCount() == 2U);
+}
+
+void testCoalescing500And5000Rows(const nuski::gfx::FontFace& font) {
+    TestHarness h("coalesce_perf", font);
+
+    auto makeRows = [](std::size_t n) {
+        std::vector<core::RowSummary> rows;
+        rows.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            core::RowSummary r;
+            r.msg_id = static_cast<int64_t>(i + 1U);
+            r.cluster_id = "camp-" + std::to_string(i % 25U);
+            r.arrived_at = kTestBaseUtc + static_cast<int64_t>(i);
+            r.subject_utf8 = "Bulk Campaign Message #" + std::to_string(i + 1U);
+            r.from_domain = "sender" + std::to_string(i % 20U) + ".example";
+            r.injection_ip = "198.51.100." + std::to_string((i % 200U) + 1U);
+            r.origin_asn = 64512U;
+            r.state = (i % 3U == 0U) ? core::MessageState::Approved : core::MessageState::Held;
+            r.target_count = 2U;
+            r.approved_count = (i % 3U == 0U) ? 1U : 0U;
+            r.held_count = (i % 3U == 0U) ? 0U : 1U;
+            r.has_dkim_pass = (i % 2U == 0U);
+            r.has_spf_pass = true;
+            rows.push_back(std::move(r));
+        }
+        return rows;
+    };
+
+    // 500-row progressive burst within 10 ms (< 33 ms coalesce interval)
+    pumpHeadless(h.loop, 40);
+    const uint64_t applied_before_500 = h.shell->appliedSnapshotCount();
+    for (std::size_t count = 10; count <= 500; count += 10) {
+        h.shell->enqueueRowSnapshot(makeRows(count));
+        if (count % 100 == 0) {
+            h.loop.advance(nuski::Clock::Time(2));
+            (void)h.loop.runOnce();
+        }
+    }
+    for (int i = 0; i < 8 && h.loop.runOnce(); ++i) {}
+    const uint64_t burst_applies_500 = h.shell->appliedSnapshotCount() - applied_before_500;
+    CHECK(burst_applies_500 <= 2U);
+
+    pumpHeadless(h.loop, 40);
+    CHECK(h.shell->triageView().queueTable().rowCount() == 500U);
+
+    // 5,000-row progressive burst + RenderFrame p99 & delta apply measurement
+    const uint64_t applied_before_5000 = h.shell->appliedSnapshotCount();
+    for (std::size_t count = 500; count <= 5000; count += 500) {
+        h.shell->enqueueRowSnapshot(makeRows(count));
+        h.loop.advance(nuski::Clock::Time(1));
+        (void)h.loop.runOnce();
+    }
+    const uint64_t burst_applies_5000 = h.shell->appliedSnapshotCount() - applied_before_5000;
+    CHECK(burst_applies_5000 <= 2U);
+
+    pumpHeadless(h.loop, 40);
+    CHECK(h.shell->triageView().queueTable().rowCount() == 5000U);
+    const double delta_apply_ms = h.shell->lastApplyDurationMs();
+
+    // Measure RenderFrame p99 across 40 frames scrolling through the 5,000-row virtual table
+    std::vector<double> frame_times_ms;
+    frame_times_ms.reserve(40);
+    nuski::gfx::DrawList dl;
+    for (int f = 0; f < 40; ++f) {
+        h.shell->triageView().queueTable().scrollTo(0.f, static_cast<float>(f * 160));
+        const auto t0 = std::chrono::steady_clock::now();
+        h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+        const auto t1 = std::chrono::steady_clock::now();
+        frame_times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    std::sort(frame_times_ms.begin(), frame_times_ms.end());
+    const double p99_ms = frame_times_ms[static_cast<std::size_t>(frame_times_ms.size() * 99U / 100U)];
+
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    CHECK(p99_ms < 8.0);
+    CHECK(delta_apply_ms <= 4.0);
+#else
+    CHECK(p99_ms < 250.0);
+    CHECK(delta_apply_ms < 200.0);
+#endif
+}
+
+void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
+    TestHarness h("shortcuts", font);
+
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(10, "Shortcuts"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    const auto msg_id = h.shell->triageView().queueTable().selectedMessageId();
+    CHECK(msg_id.has_value());
+    if (!msg_id.has_value()) {
+        return;
+    }
+
+    const auto initial_targets = h.engine->listTargetsForMessage(*msg_id);
+    CHECK(!initial_targets.empty());
+    if (initial_targets.empty()) {
+        return;
+    }
+    const auto initial_state = initial_targets.front().decision_state;
+
+    // 1. Typing "ahs " inside PasteDrawer TextEdit MUST NOT fire triage shortcuts
+    auto* drawer = h.shell->openPasteDrawer();
+    CHECK(drawer != nullptr);
+    if (drawer != nullptr) {
+        nuski::gfx::DrawList dl;
+        h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+        h.ctx->focus(&drawer->editor());
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::A, nuski::window::ModNone, "a");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
+        CHECK(drawer->editor().text() == "ahs ");
+        drawer->reject();
+        h.ctx->flushDeferred();
+    }
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == initial_state);
+    CHECK(h.engine->listSuppressions().empty());
+
+    // 2. Typing "ahs " inside SettingsDialog LineEdit MUST NOT fire triage shortcuts
+    auto* dlg = h.shell->openSettingsDialog();
+    CHECK(dlg != nullptr);
+    if (dlg != nullptr) {
+        nuski::gfx::DrawList dl;
+        h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+        h.ctx->focus(&dlg->profileLabelEdit());
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::A, nuski::window::ModNone, "a");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
+        CHECK(dlg->profileLabelEdit().text() == "ahs ");
+        dlg->reject();
+        h.ctx->flushDeferred();
+    }
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == initial_state);
+    CHECK(h.engine->listSuppressions().empty());
+
+    // 3. Ctrl+K opens CommandPalette; typing "ahs " in filter MUST NOT fire triage shortcuts
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::K, nuski::window::ModCtrl);
+    auto* palette = dynamic_cast<nuski::ui::CommandPalette*>(h.shell->find("command_palette"));
+    CHECK(palette != nullptr);
+    if (palette != nullptr) {
+        nuski::gfx::DrawList dl;
+        h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::A, nuski::window::ModNone, "a");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
+        CHECK(palette->filter().text() == "ahs ");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::Escape, nuski::window::ModNone);
+        h.ctx->flushDeferred();
+    }
+    CHECK(h.shell->top() == nullptr);
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == initial_state);
+    CHECK(h.engine->listSuppressions().empty());
+
+    // 4. Focus QueueTableView: bare A, H, Space, S fire cleanly, and Undo reverses S
+    nuski::gfx::DrawList dl;
+    h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+    h.ctx->focus(&h.shell->triageView().queueTable());
+    CHECK(h.ctx->focused() == &h.shell->triageView().queueTable());
+
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::A);
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == core::DecisionState::Approved);
+
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::H);
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == core::DecisionState::ReviewHold);
+
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::Space);
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == core::DecisionState::Approved);
+
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::Space);
+    CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == core::DecisionState::ReviewHold);
+
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::S);
+    CHECK(!h.engine->listSuppressions().empty());
+    CHECK(h.shell->isUndoBannerVisible());
+    CHECK(h.shell->toastHost().count() >= 1U);
+
+    // Click Undo Suppression button on the Undo banner (and verify suppression removed)
+    auto* undo_btn = h.shell->find("shell/undo_banner/undo");
+    CHECK(undo_btn != nullptr);
+    if (undo_btn != nullptr) {
+        clickWidget(*h.ctx, *h.shell, *undo_btn);
+    }
+    CHECK(h.engine->listSuppressions().empty());
+    CHECK(!h.shell->isUndoBannerVisible());
+
+    // 5. Ctrl+Enter invokes sendApprovedBatch
+    h.shell->setDryRunDispatch(true);
+    const uint64_t sends_before = h.shell->sendBatchInvocationCount();
+    h.ctx->focus(nullptr);
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::Return, nuski::window::ModCtrl);
+    CHECK(h.shell->sendBatchInvocationCount() == sends_before + 1U);
+}
+
+void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
+    TestHarness h("inspector", font);
+
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(20, "Inspector"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    auto& insp = h.shell->inspectorTabs();
+    CHECK(insp.currentTabKey() == "hops");
+    CHECK(insp.hopsTree().visibleRowCount() >= 4U);
+
+    // Tab 1: Targets & ARF + DKIM-Safe / Strict Privacy toggle + Copy Dossier
+    insp.selectTab("targets");
+    CHECK(insp.currentTabKey() == "targets");
+    CHECK(insp.selectedTarget().has_value());
+
+    insp.setMungeMode(core::MungeMode::StrictPrivacy);
+    const std::string arf_strict = insp.currentArfPreviewText();
+    CHECK(arf_strict.find("Feedback-Type:") != std::string::npos);
+
+    insp.setMungeMode(core::MungeMode::DkimSafe);
+    const std::string arf_dkim = insp.currentArfPreviewText();
+    CHECK(arf_dkim.find("Feedback-Type:") != std::string::npos);
+
+    auto* copy_btn = h.shell->find("inspector/targets/copy_dossier");
+    CHECK(copy_btn != nullptr);
+    if (copy_btn != nullptr) {
+        clickWidget(*h.ctx, *h.shell, *copy_btn);
+        CHECK(!h.ctx->paste().empty());
+    }
+
+    // Verify curated portal allowlist enforcement via spawn override
+    std::vector<std::string> spawned_argv;
+    insp.setCuratedPortalUrls({"https://abuse.curated.example/report"});
+    insp.setPortalSpawnOverride([&spawned_argv](const std::vector<std::string>& argv) -> int {
+        spawned_argv = argv;
+        return 0;
+    });
+    auto* open_btn = h.shell->find("inspector/targets/open_portal");
+    CHECK(open_btn != nullptr);
+    if (open_btn != nullptr) {
+        clickWidget(*h.ctx, *h.shell, *open_btn);
+        // Email contact is not a curated https:// portal -> must NOT spawn
+        CHECK(spawned_argv.empty());
+    }
+
+    // Inject a detail with curated portal URL to verify openCuratedPortal succeeds cleanly
+    auto detail = h.engine->getMessageDetail(*h.shell->triageView().queueTable().selectedMessageId());
+    CHECK(detail.has_value());
+    if (detail.has_value() && !detail->targets.empty()) {
+        detail->targets.front().abuse_contact = "https://abuse.curated.example/report";
+        detail->targets.front().contact_kind = core::ContactKind::WebformDossier;
+        insp.setMessageDetail(*detail);
+        if (open_btn != nullptr) {
+            clickWidget(*h.ctx, *h.shell, *open_btn);
+            CHECK(spawned_argv.size() == 2U);
+            CHECK(spawned_argv[1] == "https://abuse.curated.example/report");
+        }
+    }
+
+    // Tab 2: Campaign
+    insp.selectTab("campaign");
+    CHECK(insp.currentTabKey() == "campaign");
+
+    // Tab 3: Raw
+    insp.selectTab("raw");
+    CHECK(insp.currentTabKey() == "raw");
+    CHECK(insp.currentRawPreviewText().find("Subject: Urgent Offer Inspector") != std::string::npos);
+
+    // Tab 4: Transcript
+    insp.selectTab("transcript");
+    CHECK(insp.currentTabKey() == "transcript");
+    h.shell->enqueueTranscriptLine("S: 250 2.0.0 Ok queued as ABC123");
+    pumpHeadless(h.loop, 50);
+    CHECK(insp.currentTranscriptText().find("250 2.0.0 Ok queued as ABC123") != std::string::npos);
+}
+
+void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
+    TestHarness h("settings_secret", font);
+
+    nuski::ui::BufferedA11yObserver a11y;
+    h.ctx->addAccessibilityObserver(&a11y);
+
+    auto* dlg = h.shell->openSettingsDialog();
+    CHECK(dlg != nullptr);
+    if (dlg == nullptr) {
+        h.ctx->removeAccessibilityObserver(&a11y);
+        return;
+    }
+
+    nuski::gfx::DrawList dl;
+    h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+
+    // Type password into SecretLineEdit via real text/key events
+    const std::string secret = "S3cr3t!P@ssw0rd#99";
+    h.ctx->focus(&dlg->passwordEdit());
+    sendText(*h.ctx, *h.shell, secret + "X");
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::Backspace);
+
+    CHECK(dlg->passwordEdit().secretView() == secret);
+    CHECK(dlg->passwordEdit().value == std::string(secret.size(), '*'));
+    CHECK(dlg->passwordEdit().text() == std::string(secret.size(), '*'));
+    CHECK(dlg->passwordEdit().isPasswordProtected());
+
+    // Ctrl+C must NEVER copy secret bytes to clipboard
+    h.ctx->copy("clean-clipboard");
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::A, nuski::window::ModCtrl);
+    sendKey(*h.ctx, *h.shell, nuski::window::Key::C, nuski::window::ModCtrl);
+    CHECK(h.ctx->paste() == "clean-clipboard");
+
+    // AgentBridge with redactValues=false: password MUST NEVER appear anywhere in tree.query
+    nuski::agent::AgentBridge bridge(*h.shell, *h.ctx, 1280, 800, /*redactValues=*/false);
+    const JsonValue query_req = JsonValue::Object{
+        {"jsonrpc", "2.0"},
+        {"id", int64_t{1}},
+        {"method", "tree.query"},
+        {"params", JsonValue::Object{}},
+    };
+    const JsonValue query_resp = bridge.handleRequest(query_req);
+    const std::string serialized = query_resp.serialize();
+    // Non-vacuous proof: tree.query succeeded and returned the password widget node itself!
+    CHECK(serialized.find("\"result\"") != std::string::npos);
+    CHECK(serialized.find("settings/profiles/password") != std::string::npos);
+    CHECK(serialized.find(std::string(secret.size(), '*')) != std::string::npos);
+    CHECK(serialized.find(secret) == std::string::npos);
+    CHECK(serialized.find("S3cr3t") == std::string::npos);
+    CHECK(serialized.find("P@ssw0rd") == std::string::npos);
+
+    // BufferedA11yObserver updates: non-empty notifications received AND zero secret bytes!
+    const auto a11y_updates = a11y.drain();
+    CHECK(!a11y_updates.empty());
+    for (const auto& u : a11y_updates) {
+        CHECK(u.value.find(secret) == std::string::npos);
+        CHECK(u.name.find(secret) == std::string::npos);
+        CHECK(u.value.find("S3cr3t") == std::string::npos);
+    }
+
+    // Save SMTP profile & verify secret encrypted in SecretVault
+    dlg->profileLabelEdit().setText("Primary Relay");
+    dlg->profileHostEdit().setText("smtp.relay.example");
+    dlg->profilePortEdit().setText("587");
+    dlg->profileUsernameEdit().setText("abuse-reporter@mycorp.example");
+    clickWidget(*h.ctx, *h.shell, dlg->saveProfileButton());
+
+    const auto profiles = h.engine->listProfiles(core::ProfileKind::Smtp);
+    CHECK(profiles.size() == 1U);
+    if (!profiles.empty()) {
+        const auto dec = h.engine->vault().decrypt(
+            profiles.front().id, cli::EngineFacade::kVaultPasswordField, profiles.front().secret_ref);
+        CHECK(dec.has_value());
+        if (dec.has_value()) {
+            CHECK(dec->view() == secret);
+        }
+    }
+
+    // Tab 1: Mailhosts & IDs + Auto-Calibrate
+    dlg->selectTab("mailhosts");
+    h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+    if (auto* id_email = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/id_email"))) {
+        id_email->setText("victim@mycorp.example");
+    }
+    if (auto* id_name = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/id_name"))) {
+        id_name->setText("Victim User");
+    }
+    if (auto* add_id_btn = h.shell->find("settings/mailhosts/add_identity")) {
+        clickWidget(*h.ctx, *h.shell, *add_id_btn);
+    }
+    CHECK(h.engine->listUserIdentities().size() == 1U);
+
+    if (auto* mh_lbl = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/mh_label"))) {
+        mh_lbl->setText("Edge Forwarder");
+    }
+    if (auto* mh_tgt = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/mh_targets"))) {
+        mh_tgt->setText("fwd.mycorp.example, 203.0.113.0/24");
+    }
+    if (auto* add_mh_btn = h.shell->find("settings/mailhosts/add_mailhost")) {
+        clickWidget(*h.ctx, *h.shell, *add_mh_btn);
+    }
+    CHECK(h.engine->listMailhosts().size() >= 2U);
+
+    // Auto-Calibrate with 5 good sample emails
+    const auto cal_dir = h.dir.path / "good_samples";
+    for (int i = 0; i < 5; ++i) {
+        const std::string date_str = dispatch::formatRfc5322UtcDate(kTestBaseUtc + i);
+        std::string good;
+        good += "Received: from remote" + std::to_string(i) + ".example ([198.51.100." +
+                std::to_string(50 + i) + "]) by inbound.calhost.example with ESMTPS; " + date_str + "\r\n";
+        good += "From: friend" + std::to_string(i) + "@remote.example\r\n";
+        good += "To: victim@mycorp.example\r\n";
+        good += "Subject: Good mail " + std::to_string(i) + "\r\n\r\nHello.\r\n";
+        writeFile(cal_dir / ("good_" + std::to_string(i) + ".eml"), good);
+    }
+    if (auto* cal_edit = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/calibrate_dir"))) {
+        cal_edit->setText(cal_dir.string());
+    }
+    if (auto* cal_btn = h.shell->find("settings/mailhosts/calibrate_btn")) {
+        clickWidget(*h.ctx, *h.shell, *cal_btn);
+    }
+    CHECK(h.engine->listMailhosts().size() >= 3U);
+
+    // Tab 2: Automation & OpSec (Canary Gate, Watch Folder, OpSec + socks5h://)
+    dlg->selectTab("automation");
+    h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+    CHECK(dlg->canaryStatusText().find("Locked") != std::string::npos);
+
+    const auto watch_dir = h.dir.path / "watch";
+    std::filesystem::create_directories(watch_dir);
+    if (auto* w_edit = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/automation/watch_dir"))) {
+        w_edit->setText(watch_dir.string());
+    }
+    if (auto* w_start = h.shell->find("settings/automation/watch_start")) {
+        clickWidget(*h.ctx, *h.shell, *w_start);
+    }
+    CHECK(h.engine->isWatchingFolder());
+    if (auto* w_stop = h.shell->find("settings/automation/watch_stop")) {
+        clickWidget(*h.ctx, *h.shell, *w_stop);
+    }
+    CHECK(!h.engine->isWatchingFolder());
+
+    if (auto* opsec_seg = dynamic_cast<nuski::ui::SegmentedControl*>(h.shell->find("settings/automation/opsec"))) {
+        opsec_seg->select(1U); // Active
+    }
+    if (auto* proxy_edit = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/automation/proxy_url"))) {
+        proxy_edit->setText("socks5h://127.0.0.1:9050");
+    }
+    if (auto* apply_btn = h.shell->find("settings/automation/apply_opsec")) {
+        clickWidget(*h.ctx, *h.shell, *apply_btn);
+    }
+    CHECK(h.engine->status().opsec_mode == core::OpSecMode::Active);
+    CHECK(dlg->proxyUrl() == "socks5h://127.0.0.1:9050");
+    CHECK(h.engine->unrollerProxyUrl() == "socks5h://127.0.0.1:9050");
+    CHECK(h.shell->opsecBadge().accessibleName == "ACTIVE");
+
+    // Verify editing SMTP host invalidates prior Canary Gate verification!
+    if (!profiles.empty()) {
+        auto prof_a = profiles.front();
+        CHECK(h.engine->store().setProfileCanaryVerified(prof_a.id, kTestBaseUtc));
+        CHECK(h.engine->canEnableAutoSend(prof_a.id));
+        CHECK(h.engine->setAutoSendEnabled(true, prof_a.id));
+        CHECK(h.engine->isAutoSendEnabled());
+
+        // Switching active SMTP profile to an unverified profile B must disable Auto-Send!
+        core::ProfileRecord prof_b;
+        prof_b.kind = core::ProfileKind::Smtp;
+        prof_b.label = "Backup Unverified";
+        prof_b.host = "smtp2.relay.example";
+        prof_b.port = 587;
+        prof_b.tls_mode = core::TlsMode::StartTls;
+        prof_b.username = "backup@mycorp.example";
+        const auto pid_b = h.engine->saveProfile(prof_b, std::nullopt);
+        CHECK(pid_b.has_value());
+        if (pid_b.has_value()) {
+            h.engine->setActiveSmtpProfileId(*pid_b);
+            CHECK(!h.engine->isAutoSendEnabled());
+        }
+
+        // Editing profile A's SMTP host clears canary_verified_at in state.db & CanaryGate!
+        h.engine->setActiveSmtpProfileId(prof_a.id);
+        CHECK(h.engine->setAutoSendEnabled(true, prof_a.id));
+        prof_a.host = "changed.relay.example";
+        CHECK(h.engine->updateProfile(prof_a, std::nullopt));
+        const auto reloaded_a = h.engine->getProfile(prof_a.id);
+        CHECK(reloaded_a.has_value() && reloaded_a->canary_verified_at == 0);
+        CHECK(!h.engine->canEnableAutoSend(prof_a.id));
+        CHECK(!h.engine->isAutoSendEnabled());
+    }
+
+    dlg->accept();
+    h.ctx->flushDeferred();
+    h.ctx->removeAccessibilityObserver(&a11y);
+}
+
+void testUiEngineIntegrationFixes(const nuski::gfx::FontFace& font) {
+    TestHarness h("ui_engine_integration", font);
+
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(41, "Integration Msg"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    CHECK(h.shell->selectedMessageId().has_value());
+
+    // 1. Privacy toggle propagates both DKIM-Safe and Strict Privacy into EngineFacade::targetMungeMode!
+    auto sel_target = h.shell->inspectorTabs().selectedTarget();
+    CHECK(sel_target.has_value());
+    if (sel_target.has_value()) {
+        h.shell->inspectorTabs().selectTab("targets");
+        h.shell->inspectorTabs().setMungeMode(core::MungeMode::DkimSafe);
+        CHECK(h.engine->targetMungeMode(sel_target->id) == core::MungeMode::DkimSafe);
+        h.shell->inspectorTabs().setMungeMode(core::MungeMode::StrictPrivacy);
+        CHECK(h.engine->targetMungeMode(sel_target->id) == core::MungeMode::StrictPrivacy);
+        const auto built = h.engine->buildArfForTarget(sel_target->id, std::nullopt);
+        CHECK(built.ok && built.effective_munge_mode == core::MungeMode::StrictPrivacy);
+    }
+
+    // 2. Empty filter clears selection & Inspector cleanly (no stale message detail!).
+    h.shell->triageView().setActiveFilter(std::string(ui::TriageView::kFilterFailed));
+    CHECK(!h.shell->selectedMessageId().has_value());
+    CHECK(!h.shell->inspectorTabs().selectedTarget().has_value());
+    h.shell->triageView().setActiveFilter(std::string(ui::TriageView::kFilterAll));
+    CHECK(h.shell->selectedMessageId().has_value());
+
+    // 3. Undo after suppressing an already-suppressed contact preserves the prior suppression!
+    if (sel_target.has_value() && !sel_target->abuse_contact.empty()) {
+        const std::string contact = sel_target->abuse_contact;
+        CHECK(h.engine->store().addSuppression(contact, "policy", "preexisting-rule", kTestBaseUtc));
+        h.ctx->focus(&h.shell->triageView().queueTable());
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::S);
+        CHECK(h.shell->undoLastSuppression());
+        bool found_prior = false;
+        for (const auto& s : h.engine->listSuppressions()) {
+            if (s.contact_or_domain == contact && s.reason == "preexisting-rule") {
+                found_prior = true;
+            }
+        }
+        CHECK(found_prior);
+    }
+}
+
+void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
+    TestHarness h("audits", font);
+
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(30, "Audit One"), core::IngestSource::Cli);
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(31, "Audit Two"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    const std::pair<unsigned, unsigned> sizes[] = {{1280U, 800U}, {1920U, 1080U}};
+    const char* inspector_tabs[] = {"hops", "targets", "campaign", "raw", "transcript"};
+
+    for (const auto [w, hgt] : sizes) {
+        // Main cockpit across all 5 inspector tabs (Midnight theme)
+        h.shell->setTheme(nuski::Theme::Midnight);
+        for (const char* tab : inspector_tabs) {
+            h.shell->inspectorTabs().selectTab(tab);
+            const std::string label = std::string("cockpit/") + tab;
+            assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
+        }
+
+        // Main cockpit (Daylight theme)
+        h.shell->setTheme(nuski::Theme::Daylight);
+        h.shell->inspectorTabs().selectTab("hops");
+        assertAuditsPass(*h.shell, *h.ctx, w, hgt, "cockpit/daylight");
+        h.shell->setTheme(nuski::Theme::Midnight);
+
+        // PasteDrawer open
+        auto* drawer = h.shell->openPasteDrawer();
+        CHECK(drawer != nullptr);
+        assertAuditsPass(*h.shell, *h.ctx, w, hgt, "paste_drawer");
+        if (drawer != nullptr) {
+            drawer->reject();
+            h.ctx->flushDeferred();
+        }
+
+        // SettingsDialog open across all 3 tabs
+        auto* dlg = h.shell->openSettingsDialog();
+        CHECK(dlg != nullptr);
+        if (dlg != nullptr) {
+            const char* stabs[] = {"profiles", "mailhosts", "automation"};
+            for (const char* stab : stabs) {
+                dlg->selectTab(stab);
+                const std::string label = std::string("settings/") + stab;
+                assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
+            }
+            dlg->accept();
+            h.ctx->flushDeferred();
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font.has_value()) {
+        std::cerr << "[FATAL] Failed to load NUSKI_TEST_FONT: " << NUSKI_TEST_FONT << "\n";
+        return 1;
+    }
+
+    testFileDropAndPasteIngest(*font);
+    testCoalescing500And5000Rows(*font);
+    testFocusScopedShortcutsUndoAndGlobals(*font);
+    testInspectorTabsAndPortals(*font);
+    testSettingsSecretIsolationAndCrud(*font);
+    testUiEngineIntegrationFixes(*font);
+    testNuskiAgentAudits(*font);
+
+    if (g_failures != 0) {
+        std::cerr << "test_ui_agent FAILED with " << g_failures << " failure(s).\n";
+        return 1;
+    }
+    std::cout << "test_ui_agent PASSED (all headless UI, secret isolation, and 9x nuski_agent audits clean).\n";
+    return 0;
+}

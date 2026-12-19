@@ -1740,6 +1740,12 @@ bool CanaryGate::isProfileCanaryVerified(int64_t profile_id) const {
     return it != state_->verified_at.end() && it->second > 0;
 }
 
+void CanaryGate::invalidateProfile(int64_t profile_id) {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->pending.erase(profile_id);
+    state_->verified_at.erase(profile_id);
+}
+
 bool CanaryGate::canEnableAutoSend(store::Store& store, int64_t profile_id) const {
     if (!store.isOpen()) {
         return false;

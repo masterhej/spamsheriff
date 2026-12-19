@@ -1,0 +1,124 @@
+#pragma once
+
+#include "core/types.h"
+#include "dispatch/arf_builder.h"
+
+#include <nuski/ui/controls.h>
+#include <nuski/ui/data_views.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/layout.h>
+#include <nuski/ui/text_controls.h>
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace spamkiller::ui {
+
+// Right-pane 5-tab forensic inspector:
+//   Tab 0 ("hops"):       Received chain TreeView + Auth summary + Extracted artifacts
+//   Tab 1 ("targets"):    Target selector, DKIM-Safe / Strict Privacy toggle, triage/dossier/portal actions, ARF preview
+//   Tab 2 ("campaign"):   Campaign cluster metadata
+//   Tab 3 ("raw"):        Read-only sanitized raw source preview
+//   Tab 4 ("transcript"): Read-only redacted SMTP/IMAP wire transcript
+class InspectorTabs : public nuski::ui::FlexBox {
+public:
+    using ArfPreviewBuilder =
+        std::function<dispatch::ArfBuildResult(int64_t target_id, core::MungeMode mode)>;
+    using MungeModeProvider = std::function<std::optional<core::MungeMode>(int64_t target_id)>;
+    using ReporterFromProvider = std::function<std::string()>;
+    using UserIdentitiesProvider = std::function<std::vector<core::UserIdentityRecord>()>;
+
+    InspectorTabs();
+
+    void setMessageDetail(std::optional<core::MessageDetail> detail);
+    void appendLiveTranscriptLine(std::string_view line);
+    void clearLiveTranscript();
+
+    void selectTab(std::string_view key);
+    [[nodiscard]] std::string_view currentTabKey() const noexcept;
+    [[nodiscard]] core::MungeMode selectedMungeMode() const noexcept;
+    void setMungeMode(core::MungeMode mode);
+    [[nodiscard]] std::optional<core::TargetRecord> selectedTarget() const;
+    [[nodiscard]] std::string currentArfPreviewText() const;
+    [[nodiscard]] std::string currentRawPreviewText() const;
+    [[nodiscard]] std::string currentTranscriptText() const;
+    [[nodiscard]] std::string lastPortalStatus() const;
+
+    void setArfPreviewBuilder(ArfPreviewBuilder builder);
+    void setMungeModeProvider(MungeModeProvider provider);
+    void setReporterFromProvider(ReporterFromProvider provider);
+    void setUserIdentitiesProvider(UserIdentitiesProvider provider);
+    void setCuratedPortalUrls(std::vector<std::string> urls);
+    void setPortalSpawnOverride(dispatch::WebformDossierExporter::SpawnFn fn);
+
+    [[nodiscard]] nuski::ui::TabBar& tabBar() noexcept { return *tab_bar_; }
+    [[nodiscard]] nuski::ui::TreeView& hopsTree() noexcept { return *hops_tree_; }
+    [[nodiscard]] nuski::ui::SegmentedControl& mungeControl() noexcept { return *munge_seg_; }
+
+    nuski::Signal<int64_t> approveTargetRequested;
+    nuski::Signal<int64_t> holdTargetRequested;
+    nuski::Signal<std::string> suppressContactRequested;
+    nuski::Signal<int64_t, core::MungeMode> mungeModeChanged;
+    nuski::Signal<std::string> statusNotification;
+
+private:
+    void rebuildHopsTab();
+    void rebuildTargetsTab();
+    void rebuildTargetSelector();
+    void refreshSelectedTargetView();
+    void rebuildCampaignTab();
+    void rebuildRawTab();
+    void rebuildTranscriptTab();
+
+    void onCopyDossier();
+    void onOpenPortal();
+
+    nuski::ui::Label* header_label_ = nullptr;
+    nuski::ui::TabBar* tab_bar_ = nullptr;
+    nuski::ui::StackBox* stack_ = nullptr;
+
+    // Tab 0: Hops
+    nuski::ui::Label* auth_summary_label_ = nullptr;
+    nuski::ui::TreeView* hops_tree_ = nullptr;
+
+    // Tab 1: Targets & ARF
+    nuski::ui::FlexBox* target_selector_slot_ = nullptr;
+    nuski::ui::ComboBox* target_selector_ = nullptr;
+    nuski::ui::Label* target_meta_label_ = nullptr;
+    nuski::ui::SegmentedControl* munge_seg_ = nullptr;
+    nuski::ui::Label* target_status_label_ = nullptr;
+    nuski::ui::TextEdit* arf_preview_edit_ = nullptr;
+
+    // Tab 2: Campaign
+    nuski::ui::Label* camp_cluster_label_ = nullptr;
+    nuski::ui::Label* camp_canonical_label_ = nullptr;
+    nuski::ui::Label* camp_simhash_label_ = nullptr;
+    nuski::ui::Label* camp_domhash_label_ = nullptr;
+    nuski::ui::Label* camp_count_label_ = nullptr;
+    nuski::ui::Label* camp_primary_label_ = nullptr;
+    nuski::ui::Label* camp_seen_label_ = nullptr;
+
+    // Tab 3: Raw
+    nuski::ui::TextEdit* raw_edit_ = nullptr;
+
+    // Tab 4: Transcript
+    nuski::ui::TextEdit* transcript_edit_ = nullptr;
+
+    std::optional<core::MessageDetail> detail_;
+    std::size_t selected_target_index_ = 0;
+    bool syncing_munge_control_ = false;
+    std::string live_transcript_lines_;
+
+    ArfPreviewBuilder arf_builder_;
+    MungeModeProvider munge_mode_provider_;
+    ReporterFromProvider reporter_from_provider_;
+    UserIdentitiesProvider user_identities_provider_;
+    std::vector<std::string> curated_portal_urls_;
+    dispatch::WebformDossierExporter::SpawnFn portal_spawn_override_;
+};
+
+} // namespace spamkiller::ui
