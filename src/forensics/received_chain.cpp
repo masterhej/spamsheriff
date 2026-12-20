@@ -459,6 +459,168 @@ std::string stripCommentsKeepQuotes(std::string_view s) {
     return out;
 }
 
+std::string extractListIdHost(std::string_view value) {
+    value = trimAscii(value);
+    if (value.empty()) {
+        return {};
+    }
+    bool in_quote = false;
+    std::size_t lt = std::string_view::npos;
+    std::string_view candidate;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (in_quote) {
+            if (c == '\\' && i + 1U < value.size()) {
+                ++i;
+            } else if (c == '"') {
+                in_quote = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_quote = true;
+        } else if (c == '<') {
+            lt = i;
+        } else if (c == '>' && lt != std::string_view::npos) {
+            candidate = trimAscii(value.substr(lt + 1U, i - (lt + 1U)));
+            break;
+        }
+    }
+    if (candidate.empty()) {
+        std::size_t pos = value.size();
+        while (pos > 0U) {
+            while (pos > 0U && isAsciiSpace(value[pos - 1U])) {
+                --pos;
+            }
+            const std::size_t end = pos;
+            while (pos > 0U && !isAsciiSpace(value[pos - 1U])) {
+                --pos;
+            }
+            const std::string_view tok = value.substr(pos, end - pos);
+            if (tok.find('.') != std::string_view::npos) {
+                candidate = tok;
+                break;
+            }
+        }
+    }
+    if (candidate.empty()) {
+        return {};
+    }
+    if (const std::size_t at = candidate.rfind('@'); at != std::string_view::npos) {
+        candidate = trimAscii(candidate.substr(at + 1U));
+    }
+    while (!candidate.empty() && (candidate.front() == '.' || candidate.front() == '<')) {
+        candidate.remove_prefix(1);
+    }
+    while (!candidate.empty() && (candidate.back() == '.' || candidate.back() == '>')) {
+        candidate.remove_suffix(1);
+    }
+    if (candidate.find('.') == std::string_view::npos) {
+        return {};
+    }
+    for (unsigned char c : candidate) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_')) {
+            return {};
+        }
+    }
+    return core::toLowerAscii(candidate);
+}
+
+std::string extractDomainFromHeaderAddress(std::string_view header_val) {
+    header_val = trimAscii(header_val);
+    if (header_val.empty()) {
+        return {};
+    }
+    const std::size_t lt = header_val.find('<');
+    if (lt != std::string_view::npos) {
+        const std::size_t gt = header_val.find('>', lt + 1U);
+        if (gt != std::string_view::npos) {
+            header_val = trimAscii(header_val.substr(lt + 1U, gt - lt - 1U));
+        }
+    }
+    const std::size_t at = header_val.rfind('@');
+    if (at == std::string_view::npos || at + 1U >= header_val.size()) {
+        return {};
+    }
+    std::string dom = core::toLowerAscii(trimAscii(header_val.substr(at + 1U)));
+    while (!dom.empty() && (dom.back() == '>' || dom.back() == '.')) {
+        dom.pop_back();
+    }
+    return dom;
+}
+
+bool isSelfOriginatedListId(
+    std::string_view list_id_value,
+    std::string_view from_domain,
+    bool has_duplicate_or_multi_from) {
+    if (has_duplicate_or_multi_from) {
+        return false;
+    }
+    const std::string list_host = extractListIdHost(list_id_value);
+    if (list_host.empty()) {
+        return false;
+    }
+    std::string from_norm = core::toLowerAscii(trimAscii(from_domain));
+    while (!from_norm.empty() && from_norm.back() == '.') {
+        from_norm.pop_back();
+    }
+    if (from_norm.empty() || from_norm.find('.') == std::string::npos) {
+        return false;
+    }
+    return domainMatchesSuffix(list_host, from_norm);
+}
+
+void detectForwarderMarkers(const core::ParsedMessage& msg, ReceivedChainResult& result) {
+    std::string from_domain = msg.from_domain;
+    if (from_domain.empty()) {
+        for (const auto& h : msg.headers) {
+            if (h.name_lower == "from") {
+                from_domain = extractDomainFromHeaderAddress(h.value_utf8);
+                if (!from_domain.empty()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& h : msg.headers) {
+        if (h.name_lower == "x-forwarded-to") {
+            result.forwarder_detected = true;
+            pushUnique(result.forwarder_markers, "x-forwarded-to");
+        } else if (h.name_lower == "list-id") {
+            if (!isSelfOriginatedListId(
+                    h.value_utf8,
+                    from_domain,
+                    msg.has_duplicate_or_multi_from)) {
+                result.forwarder_detected = true;
+                pushUnique(result.forwarder_markers, "list-id");
+            }
+        } else if (h.name_lower.rfind("resent-", 0) == 0U) {
+            result.forwarder_detected = true;
+            pushUnique(result.forwarder_markers, h.name_lower);
+        } else if (h.name_lower == "return-path" || h.name_lower == "received" ||
+                   h.name_lower == "delivered-to" || h.name_lower == "x-original-to" ||
+                   h.name_lower == "from" || h.name_lower == "to") {
+            if (containsCaseInsensitive(h.value_utf8, "srs0=")) {
+                result.forwarder_detected = true;
+                pushUnique(result.forwarder_markers, "srs0");
+            }
+            if (containsCaseInsensitive(h.value_utf8, "srs1=")) {
+                result.forwarder_detected = true;
+                pushUnique(result.forwarder_markers, "srs1");
+            }
+        }
+    }
+    if (msg.has_forwarder_markers && !result.forwarder_detected) {
+        result.forwarder_detected = true;
+        pushUnique(result.forwarder_markers, "parser_forwarder_marker");
+    }
+    if (result.forwarder_detected) {
+        pushUnique(result.anomalies, "FORWARDER_DETECTED_HOLD");
+    }
+}
+
 std::string deriveCalibrationDomain(std::string_view host, const core::IPslLookup* psl) {
     const std::string lower = core::toLowerAscii(host);
     if (lower.empty() || tryExtractCanonicalIp(lower).has_value()) {
@@ -855,36 +1017,7 @@ ReceivedChainResult walkReceivedChain(
     }
 
     // Detect non-ARC forwarder markers across headers
-    for (const auto& h : msg.headers) {
-        if (h.name_lower == "x-forwarded-to") {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, "x-forwarded-to");
-        } else if (h.name_lower == "list-id") {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, "list-id");
-        } else if (h.name_lower.rfind("resent-", 0) == 0U) {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, h.name_lower);
-        } else if (h.name_lower == "return-path" || h.name_lower == "received" ||
-                   h.name_lower == "delivered-to" || h.name_lower == "x-original-to" ||
-                   h.name_lower == "from" || h.name_lower == "to") {
-            if (containsCaseInsensitive(h.value_utf8, "srs0=")) {
-                result.forwarder_detected = true;
-                pushUnique(result.forwarder_markers, "srs0");
-            }
-            if (containsCaseInsensitive(h.value_utf8, "srs1=")) {
-                result.forwarder_detected = true;
-                pushUnique(result.forwarder_markers, "srs1");
-            }
-        }
-    }
-    if (msg.has_forwarder_markers && !result.forwarder_detected) {
-        result.forwarder_detected = true;
-        pushUnique(result.forwarder_markers, "parser_forwarder_marker");
-    }
-    if (result.forwarder_detected) {
-        pushUnique(result.anomalies, "FORWARDER_DETECTED_HOLD");
-    }
+    detectForwarderMarkers(msg, result);
 
     if (direct_mailhosts.empty()) {
         pushUnique(result.anomalies, "NO_TRUSTED_MAILHOST_CONFIGURED");
@@ -1110,36 +1243,7 @@ ReceivedChainResult inferInboundBoundaryWhenUncalibrated(const core::ParsedMessa
     }
 
     // Detect non-ARC forwarder markers across headers (same guard as walkReceivedChain).
-    for (const auto& h : msg.headers) {
-        if (h.name_lower == "x-forwarded-to") {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, "x-forwarded-to");
-        } else if (h.name_lower == "list-id") {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, "list-id");
-        } else if (h.name_lower.rfind("resent-", 0) == 0U) {
-            result.forwarder_detected = true;
-            pushUnique(result.forwarder_markers, h.name_lower);
-        } else if (h.name_lower == "return-path" || h.name_lower == "received" ||
-                   h.name_lower == "delivered-to" || h.name_lower == "x-original-to" ||
-                   h.name_lower == "from" || h.name_lower == "to") {
-            if (containsCaseInsensitive(h.value_utf8, "srs0=")) {
-                result.forwarder_detected = true;
-                pushUnique(result.forwarder_markers, "srs0");
-            }
-            if (containsCaseInsensitive(h.value_utf8, "srs1=")) {
-                result.forwarder_detected = true;
-                pushUnique(result.forwarder_markers, "srs1");
-            }
-        }
-    }
-    if (msg.has_forwarder_markers && !result.forwarder_detected) {
-        result.forwarder_detected = true;
-        pushUnique(result.forwarder_markers, "parser_forwarder_marker");
-    }
-    if (result.forwarder_detected) {
-        pushUnique(result.anomalies, "FORWARDER_DETECTED_HOLD");
-    }
+    detectForwarderMarkers(msg, result);
 
     // Walk top-down skipping internal/LMTP/no-IP/private-IP delivery hops to find the
     // first externally connected public IPv4/IPv6 peer.

@@ -139,6 +139,125 @@ bool looksLikeEmail(std::string_view value) {
            value.find('.', at) != std::string_view::npos;
 }
 
+bool isAbuseEmailLocalPart(std::string_view mail) {
+    const std::size_t at = mail.find('@');
+    if (at == std::string_view::npos || at == 0U) {
+        return false;
+    }
+    const std::string lp = core::toLowerAscii(mail.substr(0, at));
+    return lp == "abuse" || lp == "security" || lp == "cert" ||
+           lp == "soc" || lp == "noc" || lp == "trust" ||
+           lp == "spam" || lp == "compliance" || lp == "fraud" ||
+           lp == "domainabuse" || lp == "registrar-abuse" ||
+           lp == "trust-and-safety" ||
+           lp.rfind("abuse-", 0) == 0U ||
+           lp.rfind("abuse.", 0) == 0U ||
+           lp.rfind("abuse_", 0) == 0U;
+}
+
+// Parses raw RFC 7483 RDAP JSON (including nested entities[].entities[] and vcardArray)
+// so schema-v5 flattened outputs still recover every authoritative RIR/registrar abuse email.
+void extractRawRdapEntities(const std::string& content, core::WhodisResult& out) {
+    const std::string_view trimmed = trimView(content);
+    if (trimmed.empty() || trimmed.front() != '{') {
+        return;
+    }
+    const auto parsed = JsonValue::parse(trimmed);
+    if (!parsed.has_value()) {
+        return;
+    }
+    const auto* root = objectOf(*parsed);
+    if (root == nullptr) {
+        return;
+    }
+    const auto* top_entities = arrayMember(root, "entities");
+    if (top_entities == nullptr) {
+        return;
+    }
+
+    constexpr std::size_t kMaxRdapDepth = 8U;
+    std::vector<std::string> operator_abuse_emails;
+
+    auto walk = [&](auto&& self, const JsonValue::Array& entities, std::size_t depth) -> void {
+        if (depth > kMaxRdapDepth) {
+            return;
+        }
+        for (const auto& ev : entities) {
+            const auto* eo = objectOf(ev);
+            if (eo == nullptr) {
+                continue;
+            }
+            core::WhodisEntity entity;
+            entity.handle = stringMember(eo, "handle");
+            entity.roles = stringArrayMember(eo, "roles");
+
+            // RFC 7483 jCard: ["vcard", [ ["version", {}, "text", "4.0"], ["fn", {}, "text", "..."], ["email", {}, "text", "..."] ]]
+            if (const auto* vcard = arrayMember(eo, "vcardArray");
+                vcard != nullptr && vcard->size() >= 2U) {
+                if (const auto* props = (*vcard)[1].getIf<JsonValue::Array>(); props != nullptr) {
+                    for (const auto& prop_val : *props) {
+                        const auto* prop = prop_val.getIf<JsonValue::Array>();
+                        if (prop == nullptr || prop->size() < 4U) {
+                            continue;
+                        }
+                        const auto* pname = (*prop)[0].getIf<std::string>();
+                        const auto* pval = (*prop)[3].getIf<std::string>();
+                        if (pname == nullptr || pval == nullptr || pval->empty()) {
+                            continue;
+                        }
+                        const std::string pn_low = core::toLowerAscii(*pname);
+                        if (pn_low == "fn" && entity.name.empty()) {
+                            entity.name = *pval;
+                        } else if (pn_low == "email" && looksLikeEmail(*pval)) {
+                            pushUnique(entity.emails, *pval);
+                        }
+                    }
+                }
+            }
+
+            bool abuse_role = false;
+            bool operator_contact_role = false;
+            for (const auto& role : entity.roles) {
+                const std::string rl = core::toLowerAscii(role);
+                if (rl == "abuse" || rl.find("abuse") != std::string::npos) {
+                    abuse_role = true;
+                }
+                if (rl == "registrar" || rl == "noc" || rl == "technical" ||
+                    rl == "sponsor" || rl == "network") {
+                    operator_contact_role = true;
+                }
+            }
+
+            if (abuse_role && !entity.emails.empty()) {
+                for (const auto& mail : entity.emails) {
+                    pushUnique(out.abuse_emails, mail);
+                }
+                out.entities.push_back(entity);
+            } else if (operator_contact_role && !entity.emails.empty()) {
+                bool added_any = false;
+                for (const auto& mail : entity.emails) {
+                    if (isAbuseEmailLocalPart(mail)) {
+                        pushUnique(operator_abuse_emails, mail);
+                        added_any = true;
+                    }
+                }
+                if (added_any) {
+                    out.entities.push_back(entity);
+                }
+            }
+
+            if (const auto* nested = arrayMember(eo, "entities")) {
+                self(self, *nested, depth + 1U);
+            }
+        }
+    };
+
+    walk(walk, *top_entities, 0U);
+    for (const auto& mail : operator_abuse_emails) {
+        pushUnique(out.abuse_emails, mail);
+    }
+}
+
 void extractAbuseFallbacks(const std::string& content, std::vector<std::string>& abuse_emails) {
     static constexpr std::string_view kLabels[] = {
         "orgabuseemail",
@@ -891,7 +1010,7 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         }
         if (object != nullptr) {
             const std::string kind = core::toLowerAscii(stringMember(object, "kind"));
-            (void)kind;
+            const bool is_ip_kind = (kind == "ip" || kind == "ipnetwork" || kind == "ip_network");
             out.registrar_name = stringMember(object, "registrar");
             out.rir = stringMember(object, "registry");
             out.org_name = stringMember(object, "name");
@@ -921,8 +1040,31 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             }
             out.name_servers = stringArrayMember(object, "nameservers");
 
-            if (const auto* entities = arrayMember(object, "entities")) {
-                for (const auto& entity_value : *entities) {
+            auto isAbuseLocalPart = [](std::string_view mail) {
+                const std::size_t at = mail.find('@');
+                if (at == std::string_view::npos || at == 0U) {
+                    return false;
+                }
+                const std::string lp = core::toLowerAscii(mail.substr(0, at));
+                return lp == "abuse" || lp == "security" || lp == "cert" ||
+                       lp == "soc" || lp == "noc" || lp == "trust" ||
+                       lp == "spam" || lp == "compliance" || lp == "fraud" ||
+                       lp == "domainabuse" || lp == "registrar-abuse" ||
+                       lp == "trust-and-safety" ||
+                       lp.rfind("abuse-", 0) == 0U ||
+                       lp.rfind("abuse.", 0) == 0U ||
+                       lp.rfind("abuse_", 0) == 0U;
+            };
+
+            constexpr std::size_t kMaxEntityDepth = 8U;
+            std::vector<std::string> operator_abuse_emails;
+            bool org_name_from_entity = false;
+
+            auto walkEntities = [&](auto&& self, const JsonValue::Array& entities, std::size_t depth) -> void {
+                if (depth > kMaxEntityDepth) {
+                    return;
+                }
+                for (const auto& entity_value : entities) {
                     const auto* entity_object = objectOf(entity_value);
                     if (entity_object == nullptr) {
                         continue;
@@ -936,37 +1078,35 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                     entity.roles = stringArrayMember(entity_object, "roles");
                     const std::string email = stringMember(entity_object, "email");
                     if (!email.empty()) {
-                        entity.emails.push_back(email);
+                        pushUnique(entity.emails, email);
                     }
+                    for (const auto& extra_email : stringArrayMember(entity_object, "emails")) {
+                        pushUnique(entity.emails, extra_email);
+                    }
+
                     bool abuse_role = false;
                     bool operator_contact_role = false;
+                    bool is_org_role = false;
+                    bool is_registrar_role = false;
                     for (const auto& role : entity.roles) {
                         const std::string role_lower = core::toLowerAscii(role);
                         if (role_lower.find("abuse") != std::string::npos) {
                             abuse_role = true;
-                            break;
                         }
                         if (role_lower == "registrar" || role_lower == "noc" ||
                             role_lower == "technical" || role_lower == "sponsor" ||
                             role_lower == "network") {
                             operator_contact_role = true;
                         }
-                    }
-                    auto isAbuseLocalPart = [](std::string_view mail) {
-                        const std::size_t at = mail.find('@');
-                        if (at == std::string_view::npos || at == 0U) {
-                            return false;
+                        if (role_lower == "registrant" || role_lower == "organization" ||
+                            role_lower == "network") {
+                            is_org_role = true;
                         }
-                        const std::string lp = core::toLowerAscii(mail.substr(0, at));
-                        return lp == "abuse" || lp == "security" || lp == "cert" ||
-                               lp == "soc" || lp == "noc" || lp == "trust" ||
-                               lp == "spam" || lp == "compliance" || lp == "fraud" ||
-                               lp == "domainabuse" || lp == "registrar-abuse" ||
-                               lp == "trust-and-safety" ||
-                               lp.rfind("abuse-", 0) == 0U ||
-                               lp.rfind("abuse.", 0) == 0U ||
-                               lp.rfind("abuse_", 0) == 0U;
-                    };
+                        if (role_lower == "registrar") {
+                            is_registrar_role = true;
+                        }
+                    }
+
                     if (abuse_role) {
                         for (const auto& mail : entity.emails) {
                             pushUnique(out.abuse_emails, mail);
@@ -974,28 +1114,40 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                     } else if (operator_contact_role) {
                         for (const auto& mail : entity.emails) {
                             if (isAbuseLocalPart(mail)) {
-                                pushUnique(out.abuse_emails, mail);
+                                pushUnique(operator_abuse_emails, mail);
                             }
                         }
                     }
-                    if (kind == "ip" && !entity.name.empty()) {
-                        bool is_org_role = false;
-                        for (const auto& role : entity.roles) {
-                            const std::string rl = core::toLowerAscii(role);
-                            if (rl == "registrant" || rl == "organization" || rl == "network") {
-                                is_org_role = true;
-                                break;
-                            }
-                        }
-                        if (is_org_role &&
-                            (out.org_name.empty() ||
-                             (!entity.handle.empty() &&
-                              core::toLowerAscii(out.org_name) == core::toLowerAscii(entity.handle)))) {
+
+                    if (depth == 0U && is_ip_kind && is_org_role && !entity.name.empty() &&
+                        !org_name_from_entity) {
+                        const bool entity_name_is_handle =
+                            !entity.handle.empty() &&
+                            core::toLowerAscii(entity.name) == core::toLowerAscii(entity.handle);
+                        if (out.org_name.empty() || !entity_name_is_handle) {
                             out.org_name = entity.name;
+                            org_name_from_entity = true;
                         }
                     }
+
+                    if (depth == 0U && kind == "domain" && is_registrar_role &&
+                        out.registrar_name.empty() && !entity.name.empty()) {
+                        out.registrar_name = entity.name;
+                    }
+
                     out.entities.push_back(std::move(entity));
+
+                    if (const auto* nested_entities = arrayMember(entity_object, "entities")) {
+                        self(self, *nested_entities, depth + 1U);
+                    }
                 }
+            };
+
+            if (const auto* entities = arrayMember(object, "entities")) {
+                walkEntities(walkEntities, *entities, 0U);
+            }
+            for (const auto& mail : operator_abuse_emails) {
+                pushUnique(out.abuse_emails, mail);
             }
         }
 
@@ -1032,7 +1184,9 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                 if (out.rir.empty()) {
                     out.rir = stringMember(raw, "authority");
                 }
-                extractAbuseFallbacks(stringMember(raw, "content"), out.abuse_emails);
+                const std::string raw_content = stringMember(raw, "content");
+                extractRawRdapEntities(raw_content, out);
+                extractAbuseFallbacks(raw_content, out.abuse_emails);
             }
         }
 

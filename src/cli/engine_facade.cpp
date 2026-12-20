@@ -23,6 +23,9 @@ using nuski::core::JsonValue;
 constexpr std::size_t kWhodisMicroBatchSize = 64U;
 constexpr std::chrono::milliseconds kWhodisMicroBatchDelay{3};
 constexpr std::size_t kMaxPayloadDomainsPerMessage = 8U;
+constexpr std::size_t kMaxPayloadHostsPerMessage = 4U;
+constexpr std::size_t kMaxHostingIpsPerHost = 2U;
+constexpr std::size_t kMaxDistinctHostingIpsPerMessage = 4U;
 constexpr std::size_t kMaxUnrollUrlsPerMessage = 2U;
 
 int64_t systemUnixNow() noexcept {
@@ -135,6 +138,55 @@ std::string computeIpSubnetKey(std::string_view ip) {
     const uint8_t plen = (bytes.size() == 4U) ? 24U : 48U;
     const auto masked = net::CidrTrie::maskHostBits(bytes, plen);
     return net::CidrTrie::formatPrefix(masked, plen);
+}
+
+bool sameIpAddress(std::string_view a, std::string_view b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    std::vector<uint8_t> ba;
+    std::vector<uint8_t> bb;
+    return net::CidrTrie::parseIp(a, ba) && net::CidrTrie::parseIp(b, bb) && ba == bb;
+}
+
+bool isValidHostname(std::string_view host) {
+    if (host.empty() || host.size() > 253U || host.find('.') == std::string_view::npos) {
+        return false;
+    }
+    if (host.front() == '.' || host.back() == '.' ||
+        host.front() == '-' || host.back() == '-') {
+        return false;
+    }
+    std::vector<uint8_t> ip_bytes;
+    if (net::CidrTrie::parseIp(host, ip_bytes)) {
+        return false;
+    }
+    std::size_t label_len = 0;
+    char prev = '\0';
+    for (char c : host) {
+        const bool is_alnum =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (c == '.') {
+            if (label_len == 0U || prev == '-') {
+                return false;
+            }
+            label_len = 0;
+        } else if (is_alnum || c == '-') {
+            if (c == '-' && label_len == 0U) {
+                return false;
+            }
+            if (++label_len > 63U) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        prev = c;
+    }
+    return label_len > 0U && prev != '-';
 }
 
 core::WhodisResult whodisResultFromCidrEntry(
@@ -424,6 +476,8 @@ struct EngineFacade::MessageWorkContext {
 
     std::string injection_ip;
     std::vector<std::string> payload_domains;
+    std::vector<std::string> payload_hosts;
+    std::unordered_set<std::string> saas_domains;
     std::vector<std::string> unroll_urls;
 
     // Phase B state (mutated strictly on reactor_ thread, read in Phase C)
@@ -433,6 +487,11 @@ struct EngineFacade::MessageWorkContext {
     forensics::DmarcResult dmarc_result;
     std::optional<core::WhodisResult> ip_whodis;
     std::unordered_map<std::string, core::WhodisResult> domain_whodis;
+    std::unordered_map<std::string, std::vector<std::string>> hosting_ip_domains;
+    std::unordered_map<std::string, core::WhodisResult> hosting_ip_whodis;
+    std::vector<std::string> hosting_ip_order;
+    std::unordered_set<std::string> hosting_ips_queried;
+    std::string fcrdns_helo_domain;
     std::unordered_map<std::string, forensics::MxValidationInfo> mx_results;
     std::vector<std::string> unrolled_final_urls;
 
@@ -963,34 +1022,88 @@ void EngineFacade::runPhaseARawMessage(
     }
 
     // Domains handled directly by SaaS abuse desks (e.g. calendly.com, t.me) must NOT
-    // also generate redundant registrar lookups (which would point at GoDaddy/etc.).
-    std::unordered_set<std::string> saas_domains;
+    // also generate redundant registrar or web-hosting lookups.
     for (const auto& sm : ctx->parsed.saas_matches) {
         const std::string host = extractHostFromUrl(sm.url);
         if (!host.empty()) {
-            saas_domains.insert(host);
+            ctx->saas_domains.insert(host);
             const std::string reg = psl_.registrableDomain(host, true);
             if (!reg.empty()) {
-                saas_domains.insert(reg);
+                ctx->saas_domains.insert(reg);
             }
         }
     }
 
     std::unordered_set<std::string> seen_domains;
+    std::unordered_set<std::string> seen_hosts;
+    auto tryAddPayloadHost = [&](std::string_view candidate_host) {
+        if (ctx->payload_hosts.size() >= kMaxPayloadHostsPerMessage) {
+            return;
+        }
+        std::string h = core::toLowerAscii(trimAscii(candidate_host));
+        while (!h.empty() && h.back() == '.') {
+            h.pop_back();
+        }
+        if (!isValidHostname(h)) {
+            return;
+        }
+        const std::string reg_raw = psl_.registrableDomain(h, true);
+        const std::string reg = !reg_raw.empty() ? reg_raw : h;
+        if (policy_engine_.isBenignDomain(h) || policy_engine_.isBenignDomain(reg) ||
+            policy_engine_.isFreemailDomain(h) || policy_engine_.isFreemailDomain(reg)) {
+            return;
+        }
+        if (ctx->saas_domains.count(h) > 0U || ctx->saas_domains.count(reg) > 0U) {
+            return;
+        }
+        if (ctx->opsec_mode == core::OpSecMode::Passive &&
+            core::detectCanaryDomain(h, psl_, ctx->identity_strings).is_canary) {
+            return;
+        }
+        if (seen_hosts.insert(h).second) {
+            ctx->payload_hosts.push_back(std::move(h));
+        }
+    };
+
     for (const auto& u : ctx->parsed.urls) {
         if (u.is_benign || u.is_ip_literal) {
-            continue;
-        }
-        if (ctx->opsec_mode == core::OpSecMode::Passive && u.is_canary) {
             continue;
         }
         const std::string host_low = core::toLowerAscii(u.host_ascii);
         const std::string dom = core::toLowerAscii(
             !u.etld_plus_one.empty() ? u.etld_plus_one : u.host_ascii);
+
+        // Collect hosting-IP lookup candidates using host-level Passive canary checks
+        // (long URL tracking paths do not make a clean hostname or apex a DNS canary,
+        // whereas a canary subdomain must suppress both the host and its registrable apex).
+        std::string host_norm = std::string(trimAscii(host_low));
+        while (!host_norm.empty() && host_norm.back() == '.') {
+            host_norm.pop_back();
+        }
+        const bool host_is_canary =
+            ctx->opsec_mode == core::OpSecMode::Passive &&
+            !host_norm.empty() &&
+            core::detectCanaryDomain(host_norm, psl_, ctx->identity_strings).is_canary;
+        if (!host_is_canary) {
+            if (!host_low.empty()) {
+                tryAddPayloadHost(host_low);
+            }
+            if (!dom.empty() && dom != host_low) {
+                tryAddPayloadHost(dom);
+            }
+        }
+
+        if (ctx->opsec_mode == core::OpSecMode::Passive && u.is_canary) {
+            continue;
+        }
         if (dom.empty() || policy_engine_.isBenignDomain(dom) || policy_engine_.isFreemailDomain(dom)) {
             continue;
         }
-        if (saas_domains.count(dom) > 0U || (!host_low.empty() && saas_domains.count(host_low) > 0U)) {
+        if (ctx->saas_domains.count(dom) > 0U || (!host_low.empty() && ctx->saas_domains.count(host_low) > 0U)) {
+            continue;
+        }
+        if (policy_engine_.findVerifiedOperator({}, dom, 0U) != nullptr ||
+            (!host_low.empty() && policy_engine_.findVerifiedOperator({}, host_low, 0U) != nullptr)) {
             continue;
         }
         if (seen_domains.insert(dom).second && ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
@@ -1004,16 +1117,16 @@ void EngineFacade::runPhaseARawMessage(
     }
 
     // Ensure the spammer's own DKIM-signed From: domain (e.g. spammer.example) is also
-    // resolved via Whodis even if its unsubscribe link was skipped as a tracking/canary URL.
-    if (!ctx->parsed.from_domain.empty() && ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
+    // resolved via Whodis & DNS A even if its unsubscribe link was skipped as a tracking/canary URL.
+    if (!ctx->parsed.from_domain.empty()) {
         const std::string from_low = core::toLowerAscii(ctx->parsed.from_domain);
         const std::string from_reg_raw = psl_.registrableDomain(from_low, true);
         const std::string from_reg = !from_reg_raw.empty() ? from_reg_raw : from_low;
         if (!from_reg.empty() &&
             !policy_engine_.isBenignDomain(from_reg) &&
             !policy_engine_.isFreemailDomain(from_reg) &&
-            saas_domains.count(from_reg) == 0U &&
-            seen_domains.count(from_reg) == 0U) {
+            ctx->saas_domains.count(from_reg) == 0U &&
+            ctx->saas_domains.count(from_low) == 0U) {
             bool has_matching_dkim = false;
             for (const auto& sig : ctx->prehashed.dkim_sigs) {
                 const std::string sd = core::toLowerAscii(sig.info.domain_d);
@@ -1023,9 +1136,27 @@ void EngineFacade::runPhaseARawMessage(
                     break;
                 }
             }
-            if (has_matching_dkim || ctx->payload_domains.empty()) {
+            if ((has_matching_dkim || ctx->payload_domains.empty()) &&
+                policy_engine_.findVerifiedOperator({}, from_reg, 0U) == nullptr &&
+                policy_engine_.findVerifiedOperator({}, from_low, 0U) == nullptr &&
+                seen_domains.count(from_reg) == 0U &&
+                ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
                 seen_domains.insert(from_reg);
                 ctx->payload_domains.push_back(from_reg);
+            }
+            std::string from_norm = std::string(trimAscii(from_low));
+            while (!from_norm.empty() && from_norm.back() == '.') {
+                from_norm.pop_back();
+            }
+            const bool from_host_is_canary =
+                ctx->opsec_mode == core::OpSecMode::Passive &&
+                !from_norm.empty() &&
+                core::detectCanaryDomain(from_norm, psl_, ctx->identity_strings).is_canary;
+            if (!from_host_is_canary && (has_matching_dkim || ctx->payload_hosts.empty())) {
+                tryAddPayloadHost(from_low);
+                if (from_reg != from_low) {
+                    tryAddPayloadHost(from_reg);
+                }
             }
         }
     }
@@ -1052,6 +1183,9 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
     ctx->stage1_remaining = 1;
 
     auto finishStage1Op = [this, ctx]() {
+        if (ctx->completed.load(std::memory_order_acquire)) {
+            return;
+        }
         if (--ctx->stage1_remaining == 0) {
             startPhaseBStage2MxOnReactor(ctx);
         }
@@ -1242,6 +1376,189 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
             });
     }
 
+    // 3b. Async DNS A resolution for clean payload hosts -> Whodis IP registration for distinct web hosts
+    if (dns != nullptr) {
+        for (const auto& host : ctx->payload_hosts) {
+            ++ctx->stage1_remaining;
+            dns_in_flight_.fetch_add(1, std::memory_order_relaxed);
+            dns->resolve(
+                host,
+                core::DnsRecordType::A,
+                ctx->opsec_mode,
+                [this, ctx, alive, host, finishStage1Op](core::DnsResponse resp) mutable {
+                    if (!alive->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                    auto apply = [this, ctx, alive, host, resp = std::move(resp),
+                                  finishStage1Op]() mutable {
+                        if (!alive->load(std::memory_order_acquire) ||
+                            ctx->completed.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        if (shutting_down_.load(std::memory_order_acquire)) {
+                            if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                completeMessageWork(ctx->sha256);
+                            }
+                            return;
+                        }
+                        if (resp.status == core::DnsStatus::Ok) {
+                            std::unordered_set<std::string> seen_ips_for_host;
+                            std::size_t added_for_host = 0;
+                            for (const auto& rec : resp.records) {
+                                if (rec.type != core::DnsRecordType::A) {
+                                    continue;
+                                }
+                                const std::string ip = std::string(trimAscii(rec.value));
+                                if (ip.empty() || !forensics::isGlobalUnicastIp(ip)) {
+                                    continue;
+                                }
+                                const std::string key_ip =
+                                    sameIpAddress(ip, ctx->injection_ip) ? ctx->injection_ip : ip;
+                                if (!seen_ips_for_host.insert(key_ip).second) {
+                                    continue;
+                                }
+                                if (++added_for_host > kMaxHostingIpsPerHost) {
+                                    break;
+                                }
+
+                                auto& dom_list = ctx->hosting_ip_domains[key_ip];
+                                if (std::find(dom_list.begin(), dom_list.end(), host) == dom_list.end()) {
+                                    dom_list.push_back(host);
+                                }
+
+                                if (key_ip != ctx->injection_ip &&
+                                    ctx->hosting_ips_queried.count(key_ip) == 0U &&
+                                    ctx->hosting_ips_queried.size() < kMaxDistinctHostingIpsPerMessage) {
+                                    ctx->hosting_ips_queried.insert(key_ip);
+                                    ctx->hosting_ip_order.push_back(key_ip);
+                                    ++ctx->stage1_remaining;
+                                    resolveIpRegistrationOnReactor(
+                                        key_ip,
+                                        ctx->opsec_mode,
+                                        [this, ctx, alive, key_ip, finishStage1Op](core::WhodisResult wres) mutable {
+                                            if (!alive->load(std::memory_order_acquire) ||
+                                                ctx->completed.load(std::memory_order_acquire)) {
+                                                return;
+                                            }
+                                            if (shutting_down_.load(std::memory_order_acquire)) {
+                                                if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                                    completeMessageWork(ctx->sha256);
+                                                }
+                                                return;
+                                            }
+                                            ctx->hosting_ip_whodis[key_ip] = std::move(wres);
+                                            finishStage1Op();
+                                        },
+                                        /*exact_ip_only=*/true);
+                                }
+                            }
+                        }
+                        finishStage1Op();
+                    };
+                    if (reactor_.isReactorThread()) {
+                        apply();
+                    } else {
+                        reactor_.post(std::move(apply));
+                    }
+                });
+        }
+    }
+
+    // 3c. Forward-Confirmed DNS (FCrDNS) check on external injection rDNS / HELO:
+    //     only if A(peer_host) == injection_ip do we attribute its registrable domain.
+    const std::string& raw_peer_host =
+        !ctx->received_chain.injection_rdns.empty()
+            ? ctx->received_chain.injection_rdns
+            : ctx->received_chain.injection_helo;
+    if (dns != nullptr && !ctx->injection_ip.empty() && !raw_peer_host.empty()) {
+        std::string helo = core::toLowerAscii(trimAscii(raw_peer_host));
+        while (!helo.empty() && helo.back() == '.') {
+            helo.pop_back();
+        }
+        const bool helo_canary_blocked =
+            (ctx->opsec_mode == core::OpSecMode::Passive) &&
+            core::detectCanaryDomain(helo, psl_, ctx->identity_strings).is_canary;
+        if (isValidHostname(helo) && !helo_canary_blocked) {
+            const std::string helo_reg_raw = psl_.registrableDomain(helo, true);
+            const std::string helo_reg = !helo_reg_raw.empty() ? helo_reg_raw : helo;
+            if (!helo_reg.empty() &&
+                !policy_engine_.isBenignDomain(helo) &&
+                !policy_engine_.isBenignDomain(helo_reg) &&
+                !policy_engine_.isFreemailDomain(helo) &&
+                !policy_engine_.isFreemailDomain(helo_reg) &&
+                ctx->saas_domains.count(helo) == 0U &&
+                ctx->saas_domains.count(helo_reg) == 0U &&
+                policy_engine_.findVerifiedOperator({}, helo_reg, 0U) == nullptr) {
+                ++ctx->stage1_remaining;
+                dns_in_flight_.fetch_add(1, std::memory_order_relaxed);
+                dns->resolve(
+                    helo,
+                    core::DnsRecordType::A,
+                    ctx->opsec_mode,
+                    [this, ctx, alive, helo_reg, finishStage1Op](core::DnsResponse resp) mutable {
+                        if (!alive->load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                        auto apply = [this, ctx, alive, helo_reg, resp = std::move(resp),
+                                      finishStage1Op]() mutable {
+                            if (!alive->load(std::memory_order_acquire) ||
+                                ctx->completed.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            if (shutting_down_.load(std::memory_order_acquire)) {
+                                if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                    completeMessageWork(ctx->sha256);
+                                }
+                                return;
+                            }
+                            bool fcrdns_match = false;
+                            if (resp.status == core::DnsStatus::Ok) {
+                                for (const auto& rec : resp.records) {
+                                    if (rec.type != core::DnsRecordType::A) {
+                                        continue;
+                                    }
+                                    const std::string ip = std::string(trimAscii(rec.value));
+                                    if (!ip.empty() && sameIpAddress(ip, ctx->injection_ip)) {
+                                        fcrdns_match = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (fcrdns_match) {
+                                ctx->fcrdns_helo_domain = helo_reg;
+                                ++ctx->stage1_remaining;
+                                resolveDomainRegistrationOnReactor(
+                                    helo_reg,
+                                    ctx->opsec_mode,
+                                    [this, ctx, alive, helo_reg, finishStage1Op](core::WhodisResult wres) mutable {
+                                        if (!alive->load(std::memory_order_acquire) ||
+                                            ctx->completed.load(std::memory_order_acquire)) {
+                                            return;
+                                        }
+                                        if (shutting_down_.load(std::memory_order_acquire)) {
+                                            if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                                completeMessageWork(ctx->sha256);
+                                            }
+                                            return;
+                                        }
+                                        ctx->domain_whodis[helo_reg] = std::move(wres);
+                                        finishStage1Op();
+                                    });
+                            }
+                            finishStage1Op();
+                        };
+                        if (reactor_.isReactorThread()) {
+                            apply();
+                        } else {
+                            reactor_.post(std::move(apply));
+                        }
+                    });
+            }
+        }
+    }
+
     // 4. Opt-in RedirectUnroller strictly in OpSecMode::Active (NEVER in Passive mode)
     if (ctx->opsec_mode == core::OpSecMode::Active && unroller_ != nullptr) {
         for (const auto& url : ctx->unroll_urls) {
@@ -1311,6 +1628,10 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
 
     if (ctx->ip_whodis.has_value()) {
         collectWhodis(*ctx->ip_whodis, {});
+    }
+    for (const auto& [host_ip, wr] : ctx->hosting_ip_whodis) {
+        (void)host_ip;
+        collectWhodis(wr, {});
     }
     for (const auto& [dom, wr] : ctx->domain_whodis) {
         collectWhodis(wr, dom);
@@ -2082,8 +2403,142 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         candidates.push_back(std::move(cand));
     }
 
-    // 3c. Registrar candidates for non-benign payload domains
-    for (const auto& dom : ctx->payload_domains) {
+    // Detect spoofed From: domain when DMARC failed, or when SPF Fail/SoftFail
+    // applies to the From: domain itself (never due to an unrelated Return-Path/HELO).
+    const std::string from_dom_low = core::toLowerAscii(ctx->parsed.from_domain);
+    const std::string from_dom_reg_raw =
+        !from_dom_low.empty() ? psl_.registrableDomain(from_dom_low, true) : std::string{};
+    const std::string from_dom_reg = !from_dom_reg_raw.empty() ? from_dom_reg_raw : from_dom_low;
+    std::string spf_dom_low = core::toLowerAscii(trimAscii(auth.spf_domain));
+    while (!spf_dom_low.empty() && spf_dom_low.back() == '.') {
+        spf_dom_low.pop_back();
+    }
+    const std::string spf_reg_raw =
+        !spf_dom_low.empty() ? psl_.registrableDomain(spf_dom_low, true) : std::string{};
+    const std::string spf_reg = !spf_reg_raw.empty() ? spf_reg_raw : spf_dom_low;
+    const bool dmarc_passed =
+        !ctx->parsed.has_duplicate_or_multi_from &&
+        auth.dmarc_verdict == core::AuthVerdict::Pass &&
+        (auth.dmarc_spf_aligned || auth.dmarc_dkim_aligned);
+    const bool spf_failed_for_from =
+        (auth.spf_verdict == core::AuthVerdict::Fail ||
+         auth.spf_verdict == core::AuthVerdict::SoftFail) &&
+        !auth.spf_domain.empty() &&
+        !spf_reg.empty() &&
+        spf_reg == from_dom_reg;
+    const bool from_spoofed =
+        !from_dom_reg.empty() &&
+        !dmarc_passed &&
+        !policy_engine_.isFreemailDomain(from_dom_low) &&
+        (auth.dmarc_verdict == core::AuthVerdict::Fail || spf_failed_for_from);
+
+    auto isSpoofedFromHost = [&](std::string_view host) -> bool {
+        if (!from_spoofed) {
+            return false;
+        }
+        const std::string h_low = core::toLowerAscii(host);
+        const std::string h_reg_raw = psl_.registrableDomain(h_low, true);
+        const std::string h_reg = !h_reg_raw.empty() ? h_reg_raw : h_low;
+        return !h_reg.empty() && h_reg == from_dom_reg;
+    };
+
+    // Order hosting_ip_domains deterministically by ctx->payload_hosts order so
+    // HostingProvider and OriginNetwork labels never vary with async DNS completion order.
+    std::unordered_map<std::string, std::size_t> payload_host_rank;
+    payload_host_rank.reserve(ctx->payload_hosts.size());
+    for (std::size_t i = 0; i < ctx->payload_hosts.size(); ++i) {
+        payload_host_rank.emplace(ctx->payload_hosts[i], i);
+    }
+    auto rankPayloadHost = [&](const std::string& host) -> std::size_t {
+        if (const auto it = payload_host_rank.find(host); it != payload_host_rank.end()) {
+            return it->second;
+        }
+        return ctx->payload_hosts.size();
+    };
+    for (auto& [ip, doms] : ctx->hosting_ip_domains) {
+        (void)ip;
+        std::sort(doms.begin(), doms.end(), [&](const std::string& a, const std::string& b) {
+            const std::size_t ra = rankPayloadHost(a);
+            const std::size_t rb = rankPayloadHost(b);
+            return (ra != rb) ? (ra < rb) : (a < b);
+        });
+    }
+    auto collectOrderedNonSpoofedDomains = [&](const std::string& ip) -> std::vector<std::string> {
+        std::vector<std::string> out_domains;
+        if (const auto dit = ctx->hosting_ip_domains.find(ip); dit != ctx->hosting_ip_domains.end()) {
+            out_domains.reserve(dit->second.size());
+            for (const auto& h : dit->second) {
+                if (!isSpoofedFromHost(h)) {
+                    out_domains.push_back(h);
+                }
+            }
+        }
+        return out_domains;
+    };
+    std::vector<std::string> ordered_hosting_ips = ctx->hosting_ip_order;
+    std::sort(
+        ordered_hosting_ips.begin(),
+        ordered_hosting_ips.end(),
+        [&](const std::string& a, const std::string& b) {
+            auto ipRank = [&](const std::string& ip) -> std::size_t {
+                if (const auto dit = ctx->hosting_ip_domains.find(ip);
+                    dit != ctx->hosting_ip_domains.end() && !dit->second.empty()) {
+                    return rankPayloadHost(dit->second.front());
+                }
+                return ctx->payload_hosts.size();
+            };
+            const std::size_t ra = ipRank(a);
+            const std::size_t rb = ipRank(b);
+            return (ra != rb) ? (ra < rb) : (a < b);
+        });
+
+    // 3c. HostingProvider candidates for distinct resolved website hosting IPs
+    for (const auto& host_ip : ordered_hosting_ips) {
+        const std::vector<std::string> non_spoofed_domains = collectOrderedNonSpoofedDomains(host_ip);
+        if (non_spoofed_domains.empty()) {
+            continue;
+        }
+
+        forensics::CandidateTargetInput cand;
+        cand.role = core::TargetRole::HostingProvider;
+        cand.attribution_source = forensics::AttributionSource::PayloadUrlDomain;
+        cand.resource_value = host_ip;
+        std::string org_name;
+        if (const auto wit = ctx->hosting_ip_whodis.find(host_ip); wit != ctx->hosting_ip_whodis.end()) {
+            cand.whodis = wit->second;
+            if (wit->second.ok) {
+                cand.resource_asn = wit->second.asn;
+                org_name = wit->second.org_name;
+                if (const auto* op_by_name = policy_engine_.findVerifiedOperatorByOrgName(wit->second.org_name);
+                    op_by_name != nullptr && !op_by_name->abuse_email.empty()) {
+                    cand.fallback_contact = op_by_name->abuse_email;
+                }
+            }
+        }
+        if (org_name.empty()) {
+            if (const auto* op = policy_engine_.findVerifiedOperator({}, {}, cand.resource_asn);
+                op != nullptr && !op->name.empty()) {
+                org_name = op->name;
+            } else {
+                org_name = "Hosting Provider";
+            }
+        }
+        cand.operator_name = org_name + " (Hosts " + non_spoofed_domains.front() + " @ " + host_ip + ")";
+        const std::string probe_email = selectPrimaryAbuseEmail(
+            cand.whodis, policy_engine_, {}, cand.resource_asn, cand.fallback_contact);
+        cand.contact_mx = lookupMxForEmail(probe_email);
+        cand.cooldown.suppressed_contacts_or_domains = suppressions;
+        candidates.push_back(std::move(cand));
+    }
+
+    // 3d. Registrar candidates for non-benign payload domains and Forward-Confirmed HELO domain
+    std::vector<std::string> registrar_domains = ctx->payload_domains;
+    if (!ctx->fcrdns_helo_domain.empty() &&
+        std::find(registrar_domains.begin(), registrar_domains.end(), ctx->fcrdns_helo_domain) ==
+            registrar_domains.end()) {
+        registrar_domains.push_back(ctx->fcrdns_helo_domain);
+    }
+    for (const auto& dom : registrar_domains) {
         forensics::CandidateTargetInput cand;
         cand.role = core::TargetRole::Registrar;
         cand.attribution_source = forensics::AttributionSource::PayloadUrlDomain;
@@ -2181,6 +2636,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                 case core::TargetRole::EspOperator: score += 50; break;
                 case core::TargetRole::CompromisedHost: score += 45; break;
                 case core::TargetRole::SaasBackend: score += 40; break;
+                case core::TargetRole::HostingProvider: score += 35; break;
                 case core::TargetRole::Registrar: score += 20; break;
                 default: score += 10; break;
             }
@@ -2249,7 +2705,11 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             }
         }
 
-        // Enrich standalone OriginNetwork / EspOperator target labels with the injection IP.
+        // Enrich standalone OriginNetwork / EspOperator target labels with the injection IP,
+        // and annotate OriginNetwork when the injection IP also hosts spam website domains.
+        const std::vector<std::string> origin_hosted_domains =
+            !ctx->injection_ip.empty() ? collectOrderedNonSpoofedDomains(ctx->injection_ip)
+                                       : std::vector<std::string>{};
         for (auto& et : deduped) {
             if ((et.record.role == core::TargetRole::OriginNetwork ||
                  et.record.role == core::TargetRole::EspOperator) &&
@@ -2267,6 +2727,20 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                     } else {
                         et.record.operator_name += " (IP " + ctx->injection_ip + ")";
                     }
+                }
+            }
+            if (et.record.role == core::TargetRole::OriginNetwork && !origin_hosted_domains.empty()) {
+                std::string hosts_label = "hosts " + origin_hosted_domains.front();
+                if (origin_hosted_domains.size() > 1U) {
+                    hosts_label += ", " + origin_hosted_domains[1U];
+                }
+                if (!et.record.operator_name.empty() && et.record.operator_name.back() == ')') {
+                    et.record.operator_name.pop_back();
+                    et.record.operator_name += ", " + hosts_label + ")";
+                } else if (!et.record.operator_name.empty()) {
+                    et.record.operator_name += " (" + hosts_label + ")";
+                } else {
+                    et.record.operator_name = "Origin Network (" + hosts_label + ")";
                 }
             }
         }
@@ -2309,6 +2783,27 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         art.raw_value = ctx->injection_ip;
         art.provenance_class = core::EvidenceClass::ClassA_TrustedIngress;
         art.provenance_detail = "trusted_ingress_injection_ip";
+        artifacts.push_back(std::move(art));
+    }
+    for (const auto& host_ip : ordered_hosting_ips) {
+        if (collectOrderedNonSpoofedDomains(host_ip).empty()) {
+            continue;
+        }
+        core::ArtifactRecord art;
+        art.kind = core::ArtifactKind::IpAddress;
+        art.canonical_value = host_ip;
+        art.raw_value = host_ip;
+        art.provenance_class = core::EvidenceClass::ClassB_CryptoOrAuthoritative;
+        art.provenance_detail = "payload_hosting_ip";
+        artifacts.push_back(std::move(art));
+    }
+    if (!ctx->fcrdns_helo_domain.empty()) {
+        core::ArtifactRecord art;
+        art.kind = core::ArtifactKind::Domain;
+        art.canonical_value = ctx->fcrdns_helo_domain;
+        art.raw_value = ctx->fcrdns_helo_domain;
+        art.provenance_class = core::EvidenceClass::ClassB_CryptoOrAuthoritative;
+        art.provenance_detail = "fcrdns_helo_domain";
         artifacts.push_back(std::move(art));
     }
     for (const auto& d : verified_dkim_domains) {

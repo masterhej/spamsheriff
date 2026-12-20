@@ -1546,6 +1546,748 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
     engine.shutdown();
 }
 
+// Deterministic offline IWhodisClient stub for multi-operator hosting/FCrDNS tests.
+class StubWhodisClient final : public core::IWhodisClient {
+public:
+    void addResult(std::string target, core::WhodisResult res) {
+        std::lock_guard<std::mutex> lock(mu_);
+        res.target = target;
+        results_[core::toLowerAscii(target)] = std::move(res);
+    }
+
+    uint64_t lookupRegistration(
+        std::vector<std::string> targets,
+        core::OpSecMode /*mode*/,
+        core::WhodisBatchCallback cb) override {
+        std::vector<core::WhodisResult> out;
+        out.reserve(targets.size());
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (const auto& t : targets) {
+                const std::string key = core::toLowerAscii(t);
+                queried_targets_.push_back(key);
+                if (const auto it = results_.find(key); it != results_.end()) {
+                    core::WhodisResult r = it->second;
+                    r.target = t;
+                    out.push_back(std::move(r));
+                } else {
+                    core::WhodisResult err;
+                    err.target = t;
+                    err.ok = false;
+                    err.error = "not configured in stub";
+                    out.push_back(std::move(err));
+                }
+            }
+        }
+        if (cb) {
+            cb(std::move(out));
+        }
+        return next_handle_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t runOperation(
+        std::string /*operation*/,
+        std::vector<std::string> targets,
+        core::OpSecMode mode,
+        core::WhodisBatchCallback cb) override {
+        return lookupRegistration(std::move(targets), mode, std::move(cb));
+    }
+
+    void cancelRun(uint64_t /*run_handle*/) override {}
+
+    [[nodiscard]] bool isAvailable() const override { return true; }
+
+    [[nodiscard]] bool wasQueried(std::string_view target) const {
+        const std::string key = core::toLowerAscii(target);
+        std::lock_guard<std::mutex> lock(mu_);
+        return std::find(queried_targets_.begin(), queried_targets_.end(), key) !=
+               queried_targets_.end();
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, core::WhodisResult> results_;
+    std::vector<std::string> queried_targets_;
+    std::atomic<uint64_t> next_handle_{1};
+};
+
+core::WhodisResult makeStubIpWhodis(
+    const std::string& ip,
+    const std::string& cidr,
+    uint32_t asn,
+    const std::string& org,
+    const std::string& abuse_email) {
+    core::WhodisResult r;
+    r.target = ip;
+    r.ok = true;
+    r.source_protocol = "rdap";
+    r.rir = "arin";
+    r.cidr = cidr;
+    r.block_type = core::CidrBlockType::Assigned;
+    r.asn = asn;
+    r.org_name = org;
+    r.abuse_emails = {abuse_email};
+    core::WhodisEntity ent;
+    ent.name = org;
+    ent.roles = {"abuse"};
+    ent.emails = {abuse_email};
+    r.entities.push_back(std::move(ent));
+    return r;
+}
+
+core::WhodisResult makeStubDomainWhodis(
+    const std::string& domain,
+    const std::string& registrar_name,
+    const std::string& abuse_email) {
+    core::WhodisResult r;
+    r.target = domain;
+    r.ok = true;
+    r.source_protocol = "rdap";
+    r.registrar_name = registrar_name;
+    r.org_name = registrar_name;
+    r.abuse_emails = {abuse_email};
+    core::WhodisEntity ent;
+    ent.name = registrar_name;
+    ent.roles = {"registrar", "abuse"};
+    ent.emails = {abuse_email};
+    r.entities.push_back(std::move(ent));
+    return r;
+}
+
+// Wraps MockDnsResolver to force reverse completion order for specified A-record pairs,
+// verifying that Phase C hosting-domain labels never depend on async DNS completion order.
+class ReorderingDnsWrapper final : public core::IDnsResolver {
+public:
+    explicit ReorderingDnsWrapper(test::MockDnsResolver& inner) : inner_(inner) {}
+
+    void deferUntil(std::string defer_host, std::string trigger_host) {
+        std::lock_guard<std::mutex> lock(mu_);
+        defer_to_trigger_[core::toLowerAscii(defer_host)] = core::toLowerAscii(trigger_host);
+    }
+
+    void resolve(
+        std::string name,
+        core::DnsRecordType type,
+        core::OpSecMode mode,
+        core::DnsCallback cb) override {
+        const std::string low = core::toLowerAscii(name);
+        if (type == core::DnsRecordType::A) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (const auto it = defer_to_trigger_.find(low); it != defer_to_trigger_.end()) {
+                const std::string trigger = it->second;
+                defer_to_trigger_.erase(it);
+                deferred_[trigger].push_back(PendingQuery{std::move(name), type, mode, std::move(cb)});
+                return;
+            }
+        }
+
+        inner_.resolve(std::move(name), type, mode, std::move(cb));
+
+        if (type == core::DnsRecordType::A) {
+            std::vector<PendingQuery> ready;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (const auto it = deferred_.find(low); it != deferred_.end()) {
+                    ready = std::move(it->second);
+                    deferred_.erase(it);
+                }
+            }
+            for (auto& q : ready) {
+                inner_.resolve(std::move(q.name), q.type, q.mode, std::move(q.cb));
+            }
+        }
+    }
+
+    void queryDnsbl(
+        std::string provider,
+        std::string target,
+        core::OpSecMode mode,
+        core::DnsblCallback cb) override {
+        inner_.queryDnsbl(std::move(provider), std::move(target), mode, std::move(cb));
+    }
+
+    void cancelAll() override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            deferred_.clear();
+            defer_to_trigger_.clear();
+        }
+        inner_.cancelAll();
+    }
+
+private:
+    struct PendingQuery {
+        std::string name;
+        core::DnsRecordType type = core::DnsRecordType::A;
+        core::OpSecMode mode = core::OpSecMode::Passive;
+        core::DnsCallback cb;
+    };
+
+    test::MockDnsResolver& inner_;
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, std::string> defer_to_trigger_;
+    std::unordered_map<std::string, std::vector<PendingQuery>> deferred_;
+};
+
+// --- Test (g): HostingProvider IP Attribution & Forward-Confirmed HELO Registrar Attribution ---
+void testHostingIpAndFcrdnsHeloAttribution() {
+    std::cout << "[RUN] testHostingIpAndFcrdnsHeloAttribution\n";
+
+    TempDir tmp("hosting_fcrdns");
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 90);
+
+    test::MockDnsResolver mock_dns;
+    ReorderingDnsWrapper reordering_dns(mock_dns);
+    StubWhodisClient stub_whodis;
+
+    // (a) Distinct website hosting IP (even when URL has a long tracking/unsubscribe path)
+    //     Force reverse A-record completion (apex before subdomain) to verify deterministic ordering.
+    stub_whodis.addResult(
+        "198.51.100.11",
+        makeStubIpWhodis("198.51.100.11", "198.51.100.11/32", 64510U,
+                         "Origin Transit Corp", "abuse@origin-transit.example"));
+    stub_whodis.addResult(
+        "203.0.113.44",
+        makeStubIpWhodis("203.0.113.44", "203.0.113.44/32", 64520U,
+                         "CloudWeb Hosting Inc", "abuse@cloudweb-host.example"));
+    stub_whodis.addResult(
+        "spammer-a.example",
+        makeStubDomainWhodis("spammer-a.example", "Alpha Registrar LLC", "abuse@alpha-registrar.example"));
+    mock_dns.addA("mails.spammer-a.example", "203.0.113.44");
+    mock_dns.addA("spammer-a.example", "203.0.113.44");
+    reordering_dns.deferUntil("mails.spammer-a.example", "spammer-a.example");
+    mock_dns.addMx("origin-transit.example", "mx.origin-transit.example", 10);
+    mock_dns.addA("mx.origin-transit.example", "192.0.2.10");
+    mock_dns.addMx("cloudweb-host.example", "mx.cloudweb-host.example", 10);
+    mock_dns.addA("mx.cloudweb-host.example", "192.0.2.11");
+    mock_dns.addMx("alpha-registrar.example", "mx.alpha-registrar.example", 10);
+    mock_dns.addA("mx.alpha-registrar.example", "192.0.2.12");
+
+    // (b) Same-as-origin website host annotates OriginNetwork without duplicating
+    //     Force reverse A-record completion (apex before subdomain) to verify deterministic 'hosts ...' order.
+    stub_whodis.addResult(
+        "198.51.100.22",
+        makeStubIpWhodis("198.51.100.22", "198.51.100.22/32", 64511U,
+                         "Shared Box Hosting LLC", "abuse@sharedbox-host.example"));
+    mock_dns.addA("mails.samebox.example", "198.51.100.22");
+    mock_dns.addA("samebox.example", "198.51.100.22");
+    reordering_dns.deferUntil("mails.samebox.example", "samebox.example");
+    mock_dns.addMx("sharedbox-host.example", "mx.sharedbox-host.example", 10);
+    mock_dns.addA("mx.sharedbox-host.example", "192.0.2.13");
+
+    // (c) Forward-Confirmed HELO domain attributes its registrar
+    stub_whodis.addResult(
+        "198.51.100.33",
+        makeStubIpWhodis("198.51.100.33", "198.51.100.33/32", 64512U,
+                         "Bulk Mail Transit LLC", "abuse@bulk-transit.example"));
+    stub_whodis.addResult(
+        "spammer-mta.example",
+        makeStubDomainWhodis("spammer-mta.example", "Acme Domain Registrar", "abuse@acme-registrar.example"));
+    mock_dns.addA("mta1.spammer-mta.example", "198.51.100.33");
+    mock_dns.addMx("bulk-transit.example", "mx.bulk-transit.example", 10);
+    mock_dns.addA("mx.bulk-transit.example", "192.0.2.14");
+    mock_dns.addMx("acme-registrar.example", "mx.acme-registrar.example", 10);
+    mock_dns.addA("mx.acme-registrar.example", "192.0.2.15");
+
+    // (d) Spoofed HELO whose A record != injection_ip produces ZERO targets for victim domain
+    stub_whodis.addResult(
+        "198.51.100.44",
+        makeStubIpWhodis("198.51.100.44", "198.51.100.44/32", 64513U,
+                         "Rogue Sender Net", "abuse@rogue-sender.example"));
+    stub_whodis.addResult(
+        "victim-corp.example",
+        makeStubDomainWhodis("victim-corp.example", "Victim Registrar Inc", "abuse@victim-registrar.example"));
+    mock_dns.addA("mail.victim-corp.example", "203.0.113.99");
+    mock_dns.addMx("rogue-sender.example", "mx.rogue-sender.example", 10);
+    mock_dns.addA("mx.rogue-sender.example", "192.0.2.16");
+    mock_dns.addMx("victim-registrar.example", "mx.victim-registrar.example", 10);
+    mock_dns.addA("mx.victim-registrar.example", "192.0.2.17");
+
+    // (e1) Unrelated Return-Path SPF Fail (-all) must NOT suppress HostingProvider for payload URL host
+    stub_whodis.addResult(
+        "198.51.100.51",
+        makeStubIpWhodis("198.51.100.51", "198.51.100.51/32", 64514U,
+                         "Origin Net E1", "abuse@origin-e1.example"));
+    stub_whodis.addResult(
+        "203.0.113.51",
+        makeStubIpWhodis("203.0.113.51", "203.0.113.51/32", 64521U,
+                         "WebHost E1 Corp", "abuse@hosting-e1.example"));
+    mock_dns.addTxt("unrelated-fail.example", "v=spf1 ip4:192.0.2.250 -all");
+    mock_dns.addA("mails.spammer-e1.example", "203.0.113.51");
+    mock_dns.addMx("origin-e1.example", "mx.origin-e1.example", 10);
+    mock_dns.addA("mx.origin-e1.example", "192.0.2.18");
+    mock_dns.addMx("hosting-e1.example", "mx.hosting-e1.example", 10);
+    mock_dns.addA("mx.hosting-e1.example", "192.0.2.19");
+
+    // (e2) Unrelated Return-Path SPF SoftFail (~all) must NOT suppress HostingProvider for payload URL host
+    stub_whodis.addResult(
+        "198.51.100.52",
+        makeStubIpWhodis("198.51.100.52", "198.51.100.52/32", 64515U,
+                         "Origin Net E2", "abuse@origin-e2.example"));
+    stub_whodis.addResult(
+        "203.0.113.52",
+        makeStubIpWhodis("203.0.113.52", "203.0.113.52/32", 64522U,
+                         "WebHost E2 Corp", "abuse@hosting-e2.example"));
+    mock_dns.addTxt("unrelated-softfail.example", "v=spf1 ip4:192.0.2.251 ~all");
+    mock_dns.addA("mails.spammer-e2.example", "203.0.113.52");
+    mock_dns.addMx("origin-e2.example", "mx.origin-e2.example", 10);
+    mock_dns.addA("mx.origin-e2.example", "192.0.2.20");
+    mock_dns.addMx("hosting-e2.example", "mx.hosting-e2.example", 10);
+    mock_dns.addA("mx.hosting-e2.example", "192.0.2.21");
+
+    // (f) Spoofed From: with DMARC Fail produces ZERO HostingProvider targets for victim host
+    stub_whodis.addResult(
+        "198.51.100.60",
+        makeStubIpWhodis("198.51.100.60", "198.51.100.60/32", 64516U,
+                         "Origin Net F", "abuse@origin-f.example"));
+    stub_whodis.addResult(
+        "203.0.113.60",
+        makeStubIpWhodis("203.0.113.60", "203.0.113.60/32", 64523U,
+                         "Victim WebHost Inc", "abuse@victim-host.example"));
+    mock_dns.addTxt("_dmarc.victim-brand.example", "v=DMARC1; p=reject;");
+    mock_dns.addA("www.victim-brand.example", "203.0.113.60");
+    mock_dns.addA("victim-brand.example", "203.0.113.60");
+    mock_dns.addMx("origin-f.example", "mx.origin-f.example", 10);
+    mock_dns.addA("mx.origin-f.example", "192.0.2.22");
+    mock_dns.addMx("victim-host.example", "mx.victim-host.example", 10);
+    mock_dns.addA("mx.victim-host.example", "192.0.2.23");
+
+    // (g) Passive mode: clean host with high-entropy tracking URL path resolves HostingProvider,
+    //     while a high-entropy canary subdomain host is skipped without DNS/Whodis leakage.
+    stub_whodis.addResult(
+        "198.51.100.70",
+        makeStubIpWhodis("198.51.100.70", "198.51.100.70/32", 64517U,
+                         "Origin Net G", "abuse@origin-g.example"));
+    stub_whodis.addResult(
+        "203.0.113.70",
+        makeStubIpWhodis("203.0.113.70", "203.0.113.70/32", 64524U,
+                         "Clean Promo Host LLC", "abuse@clean-promo-host.example"));
+    stub_whodis.addResult(
+        "203.0.113.71",
+        makeStubIpWhodis("203.0.113.71", "203.0.113.71/32", 64525U,
+                         "Canary Trap Host LLC", "abuse@canary-host.example"));
+    mock_dns.addA("track.clean-promo.example", "203.0.113.70");
+    mock_dns.addA("9f8e7d6c5b4a3210.canary-pixel.example", "203.0.113.71");
+    mock_dns.addA("canary-pixel.example", "203.0.113.71");
+    mock_dns.addMx("origin-g.example", "mx.origin-g.example", 10);
+    mock_dns.addA("mx.origin-g.example", "192.0.2.24");
+    mock_dns.addMx("clean-promo-host.example", "mx.clean-promo-host.example", 10);
+    mock_dns.addA("mx.clean-promo-host.example", "192.0.2.25");
+    mock_dns.addMx("canary-host.example", "mx.canary-host.example", 10);
+    mock_dns.addA("mx.canary-host.example", "192.0.2.26");
+
+    // (h) Exim/rDNS-only Received (empty injection_helo, populated injection_rdns) FCrDNS-verifies
+    //     registrar, AND curated Google User Content (lh3.googleusercontent.com) routes to Google SaaS
+    //     without triggering a bogus corporate registrar lookup (e.g. MarkMonitor).
+    stub_whodis.addResult(
+        "198.51.100.80",
+        makeStubIpWhodis("198.51.100.80", "198.51.100.80/32", 64518U,
+                         "Origin Net H", "abuse@origin-h.example"));
+    stub_whodis.addResult(
+        "exim-rdns.example",
+        makeStubDomainWhodis("exim-rdns.example", "Exim Registrar LLC", "abuse@exim-registrar.example"));
+    stub_whodis.addResult(
+        "googleusercontent.com",
+        makeStubDomainWhodis("googleusercontent.com", "Corporate Registrar Inc", "abuse@corp-reg-should-not-fire.example"));
+    mock_dns.addA("mta2.exim-rdns.example", "198.51.100.80");
+    mock_dns.addMx("origin-h.example", "mx.origin-h.example", 10);
+    mock_dns.addA("mx.origin-h.example", "192.0.2.27");
+    mock_dns.addMx("exim-registrar.example", "mx.exim-registrar.example", 10);
+    mock_dns.addA("mx.exim-registrar.example", "192.0.2.28");
+    mock_dns.addMx("google.com", "mx.google.example", 10);
+    mock_dns.addA("mx.google.example", "192.0.2.29");
+    mock_dns.addMx("corp-reg-should-not-fire.example", "mx.corp-reg.example", 10);
+    mock_dns.addA("mx.corp-reg.example", "192.0.2.30");
+
+    cli::EngineOptions opts;
+    opts.data_dir = tmp.path / "data";
+    opts.dns_override = &reordering_dns;
+    opts.whodis_override = &stub_whodis;
+    opts.auto_start_whodis = false;
+    opts.evaluation_time_override = now_ts;
+
+    cli::EngineFacade engine(opts);
+    CHECK(engine.initialize());
+    CHECK(engine.status().opsec_mode == core::OpSecMode::Passive);
+
+    core::MailhostRecord mh;
+    mh.kind = core::MailhostKind::DirectIngress;
+    mh.label = "Test MX";
+    mh.trusted_domains = {"mx.example.org"};
+    mh.authserv_ids = {"mx.example.org"};
+    mh.calibrated_at = now_ts;
+    CHECK(engine.addMailhost(mh).has_value());
+
+    const std::string eml_a =
+        "Received: from relay-a.example ([198.51.100.11])\r\n"
+        " by mx.example.org with ESMTPS id QHOSTA;\r\n"
+        " " + recent_date + "\r\n"
+        "From: promo@mails.spammer-a.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case A Distinct Web Host\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-a@spammer-a.example>\r\n"
+        "\r\n"
+        "Unsubscribe: https://mails.spammer-a.example/track/unsub/aGVsbG8td29ybGQtdHJhY2tpbmctdG9rZW4tMTIzNDU2Nzg5MA==\r\n";
+
+    const std::string eml_b =
+        "Received: from relay-b.example ([198.51.100.22])\r\n"
+        " by mx.example.org with ESMTPS id QHOSTB;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@mails.samebox.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case B Same Origin Web Host\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-b@samebox.example>\r\n"
+        "\r\n"
+        "Visit https://mails.samebox.example/offer today.\r\n";
+
+    const std::string eml_c =
+        "Received: from mta1.spammer-mta.example ([198.51.100.33])\r\n"
+        " by mx.example.org with ESMTPS id QFCRDNSC;\r\n"
+        " " + recent_date + "\r\n"
+        "From: bulk@promo-sender.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case C Confirmed HELO Registrar\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-c@spammer-mta.example>\r\n"
+        "\r\n"
+        "Plain text unsolicited message with no website link.\r\n";
+
+    const std::string eml_d =
+        "Received: from mail.victim-corp.example ([198.51.100.44])\r\n"
+        " by mx.example.org with ESMTPS id QSPOOFD;\r\n"
+        " " + recent_date + "\r\n"
+        "From: alert@promo-sender.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case D Spoofed HELO Victim\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-d@rogue.example>\r\n"
+        "\r\n"
+        "Plain text unsolicited message spoofing victim HELO.\r\n";
+
+    const std::string eml_e1 =
+        "Return-Path: <bounce@unrelated-fail.example>\r\n"
+        "Received: from relay-e1.example ([198.51.100.51])\r\n"
+        " by mx.example.org with ESMTPS id QSPFE1;\r\n"
+        " " + recent_date + "\r\n"
+        "From: promo@mails.spammer-e1.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case E1 Unrelated Return-Path SPF Fail\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-e1@spammer-e1.example>\r\n"
+        "\r\n"
+        "Visit https://mails.spammer-e1.example/promo today.\r\n";
+
+    const std::string eml_e2 =
+        "Return-Path: <bounce@unrelated-softfail.example>\r\n"
+        "Received: from relay-e2.example ([198.51.100.52])\r\n"
+        " by mx.example.org with ESMTPS id QSPFE2;\r\n"
+        " " + recent_date + "\r\n"
+        "From: offers@mails.spammer-e2.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case E2 Unrelated Return-Path SPF SoftFail\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-e2@spammer-e2.example>\r\n"
+        "\r\n"
+        "Visit https://mails.spammer-e2.example/deals today.\r\n";
+
+    const std::string eml_f =
+        "Return-Path: <bounce@spoof-sender.example>\r\n"
+        "Received: from relay-f.example ([198.51.100.60])\r\n"
+        " by mx.example.org with ESMTPS id QDMARCF;\r\n"
+        " " + recent_date + "\r\n"
+        "From: security@victim-brand.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case F Spoofed From DMARC Fail\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-f@spoof-sender.example>\r\n"
+        "\r\n"
+        "Verify your account at https://www.victim-brand.example/login immediately.\r\n";
+
+    const std::string eml_g =
+        "Received: from relay-g.example ([198.51.100.70])\r\n"
+        " by mx.example.org with ESMTPS id QCANARYG;\r\n"
+        " " + recent_date + "\r\n"
+        "From: newsletter@promo-sender.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case G Passive Canary Subdomain vs Tracking Path\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-g@clean-promo.example>\r\n"
+        "\r\n"
+        "Beacon: https://9f8e7d6c5b4a3210.canary-pixel.example/open.gif\r\n"
+        "Offer: https://track.clean-promo.example/c/9f8e7d6c5b4a3210fedcba9876543210/unsub?tok=aGVsbG8td29ybGQtdHJhY2tpbmctdG9rZW4tMTIzNDU2Nzg5MA==\r\n";
+
+    const std::string eml_h =
+        "Received: from [198.51.100.80] (mta2.exim-rdns.example [198.51.100.80])\r\n"
+        " by mx.example.org with ESMTPS id QRDNSH;\r\n"
+        " " + recent_date + "\r\n"
+        "From: promo@promo-sender.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Case H Exim rDNS FCrDNS and Google UserContent SaaS\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <case-h@exim-rdns.example>\r\n"
+        "\r\n"
+        "Logo: https://lh3.googleusercontent.com/d/synthetic_asset_id_12345\r\n";
+
+    engine.ingestRawBytes(eml_a, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_b, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_c, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_d, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_e1, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_e2, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_f, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_g, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_h, core::IngestSource::Cli);
+    CHECK(engine.waitUntilIdle(15s));
+
+    // Only the 9 origin IPs should increment total_ip_lookups (not the distinct hosting IPs).
+    CHECK(engine.whodisMetrics().total_ip_lookups == 9U);
+
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 9U);
+
+    bool verified_a = false;
+    bool verified_b = false;
+    bool verified_c = false;
+    bool verified_d = false;
+    bool verified_e1 = false;
+    bool verified_e2 = false;
+    bool verified_f = false;
+    bool verified_g = false;
+    bool verified_h = false;
+
+    for (const auto& row : rows) {
+        const auto detail = engine.getMessageDetail(row.msg_id);
+        CHECK(detail.has_value());
+        if (!detail.has_value()) {
+            continue;
+        }
+
+        if (row.subject_utf8 == "Case A Distinct Web Host") {
+            verified_a = true;
+            bool saw_origin = false;
+            bool saw_hosting = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-transit.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::HostingProvider &&
+                           t.abuse_contact == "abuse@cloudweb-host.example") {
+                    saw_hosting = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.evidence_class == core::EvidenceClass::ClassB_CryptoOrAuthoritative);
+                    CHECK(t.operator_name.find("CloudWeb Hosting Inc") != std::string::npos);
+                    CHECK(t.operator_name.find("Hosts mails.spammer-a.example @ 203.0.113.44") !=
+                          std::string::npos);
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_hosting);
+        } else if (row.subject_utf8 == "Case B Same Origin Web Host") {
+            verified_b = true;
+            bool saw_origin = false;
+            std::size_t hosting_count = 0;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@sharedbox-host.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Shared Box Hosting LLC") != std::string::npos);
+                    CHECK(t.operator_name.find("198.51.100.22") != std::string::npos);
+                    CHECK(t.operator_name.find("hosts mails.samebox.example, samebox.example") !=
+                          std::string::npos);
+                } else if (t.role == core::TargetRole::HostingProvider) {
+                    ++hosting_count;
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(hosting_count == 0U);
+        } else if (row.subject_utf8 == "Case C Confirmed HELO Registrar") {
+            verified_c = true;
+            bool saw_origin = false;
+            bool saw_fcrdns_registrar = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@bulk-transit.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::Registrar &&
+                           t.abuse_contact == "abuse@acme-registrar.example") {
+                    saw_fcrdns_registrar = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Acme Domain Registrar") != std::string::npos);
+                    CHECK(t.operator_name.find("spammer-mta.example") != std::string::npos);
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_fcrdns_registrar);
+        } else if (row.subject_utf8 == "Case D Spoofed HELO Victim") {
+            verified_d = true;
+            bool saw_origin = false;
+            bool saw_victim_target = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@rogue-sender.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+                const std::string op_low = core::toLowerAscii(t.operator_name);
+                const std::string contact_low = core::toLowerAscii(t.abuse_contact);
+                if (op_low.find("victim") != std::string::npos ||
+                    contact_low.find("victim") != std::string::npos) {
+                    saw_victim_target = true;
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(!saw_victim_target);
+        } else if (row.subject_utf8 == "Case E1 Unrelated Return-Path SPF Fail") {
+            verified_e1 = true;
+            CHECK(detail->auth.spf_verdict == core::AuthVerdict::Fail);
+            CHECK(detail->auth.spf_domain == "unrelated-fail.example");
+            bool saw_origin = false;
+            bool saw_hosting = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-e1.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::HostingProvider &&
+                           t.abuse_contact == "abuse@hosting-e1.example") {
+                    saw_hosting = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("WebHost E1 Corp") != std::string::npos);
+                    CHECK(t.operator_name.find("Hosts mails.spammer-e1.example @ 203.0.113.51") !=
+                          std::string::npos);
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_hosting);
+        } else if (row.subject_utf8 == "Case E2 Unrelated Return-Path SPF SoftFail") {
+            verified_e2 = true;
+            CHECK(detail->auth.spf_verdict == core::AuthVerdict::SoftFail);
+            CHECK(detail->auth.spf_domain == "unrelated-softfail.example");
+            bool saw_origin = false;
+            bool saw_hosting = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-e2.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::HostingProvider &&
+                           t.abuse_contact == "abuse@hosting-e2.example") {
+                    saw_hosting = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("WebHost E2 Corp") != std::string::npos);
+                    CHECK(t.operator_name.find("Hosts mails.spammer-e2.example @ 203.0.113.52") !=
+                          std::string::npos);
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_hosting);
+        } else if (row.subject_utf8 == "Case F Spoofed From DMARC Fail") {
+            verified_f = true;
+            CHECK(detail->auth.dmarc_verdict == core::AuthVerdict::Fail);
+            bool saw_origin = false;
+            std::size_t hosting_count = 0;
+            bool saw_victim_host = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-f.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+                if (t.role == core::TargetRole::HostingProvider) {
+                    ++hosting_count;
+                }
+                const std::string op_low = core::toLowerAscii(t.operator_name);
+                const std::string contact_low = core::toLowerAscii(t.abuse_contact);
+                if (op_low.find("victim") != std::string::npos ||
+                    contact_low.find("victim") != std::string::npos) {
+                    saw_victim_host = true;
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(hosting_count == 0U);
+            CHECK(!saw_victim_host);
+        } else if (row.subject_utf8 == "Case G Passive Canary Subdomain vs Tracking Path") {
+            verified_g = true;
+            bool saw_origin = false;
+            bool saw_clean_hosting = false;
+            bool saw_canary_hosting = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-g.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::HostingProvider &&
+                           t.abuse_contact == "abuse@clean-promo-host.example") {
+                    saw_clean_hosting = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Clean Promo Host LLC") != std::string::npos);
+                    CHECK(t.operator_name.find("Hosts track.clean-promo.example @ 203.0.113.70") !=
+                          std::string::npos);
+                } else if (t.abuse_contact == "abuse@canary-host.example" ||
+                           t.operator_name.find("203.0.113.71") != std::string::npos) {
+                    saw_canary_hosting = true;
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_clean_hosting);
+            CHECK(!saw_canary_hosting);
+        } else if (row.subject_utf8 == "Case H Exim rDNS FCrDNS and Google UserContent SaaS") {
+            verified_h = true;
+            bool saw_origin = false;
+            bool saw_exim_rdns_registrar = false;
+            bool saw_google_saas = false;
+            bool saw_corp_registrar = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@origin-h.example") {
+                    saw_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::Registrar &&
+                           t.abuse_contact == "abuse@exim-registrar.example") {
+                    saw_exim_rdns_registrar = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Exim Registrar LLC") != std::string::npos);
+                    CHECK(t.operator_name.find("exim-rdns.example") != std::string::npos);
+                } else if (t.role == core::TargetRole::SaasBackend &&
+                           t.abuse_contact == "abuse@google.com") {
+                    saw_google_saas = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Google LLC") != std::string::npos);
+                } else if (t.abuse_contact == "abuse@corp-reg-should-not-fire.example") {
+                    saw_corp_registrar = true;
+                }
+            }
+            CHECK(saw_origin);
+            CHECK(saw_exim_rdns_registrar);
+            CHECK(saw_google_saas);
+            CHECK(!saw_corp_registrar);
+        }
+    }
+
+    CHECK(verified_a);
+    CHECK(verified_b);
+    CHECK(verified_c);
+    CHECK(verified_d);
+    CHECK(verified_e1);
+    CHECK(verified_e2);
+    CHECK(verified_f);
+    CHECK(verified_g);
+    CHECK(verified_h);
+    CHECK(!stub_whodis.wasQueried("victim-corp.example"));
+    CHECK(!stub_whodis.wasQueried("googleusercontent.com"));
+    CHECK(!mock_dns.queriedContaining("9f8e7d6c5b4a3210"));
+    CHECK(!mock_dns.queriedContaining("canary-pixel.example"));
+    CHECK(!stub_whodis.wasQueried("203.0.113.71"));
+
+    engine.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -1558,6 +2300,7 @@ int main() {
     testDispatchDigestMissingBlobMultiProfileAndRestart();
     testDirectoryWatcherHardening();
     testZeroConfigEspSaasDedupAndDkimCanary();
+    testHostingIpAndFcrdnsHeloAttribution();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

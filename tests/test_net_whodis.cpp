@@ -1006,6 +1006,321 @@ void testReviewRegressions() {
     }
 }
 
+void testWhodisNestedRdapEntities() {
+    TempDir temp("whodis_nested_rdap");
+    const auto mock_script = temp.path / "nested_rdap_engine.py";
+    {
+        std::ofstream ofs(mock_script);
+        ofs << R"PY(#!/usr/bin/env python3
+import json
+import sys
+
+def make_deep_nested(depth):
+    if depth == 0:
+        return [{
+            "handle": "TOO-DEEP",
+            "name": "Beyond Max Depth",
+            "roles": ["abuse"],
+            "email": "too-deep@overflow.example",
+        }]
+    return [{
+        "handle": f"WRAP-{depth}",
+        "name": f"Wrapper {depth}",
+        "roles": ["administrative"],
+        "entities": make_deep_nested(depth - 1),
+    }]
+
+def build_item(target):
+    if target == "198.51.100.42":
+        obj = {
+            "kind": "ip",
+            "handle": "NET-198-51-100-0-1",
+            "name": "VPS-BHS6",
+            "cidr": ["198.51.100.0/24"],
+            "asn": "AS16276",
+            "registry": "arin",
+            "network_type": "DIRECT ALLOCATION",
+            "entities": [
+                {
+                    "handle": "HO-2",
+                    "name": "OVH Hosting, Inc.",
+                    "roles": ["registrant"],
+                    "email": "registrant-only@ovh-registrant.example",
+                    "entities": [
+                        {
+                            "handle": "NOC-OVH",
+                            "name": "OVH NOC",
+                            "roles": ["noc"],
+                            "email": "noc@ovh.net",
+                        },
+                        {
+                            "handle": "ABUSE-OVH",
+                            "name": "OVH Abuse",
+                            "roles": ["abuse"],
+                            "email": "abuse@ovh.ca",
+                        },
+                        {
+                            "handle": "TECH-NOISE",
+                            "name": "General Contact",
+                            "roles": ["technical"],
+                            "email": "info@ovh-noise.example",
+                        },
+                    ],
+                },
+                {
+                    "handle": "BARE-REG",
+                    "name": "Bare Customer",
+                    "roles": ["registrant"],
+                    "email": "abuse@bare-registrant.example",
+                },
+            ],
+        }
+)PY";
+        ofs << R"PY(    elif target == "203.0.113.55":
+        obj = {
+            "kind": "ip",
+            "handle": "NET-203-0-113-0-1",
+            "name": "INMOT-1",
+            "cidr": ["203.0.113.0/24"],
+            "asn": 54641,
+            "registry": "arin",
+            "network_type": "DIRECT ASSIGNMENT",
+            "entities": [
+                {
+                    "handle": "IMH-17",
+                    "name": "InMotion Hosting, Inc.",
+                    "roles": ["registrant"],
+                    "entities": [
+                        {
+                            "handle": "ABUSE-IMH",
+                            "name": "InMotion Abuse",
+                            "roles": ["abuse"],
+                            "email": "abuse@inmotionhosting.com",
+                        }
+                    ],
+                }
+            ],
+        }
+    elif target == "nested-domain.example":
+        obj = {
+            "kind": "domain",
+            "handle": "DOM-1",
+            "name": "nested-domain.example",
+            "registrar": "",
+            "entities": [
+                {
+                    "handle": "3862",
+                    "name": "Spaceship, Inc.",
+                    "roles": ["registrar"],
+                    "entities": [
+                        {
+                            "handle": "ABUSE-SPACESHIP",
+                            "name": "Spaceship Abuse",
+                            "roles": ["abuse"],
+                            "email": "abuse@spaceship.com",
+                        }
+                    ],
+                },
+                {
+                    "handle": "REGISTRANT-1",
+                    "name": "Synthetic Spammer Registrant",
+                    "roles": ["registrant"],
+                    "email": "abuse@spammer-owner.example",
+                },
+                *make_deep_nested(9),
+            ],
+        }
+    elif target == "198.51.100.77":
+        # Schema-v5 stripped object.entities (no nested entities[]) with full raw RFC 7483 RDAP JSON
+        # inside raw_sources[].content, including nested vcardArray emails + depth overflow.
+        def make_raw_deep(depth):
+            node = {
+                "objectClassName": "entity",
+                "handle": f"RAW-DEPTH-{depth + 1}",
+                "roles": ["abuse"],
+                "vcardArray": ["vcard", [["fn", {}, "text", f"Raw Depth {depth + 1}"], ["email", {}, "text", "too-deep-raw@overflow.example"]]],
+            }
+            for d in range(depth, 0, -1):
+                node = {
+                    "objectClassName": "entity",
+                    "handle": f"RAW-DEPTH-{d}",
+                    "roles": ["registrant"],
+                    "entities": [node],
+                }
+            return [node]
+
+        obj = {
+            "kind": "ip",
+            "handle": "NET-198-51-100-77",
+            "name": "RAWV5-BLK",
+            "cidr": ["198.51.100.0/24"],
+            "asn": 64599,
+            "registry": "arin",
+            "entities": [
+                {
+                    "handle": "ORG-RAW-1",
+                    "name": "Raw RDAP Hosting Corp",
+                    "roles": ["registrant"],
+                }
+            ],
+        }
+        raw_rdap_doc = {
+            "objectClassName": "ip network",
+            "handle": "NET-198-51-100-77",
+            "entities": [
+                {
+                    "objectClassName": "entity",
+                    "handle": "ORG-RAW-1",
+                    "roles": ["registrant"],
+                    "vcardArray": ["vcard", [["fn", {}, "text", "Raw RDAP Hosting Corp"], ["email", {}, "text", "abuse@raw-bare-registrant.example"]]],
+                    "entities": [
+                        {
+                            "objectClassName": "entity",
+                            "handle": "NOC-RAW-1",
+                            "roles": ["noc"],
+                            "vcardArray": ["vcard", [["fn", {}, "text", "Raw NOC"], ["email", {}, "text", "noc@raw-rdap-isp.example"]]],
+                        },
+                        {
+                            "objectClassName": "entity",
+                            "handle": "ABUSE-RAW-1",
+                            "roles": ["abuse"],
+                            "vcardArray": ["vcard", [["fn", {}, "text", "Raw Abuse"], ["email", {}, "text", "abuse@raw-rdap-isp.example"]]],
+                        },
+                        {
+                            "objectClassName": "entity",
+                            "handle": "TECH-RAW-NOISE",
+                            "roles": ["technical"],
+                            "vcardArray": ["vcard", [["fn", {}, "text", "Raw Tech"], ["email", {}, "text", "info@raw-noise.example"]]],
+                        },
+                    ],
+                },
+                *make_raw_deep(9),
+            ],
+        }
+        return {
+            "input": target,
+            "report": {
+                "schema_version": 5,
+                "operation": "registration",
+                "registration": {
+                    "route": {"protocol": "rdap", "endpoint": "mock://rdap"},
+                    "object": obj,
+                },
+                "errors": [],
+            },
+            "raw_sources": [
+                {
+                    "protocol": "rdap",
+                    "endpoint": "mock://rdap/ip/198.51.100.77",
+                    "content": json.dumps(raw_rdap_doc),
+                }
+            ],
+        }
+    else:
+        obj = {"kind": "domain", "name": target, "entities": []}
+    return {
+        "input": target,
+        "report": {
+            "schema_version": 5,
+            "operation": "registration",
+            "registration": {
+                "route": {"protocol": "rdap", "endpoint": "mock://rdap"},
+                "object": obj,
+            },
+            "errors": [],
+        },
+        "raw_sources": [],
+    }
+
+for line in sys.stdin:
+    req = json.loads(line)
+    req_id = req.get("id")
+    method = req.get("method", "")
+    if method == "hello":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocol_version": 5}}
+    elif method == "run":
+        targets = (req.get("params") or {}).get("targets", [])
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"token": "nested", "items": [build_item(t) for t in targets]},
+        }
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+)PY";
+    }
+    CHECK(::chmod(mock_script.c_str(), 0755) == 0);
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_path = mock_script;
+    options.enable_cli_fallback = false;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+
+    auto promise = makeBatchPromise();
+    auto future = promise->get_future();
+    client.lookupRegistration(
+        {"198.51.100.42", "203.0.113.55", "nested-domain.example", "198.51.100.77"},
+        spamkiller::core::OpSecMode::Passive,
+        [promise](std::vector<spamkiller::core::WhodisResult> results) {
+            promise->set_value(std::move(results));
+        });
+    CHECK(future.wait_for(5s) == std::future_status::ready);
+    if (future.wait_for(0s) != std::future_status::ready) {
+        return;
+    }
+
+    const auto results = future.get();
+    CHECK(results.size() == 4U);
+    if (results.size() != 4U) {
+        return;
+    }
+
+    // 1. ARIN IP: OVH Hosting, Inc. nested abuse@ovh.ca + noc@ovh.net; readable org_name beats "VPS-BHS6"
+    const auto& ovh = results[0];
+    CHECK(ovh.ok);
+    CHECK(ovh.org_name == "OVH Hosting, Inc.");
+    CHECK(std::find(ovh.abuse_emails.begin(), ovh.abuse_emails.end(), "abuse@ovh.ca") != ovh.abuse_emails.end());
+    CHECK(std::find(ovh.abuse_emails.begin(), ovh.abuse_emails.end(), "noc@ovh.net") != ovh.abuse_emails.end());
+    // Explicit abuse role precedes noc/technical role
+    CHECK(!ovh.abuse_emails.empty() && ovh.abuse_emails.front() == "abuse@ovh.ca");
+    // Bare registrant emails and non-abuse-local technical emails MUST NOT be extracted
+    CHECK(std::find(ovh.abuse_emails.begin(), ovh.abuse_emails.end(), "registrant-only@ovh-registrant.example") == ovh.abuse_emails.end());
+    CHECK(std::find(ovh.abuse_emails.begin(), ovh.abuse_emails.end(), "abuse@bare-registrant.example") == ovh.abuse_emails.end());
+    CHECK(std::find(ovh.abuse_emails.begin(), ovh.abuse_emails.end(), "info@ovh-noise.example") == ovh.abuse_emails.end());
+    CHECK(ovh.entities.size() == 5U);
+
+    // 2. ARIN IP: InMotion Hosting, Inc. beats "INMOT-1"
+    const auto& imh = results[1];
+    CHECK(imh.ok);
+    CHECK(imh.org_name == "InMotion Hosting, Inc.");
+    CHECK(std::find(imh.abuse_emails.begin(), imh.abuse_emails.end(), "abuse@inmotionhosting.com") != imh.abuse_emails.end());
+
+    // 3. Domain: Spaceship, Inc. fills empty registrar_name and extracts nested abuse@spaceship.com,
+    // while ignoring bare registrant email and stopping recursion past max depth 8.
+    const auto& dom = results[2];
+    CHECK(dom.ok);
+    CHECK(dom.registrar_name == "Spaceship, Inc.");
+    CHECK(std::find(dom.abuse_emails.begin(), dom.abuse_emails.end(), "abuse@spaceship.com") != dom.abuse_emails.end());
+    CHECK(std::find(dom.abuse_emails.begin(), dom.abuse_emails.end(), "abuse@spammer-owner.example") == dom.abuse_emails.end());
+    CHECK(std::find(dom.abuse_emails.begin(), dom.abuse_emails.end(), "too-deep@overflow.example") == dom.abuse_emails.end());
+
+    // 4. Schema-v5 raw RFC 7483 RDAP fallback (raw_sources[].content vcardArray):
+    //    extracts nested abuse@raw-rdap-isp.example first, secondary noc@raw-rdap-isp.example,
+    //    rejects bare registrant email, non-abuse technical email, and depth > 8 overflow.
+    const auto& raw_v5 = results[3];
+    CHECK(raw_v5.ok);
+    CHECK(raw_v5.org_name == "Raw RDAP Hosting Corp");
+    CHECK(!raw_v5.abuse_emails.empty() && raw_v5.abuse_emails.front() == "abuse@raw-rdap-isp.example");
+    CHECK(std::find(raw_v5.abuse_emails.begin(), raw_v5.abuse_emails.end(), "noc@raw-rdap-isp.example") != raw_v5.abuse_emails.end());
+    CHECK(std::find(raw_v5.abuse_emails.begin(), raw_v5.abuse_emails.end(), "abuse@raw-bare-registrant.example") == raw_v5.abuse_emails.end());
+    CHECK(std::find(raw_v5.abuse_emails.begin(), raw_v5.abuse_emails.end(), "info@raw-noise.example") == raw_v5.abuse_emails.end());
+    CHECK(std::find(raw_v5.abuse_emails.begin(), raw_v5.abuse_emails.end(), "too-deep-raw@overflow.example") == raw_v5.abuse_emails.end());
+}
+
 } // namespace
 
 int main() {
@@ -1018,6 +1333,7 @@ int main() {
     testWhodisCancelAndCrashRestart();
     testWhodisCliFallback();
     testReviewRegressions();
+    testWhodisNestedRdapEntities();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";

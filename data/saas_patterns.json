@@ -44,6 +44,14 @@
       "webform_url": "https://support.google.com/legal/troubleshooter/1114905"
     },
     {
+      "id": "google_usercontent",
+      "operator": "Google Drive / User Content",
+      "kind": "storage",
+      "host_suffixes": ["googleusercontent.com"],
+      "abuse_email": "abuse@google.com",
+      "webform_url": "https://support.google.com/legal/troubleshooter/1114905"
+    },
+    {
       "id": "firebase_hosting",
       "operator": "Google Firebase",
       "kind": "hosting",

@@ -338,12 +338,16 @@ bool whodisHasAuthoritativeOperatorRole(
         return false;
     }
     const std::string contact_reg = registrableOf(contact_domain, psl);
+    if (contact_reg.empty()) {
+        return false;
+    }
     for (const auto& ent : whodis.entities) {
         bool has_auth_role = false;
         for (const auto& r : ent.roles) {
             const std::string rl = core::toLowerAscii(r);
             if (rl == "registrar" || rl == "rir" || rl == "registry") {
                 has_auth_role = true;
+                break;
             }
         }
         if (!has_auth_role) {
@@ -564,10 +568,15 @@ const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperator(
     const std::string email_dom = extractEmailDomain(email_low);
     const std::string dom_low = normalizeDomain(domain);
 
-    for (const auto& op : verified_operators_) {
-        if (!email_low.empty() && !op.abuse_email.empty() && email_low == op.abuse_email) {
-            return &op;
+    if (!email_low.empty()) {
+        for (const auto& op : verified_operators_) {
+            if (!op.abuse_email.empty() && email_low == op.abuse_email) {
+                return &op;
+            }
         }
+    }
+
+    for (const auto& op : verified_operators_) {
         if (!email_dom.empty()) {
             for (const auto& od : op.domains) {
                 if (domainMatchesSuffix(email_dom, od)) {
@@ -817,11 +826,11 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             (void)tryAcceptEmailCandidate(candidate.user_override_contact, "user_override");
         }
         if (resolved_contact.empty() && candidate.whodis.has_value() && candidate.whodis->ok) {
-            // Prefer explicit entities with role == "abuse"
+            // Prefer explicit entities with an abuse role
             for (const auto& ent : candidate.whodis->entities) {
                 bool is_abuse_role = false;
                 for (const auto& r : ent.roles) {
-                    if (core::toLowerAscii(r) == "abuse") {
+                    if (core::toLowerAscii(r).find("abuse") != std::string::npos) {
                         is_abuse_role = true;
                         break;
                     }
@@ -1082,8 +1091,9 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             }
         }
 
-        // Exempt verified ESP/ISP/SaaS/Registrar entities from self-cluster blocking!
-        // (For RDAP registrar role, still ensure contact isn't on the spammer's own unverified domain)
+        // Exempt verified ESP/ISP/SaaS/Registrar entities and authoritative RDAP
+        // registrar/RIR/registry entities from self-cluster blocking
+        // (for RDAP entities, still ensure contact isn't on the spammer's own unverified domain).
         const bool is_verified_exempt =
             (verified_op != nullptr) || (rdap_auth_role && !contact_on_spammer_domain);
 

@@ -644,6 +644,109 @@ void testReceivedChainAndCalibration(const spamkiller::core::PslLookup& psl) {
         CHECK(containsStr(chain_list.forwarder_markers, "list-id"));
         CHECK(containsStr(chain_list.forwarder_markers, "resent-from"));
         CHECK(containsStr(chain_list.forwarder_markers, "srs1"));
+
+        // Self-originated bulk spam List-ID matching From: domain MUST NOT trigger forwarder hold,
+        // while third-party List-Id (even if Return-Path matches the list domain) STILL triggers hold!
+        const std::string self_list_raw =
+            "Received: from mails.spammer.example ([198.51.100.61]) by mx1.mycorp.example with ESMTPS id SL1; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-ID: <campaign-15.list-15.mails.spammer.example>\r\n"
+            "Return-Path: <bounce@mails.spammer.example>\r\n"
+            "From: support@mails.spammer.example\r\n"
+            "Subject: Bulk promo\r\n\r\nhi\r\n";
+        const auto self_msg_psl = parseEmail(self_list_raw, &psl);
+        const auto self_msg_nopsl = parseEmail(self_list_raw, nullptr);
+        CHECK(!self_msg_psl.has_forwarder_markers);
+        CHECK(!self_msg_nopsl.has_forwarder_markers);
+        const auto self_chain = walkReceivedChain(
+            self_msg_psl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(!self_chain.forwarder_detected);
+        CHECK(!containsStr(self_chain.anomalies, "FORWARDER_DETECTED_HOLD"));
+        CHECK(!containsStr(self_chain.forwarder_markers, "list-id"));
+        const auto self_inferred = inferInboundBoundaryWhenUncalibrated(self_msg_psl);
+        CHECK(!self_inferred.forwarder_detected);
+        CHECK(!containsStr(self_inferred.anomalies, "FORWARDER_DETECTED_HOLD"));
+
+        const std::string third_party_list_raw =
+            "Received: from lists.org ([198.51.100.52]) by mx1.mycorp.example with ESMTPS id TL1; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-Id: \"Announcements\" <announce.lists.org>\r\n"
+            "Return-Path: <announce-bounces@lists.org>\r\n"
+            "From: sender@evil.example\r\n"
+            "Subject: Third-party list\r\n\r\nhi\r\n";
+        const auto tp_msg_psl = parseEmail(third_party_list_raw, &psl);
+        const auto tp_msg_nopsl = parseEmail(third_party_list_raw, nullptr);
+        CHECK(tp_msg_psl.has_forwarder_markers);
+        CHECK(tp_msg_nopsl.has_forwarder_markers);
+        const auto tp_chain = walkReceivedChain(
+            tp_msg_psl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(tp_chain.forwarder_detected);
+        CHECK(containsStr(tp_chain.forwarder_markers, "list-id"));
+        CHECK(containsStr(tp_chain.anomalies, "FORWARDER_DETECTED_HOLD"));
+        const auto tp_inferred = inferInboundBoundaryWhenUncalibrated(tp_msg_psl);
+        CHECK(tp_inferred.forwarder_detected);
+        CHECK(containsStr(tp_inferred.forwarder_markers, "list-id"));
+        CHECK(containsStr(tp_inferred.anomalies, "FORWARDER_DETECTED_HOLD"));
+
+        // Multi-label ccTLD and unlisted/private public suffix third-party List-Id MUST fail closed
+        // both with and without PSL (never falsely align across distinct registrable domains!)
+        const std::string cctld_list_raw =
+            "Received: from lists.co.uk ([198.51.100.53]) by mx1.mycorp.example with ESMTPS id TL2; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-Id: <announce.lists.co.uk>\r\n"
+            "From: sender@evil.co.uk\r\n"
+            "Subject: ccTLD list\r\n\r\nhi\r\n";
+        CHECK(parseEmail(cctld_list_raw, &psl).has_forwarder_markers);
+        CHECK(parseEmail(cctld_list_raw, nullptr).has_forwarder_markers);
+        const auto cctld_chain = walkReceivedChain(
+            parseEmail(cctld_list_raw, nullptr), {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(cctld_chain.forwarder_detected);
+        CHECK(containsStr(cctld_chain.forwarder_markers, "list-id"));
+
+        const std::string asn_au_list_raw =
+            "Received: from listop.asn.au ([198.51.100.54]) by mx1.mycorp.example with ESMTPS id TL3; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-Id: <announce.listop.asn.au>\r\n"
+            "From: sender@spammer.asn.au\r\n"
+            "Subject: asn.au list\r\n\r\nhi\r\n";
+        const auto asn_au_psl = parseEmail(asn_au_list_raw, &psl);
+        const auto asn_au_nopsl = parseEmail(asn_au_list_raw, nullptr);
+        CHECK(asn_au_psl.has_forwarder_markers);
+        CHECK(asn_au_nopsl.has_forwarder_markers);
+        const auto asn_au_chain_psl = walkReceivedChain(
+            asn_au_psl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(asn_au_chain_psl.forwarder_detected);
+        CHECK(containsStr(asn_au_chain_psl.forwarder_markers, "list-id"));
+        CHECK(containsStr(asn_au_chain_psl.anomalies, "FORWARDER_DETECTED_HOLD"));
+        const auto asn_au_chain_nopsl = walkReceivedChain(
+            asn_au_nopsl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(asn_au_chain_nopsl.forwarder_detected);
+        CHECK(containsStr(asn_au_chain_nopsl.forwarder_markers, "list-id"));
+        CHECK(containsStr(asn_au_chain_nopsl.anomalies, "FORWARDER_DETECTED_HOLD"));
+        const auto asn_au_inferred = inferInboundBoundaryWhenUncalibrated(asn_au_nopsl);
+        CHECK(asn_au_inferred.forwarder_detected);
+        CHECK(containsStr(asn_au_inferred.forwarder_markers, "list-id"));
+        CHECK(containsStr(asn_au_inferred.anomalies, "FORWARDER_DETECTED_HOLD"));
+
+        const std::string github_io_list_raw =
+            "Received: from foo.github.io ([198.51.100.55]) by mx1.mycorp.example with ESMTPS id TL4; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-Id: <list.foo.github.io>\r\n"
+            "From: sender@bar.github.io\r\n"
+            "Subject: github.io list\r\n\r\nhi\r\n";
+        const auto gh_psl = parseEmail(github_io_list_raw, &psl);
+        const auto gh_nopsl = parseEmail(github_io_list_raw, nullptr);
+        CHECK(gh_psl.has_forwarder_markers);
+        CHECK(gh_nopsl.has_forwarder_markers);
+        const auto gh_chain_psl = walkReceivedChain(
+            gh_psl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(gh_chain_psl.forwarder_detected);
+        CHECK(containsStr(gh_chain_psl.forwarder_markers, "list-id"));
+        CHECK(containsStr(gh_chain_psl.anomalies, "FORWARDER_DETECTED_HOLD"));
+        const auto gh_chain_nopsl = walkReceivedChain(
+            gh_nopsl, {makeDirectIngress("Corp", {"mycorp.example"})});
+        CHECK(gh_chain_nopsl.forwarder_detected);
+        CHECK(containsStr(gh_chain_nopsl.forwarder_markers, "list-id"));
+        CHECK(containsStr(gh_chain_nopsl.anomalies, "FORWARDER_DETECTED_HOLD"));
+        const auto gh_inferred = inferInboundBoundaryWhenUncalibrated(gh_nopsl);
+        CHECK(gh_inferred.forwarder_detected);
+        CHECK(containsStr(gh_inferred.forwarder_markers, "list-id"));
+        CHECK(containsStr(gh_inferred.anomalies, "FORWARDER_DETECTED_HOLD"));
         ++g_cases_passed;
     }
 
@@ -1962,6 +2065,282 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         CHECK(out_unlocked.targets[0].eligible);
         CHECK(out_unlocked.targets[0].auto_send_allowed);
         CHECK(out_unlocked.targets[0].record.decision_state == DecisionState::Approved);
+        ++g_cases_passed;
+    }
+
+    // Case 49: Self-originated List-ID passes Gate 3, third-party List-Id still held as FORWARDER_DETECTED_HOLD
+    {
+        const std::string self_list_eml =
+            "Received: from mails.spammer.example ([198.51.100.61]) by mx1.mycorp.example with ESMTPS id SL49; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-ID: <campaign-15.list-15.mails.spammer.example>\r\n"
+            "Return-Path: <bounce@mails.spammer.example>\r\n"
+            "From: support@mails.spammer.example\r\n"
+            "Subject: Self list spam\r\n\r\nbody\r\n";
+        const auto self_msg = parseEmail(self_list_eml, &psl);
+        const auto self_chain = walkReceivedChain(
+            self_msg, {makeDirectIngress("MyCorp", {"mycorp.example"}, {}, {"mx1.mycorp.example"})});
+        auto self_in = makeBaselineInput(self_msg, self_chain);
+        auto self_cand = makeValidCandidate();
+        self_cand.resource_value = "198.51.100.61";
+        self_cand.operator_name = "OVH Hosting";
+        self_cand.resource_asn = 16276;
+        self_cand.fallback_contact = "abuse@ovh.ca";
+        const auto self_res = engine.evaluateCandidate(self_in, self_cand);
+        CHECK(self_res.eligible);
+        CHECK(!containsStr(self_res.why_held, "FORWARDER_DETECTED_HOLD"));
+
+        const std::string tp_list_eml =
+            "Received: from lists.org ([198.51.100.62]) by mx1.mycorp.example with ESMTPS id TL49; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+            "List-Id: <announce.lists.org>\r\n"
+            "Return-Path: <announce-bounces@lists.org>\r\n"
+            "From: sender@evil.example\r\n"
+            "Subject: Third-party list spam\r\n\r\nbody\r\n";
+        const auto tp_msg = parseEmail(tp_list_eml, &psl);
+        const auto tp_chain = walkReceivedChain(
+            tp_msg, {makeDirectIngress("MyCorp", {"mycorp.example"}, {}, {"mx1.mycorp.example"})});
+        auto tp_in = makeBaselineInput(tp_msg, tp_chain);
+        auto tp_cand = makeValidCandidate();
+        tp_cand.resource_value = "198.51.100.62";
+        const auto tp_res = engine.evaluateCandidate(tp_in, tp_cand);
+        CHECK(!tp_res.eligible);
+        CHECK(containsStr(tp_res.why_held, "FORWARDER_DETECTED_HOLD"));
+
+        // Unlisted / private public suffix third-party List-Id (asn.au and github.io) strictly held
+        for (const std::string& suffix_eml : {
+                 std::string(
+                     "Received: from listop.asn.au ([198.51.100.63]) by mx1.mycorp.example with ESMTPS id TL49A; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+                     "List-Id: <announce.listop.asn.au>\r\n"
+                     "From: sender@spammer.asn.au\r\n"
+                     "Subject: asn.au list\r\n\r\nbody\r\n"),
+                 std::string(
+                     "Received: from foo.github.io ([198.51.100.63]) by mx1.mycorp.example with ESMTPS id TL49B; Fri, 18 Dec 2026 18:00:00 +0000\r\n"
+                     "List-Id: <list.foo.github.io>\r\n"
+                     "From: sender@bar.github.io\r\n"
+                     "Subject: github.io list\r\n\r\nbody\r\n"),
+             }) {
+            const auto suf_msg = parseEmail(suffix_eml, nullptr);
+            const auto suf_chain = walkReceivedChain(
+                suf_msg, {makeDirectIngress("MyCorp", {"mycorp.example"}, {}, {"mx1.mycorp.example"})});
+            auto suf_in = makeBaselineInput(suf_msg, suf_chain);
+            auto suf_cand = makeValidCandidate();
+            suf_cand.resource_value = "198.51.100.63";
+            const auto suf_res = engine.evaluateCandidate(suf_in, suf_cand);
+            CHECK(!suf_res.eligible);
+            CHECK(containsStr(suf_res.why_held, "FORWARDER_DETECTED_HOLD"));
+        }
+        ++g_cases_passed;
+    }
+
+    // Case 50: Every curated SaaS/shortener pattern in data/saas_patterns.json (including abuse@tinyurl.com)
+    // and authoritative RDAP IP/registrar abuse entities pass Gate 6 without LISTWASH_SELF_HOSTED_HOLD,
+    // while genuine self-hosted spammer desks on spammer domain or injection /24 remain strictly held.
+    {
+        auto in = makeBaselineInput(base_msg, base_chain);
+
+        const auto saas_path = spamkiller::core::resolveAssetPath("saas_patterns.json");
+        CHECK(saas_path.has_value());
+        std::size_t checked_patterns = 0;
+        bool checked_tinyurl = false;
+        if (saas_path.has_value()) {
+            const auto parsed = nuski::core::JsonValue::parse(readWholeFile(*saas_path));
+            CHECK(parsed.has_value());
+            const auto* root = parsed.has_value() ? parsed->getIf<nuski::core::JsonValue::Object>() : nullptr;
+            const auto* patterns = (root != nullptr && root->count("patterns") > 0U)
+                ? root->at("patterns").getIf<nuski::core::JsonValue::Array>()
+                : nullptr;
+            CHECK(patterns != nullptr && !patterns->empty());
+            if (patterns != nullptr) {
+                for (const auto& entry : *patterns) {
+                    const auto* obj = entry.getIf<nuski::core::JsonValue::Object>();
+                    if (obj == nullptr) {
+                        continue;
+                    }
+                    const auto getStr = [&](const std::string& k) -> std::string {
+                        const auto it = obj->find(k);
+                        if (it != obj->end()) {
+                            if (const auto* s = it->second.getIf<std::string>()) {
+                                return *s;
+                            }
+                        }
+                        return {};
+                    };
+                    const auto getFirstHost = [&](const std::string& k) -> std::string {
+                        const auto it = obj->find(k);
+                        if (it != obj->end()) {
+                            if (const auto* arr = it->second.getIf<nuski::core::JsonValue::Array>()) {
+                                for (const auto& el : *arr) {
+                                    if (const auto* s = el.getIf<std::string>(); s != nullptr && !s->empty()) {
+                                        return *s;
+                                    }
+                                }
+                            }
+                        }
+                        return {};
+                    };
+
+                    const std::string id = getStr("id");
+                    const std::string op = getStr("operator");
+                    const std::string kind = getStr("kind");
+                    const std::string abuse_email = getStr("abuse_email");
+                    std::string host = getFirstHost("host_exact");
+                    if (host.empty()) {
+                        host = getFirstHost("host_suffixes");
+                    }
+                    if (host.empty() || abuse_email.empty()) {
+                        continue;
+                    }
+
+                    CandidateTargetInput c;
+                    c.role = (kind == "shortener") ? TargetRole::UrlShortener : TargetRole::SaasBackend;
+                    c.attribution_source = AttributionSource::SaasResource;
+                    c.resource_value = "https://" + host + "/campaign-lure";
+                    c.operator_name = op;
+                    c.fallback_contact = abuse_email;
+                    c.contact_mx.checked = true;
+                    c.contact_mx.status = DnsStatus::Ok;
+                    c.contact_mx.mx_hosts = {"mx." + host};
+                    c.contact_mx.mx_ips = {"198.51.100.90"};
+
+                    const auto res = engine.evaluateCandidate(in, c);
+                    CHECK(res.eligible);
+                    CHECK(!containsStr(res.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+                    CHECK((res.record.eligibility_flags & EligibilityFlags::kFlagVerifiedOperatorExempt) != 0ULL);
+                    if (id == "tinyurl") {
+                        CHECK(res.record.abuse_contact == "abuse@tinyurl.com");
+                        checked_tinyurl = true;
+                    }
+                    ++checked_patterns;
+                }
+            }
+        }
+        CHECK(checked_patterns >= 30U);
+        CHECK(checked_tinyurl);
+
+        // Curated hosting/registrar operators added to abuse_routing.json resolve cleanly by org name and exact contact
+        CHECK(engine.findVerifiedOperatorByOrgName("OVH Hosting, Inc.") != nullptr);
+        CHECK(engine.findVerifiedOperatorByOrgName("InMotion Hosting, Inc.") != nullptr);
+        CHECK(engine.findVerifiedOperator("abuse@spaceship.com", "spaceship.com", 0U) != nullptr);
+        CHECK(engine.findVerifiedOperator("abuse@inmotionhosting.com", "inmotionhosting.com", 0U) != nullptr);
+        const auto* ovh_ca_op = engine.findVerifiedOperator("abuse@ovh.ca", "ovh.ca", 16276U);
+        CHECK(ovh_ca_op != nullptr);
+        if (ovh_ca_op != nullptr) {
+            CHECK(ovh_ca_op->name == "OVH Hosting");
+            CHECK(ovh_ca_op->abuse_email == "abuse@ovh.ca");
+        }
+        const auto* ovh_net_op = engine.findVerifiedOperator("abuse@ovh.net", "ovh.net", 16276U);
+        CHECK(ovh_net_op != nullptr);
+        if (ovh_net_op != nullptr) {
+            CHECK(ovh_net_op->name == "OVHcloud");
+            CHECK(ovh_net_op->abuse_email == "abuse@ovh.net");
+        }
+
+        // Unlisted regional ISP RDAP abuse entity on a distinct domain with MX OUTSIDE the injection /24
+        // passes Gate 6 cleanly without LISTWASH_SELF_HOSTED_HOLD.
+        {
+            auto ip_cand = makeValidCandidate();
+            ip_cand.resource_asn = 64599;
+            ip_cand.operator_name = "Regional ISP Telecom";
+            ip_cand.fallback_contact.clear();
+            WhodisResult wr;
+            wr.ok = true;
+            wr.rir = "arin";
+            wr.cidr = "185.220.101.0/24";
+            wr.org_name = "Regional ISP Telecom";
+            WhodisEntity org_ent;
+            org_ent.handle = "REGISP-1";
+            org_ent.name = "Regional ISP Telecom";
+            org_ent.roles = {"registrant"};
+            WhodisEntity abuse_ent;
+            abuse_ent.handle = "ABUSE-REGISP";
+            abuse_ent.name = "Regional ISP Abuse Desk";
+            abuse_ent.roles = {"abuse"};
+            abuse_ent.emails = {"abuse@regional-isp.example"};
+            wr.entities = {org_ent, abuse_ent};
+            wr.abuse_emails = {"abuse@regional-isp.example"};
+            ip_cand.whodis = wr;
+            ip_cand.contact_mx.mx_ips = {"198.51.100.250"};
+            const auto res = engine.evaluateCandidate(in, ip_cand);
+            CHECK(res.eligible);
+            CHECK(res.record.abuse_contact == "abuse@regional-isp.example");
+            CHECK(!containsStr(res.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+            CHECK((res.record.eligibility_flags & EligibilityFlags::kGate6_AntiListwash) != 0ULL);
+        }
+
+        // Bulletproof spammer RDAP abuse/network/noc/sponsor entity on a distinct domain whose MX sits
+        // IN the injection /24 MUST be strictly held as LISTWASH_SELF_HOSTED_HOLD!
+        for (const char* bp_role : {"abuse", "network", "noc", "sponsor"}) {
+            auto bp_cand = makeValidCandidate();
+            bp_cand.resource_asn = 64597;
+            bp_cand.operator_name = "Bulletproof Net";
+            bp_cand.fallback_contact.clear();
+            WhodisResult wr;
+            wr.ok = true;
+            wr.rir = "ripe";
+            wr.cidr = "185.220.101.0/24";
+            wr.org_name = "Bulletproof Net";
+            WhodisEntity abuse_ent;
+            abuse_ent.handle = "BP-DESK";
+            abuse_ent.name = "Bulletproof Abuse Desk";
+            abuse_ent.roles = {bp_role};
+            abuse_ent.emails = {"abuse@bulletproof-desk.example"};
+            wr.entities = {abuse_ent};
+            wr.abuse_emails = {"abuse@bulletproof-desk.example"};
+            bp_cand.whodis = wr;
+            bp_cand.contact_mx.mx_ips = {"185.220.101.2"};
+            const auto res = engine.evaluateCandidate(in, bp_cand);
+            CHECK(!res.eligible);
+            CHECK(res.record.abuse_contact == "abuse@bulletproof-desk.example");
+            CHECK(containsStr(res.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+            CHECK((res.record.eligibility_flags & EligibilityFlags::kFlagVerifiedOperatorExempt) == 0ULL);
+        }
+
+        // Verified operators (e.g. OVH Hosting) remain exempted via verified_op != nullptr
+        {
+            auto ovh_cand = makeValidCandidate();
+            ovh_cand.resource_asn = 16276;
+            ovh_cand.operator_name = "OVH Hosting";
+            ovh_cand.fallback_contact.clear();
+            WhodisResult wr;
+            wr.ok = true;
+            wr.rir = "arin";
+            wr.asn = 16276;
+            wr.org_name = "OVH Hosting, Inc.";
+            WhodisEntity abuse_ent;
+            abuse_ent.handle = "ABUSE-OVH";
+            abuse_ent.name = "OVH Abuse";
+            abuse_ent.roles = {"abuse"};
+            abuse_ent.emails = {"abuse@ovh.ca"};
+            wr.entities = {abuse_ent};
+            wr.abuse_emails = {"abuse@ovh.ca"};
+            ovh_cand.whodis = wr;
+            ovh_cand.contact_mx.mx_ips = {"185.220.101.2"};
+            const auto res = engine.evaluateCandidate(in, ovh_cand);
+            CHECK(res.eligible);
+            CHECK(res.record.abuse_contact == "abuse@ovh.ca");
+            CHECK(!containsStr(res.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+            CHECK((res.record.eligibility_flags & EligibilityFlags::kFlagVerifiedOperatorExempt) != 0ULL);
+        }
+
+        // Self-hosted spammer abuse desk on the spammer's own unverified domain ("snowshoe.xyz")
+        // MUST STILL be held as LISTWASH_SELF_HOSTED_HOLD even if RDAP echoes it!
+        {
+            auto spam_rdap = makeValidCandidate();
+            spam_rdap.resource_asn = 64598;
+            spam_rdap.fallback_contact.clear();
+            WhodisResult wr;
+            wr.ok = true;
+            wr.rir = "arin";
+            WhodisEntity abuse_ent;
+            abuse_ent.roles = {"abuse"};
+            abuse_ent.emails = {"abuse@snowshoe.xyz"};
+            wr.entities = {abuse_ent};
+            wr.abuse_emails = {"abuse@snowshoe.xyz"};
+            spam_rdap.whodis = wr;
+            spam_rdap.contact_mx.mx_ips = {"198.51.100.250"};
+            const auto res = engine.evaluateCandidate(in, spam_rdap);
+            CHECK(!res.eligible);
+            CHECK(containsStr(res.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+        }
         ++g_cases_passed;
     }
 }

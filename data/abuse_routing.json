@@ -14,7 +14,7 @@
       "name": "Amazon Web Services",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@amazonaws.com",
-      "domains": ["amazonaws.com", "amazonses.com", "aws.amazon.com"],
+      "domains": ["amazonaws.com", "amazonses.com", "aws.amazon.com", "cloudfront.net"],
       "asns": [16509, 14618],
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
       "prefers_arf": true
@@ -23,7 +23,7 @@
       "name": "Google LLC",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@google.com",
-      "domains": ["google.com", "googleapis.com", "gmail.com", "googlemail.com"],
+      "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com"],
       "asns": [15169, 396982],
       "webform_url": "https://support.google.com/mail/contact/abuse",
       "prefers_arf": true
@@ -32,7 +32,7 @@
       "name": "Microsoft Corporation",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@messaging.microsoft.com",
-      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "office.com"],
+      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net"],
       "asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "prefers_arf": true
@@ -41,7 +41,7 @@
       "name": "Cloudflare",
       "role": "cdn_dns_registrar",
       "abuse_email": "abuse@cloudflare.com",
-      "domains": ["cloudflare.com", "cloudflare.net", "pages.dev", "workers.dev"],
+      "domains": ["cloudflare.com", "cloudflare.net", "pages.dev", "workers.dev", "r2.dev"],
       "asns": [13335, 209242],
       "webform_url": "https://abuse.cloudflare.com/",
       "prefers_arf": false
@@ -92,6 +92,24 @@
       "prefers_arf": true
     },
     {
+      "name": "OVH Hosting",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@ovh.ca",
+      "domains": ["ovh.ca", "ovh.net", "ovh.com"],
+      "asns": [16276],
+      "webform_url": "https://www.ovhcloud.com/en/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "InMotion Hosting",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@inmotionhosting.com",
+      "domains": ["inmotionhosting.com", "servconfig.com"],
+      "asns": [54641],
+      "webform_url": "https://www.inmotionhosting.com/support/edu/cpanel/report-abuse/",
+      "prefers_arf": true
+    },
+    {
       "name": "GoDaddy",
       "role": "registrar_isp",
       "abuse_email": "abuse@godaddy.com",
@@ -128,6 +146,132 @@
       "prefers_arf": true
     },
     {
+      "name": "Spaceship",
+      "role": "registrar",
+      "abuse_email": "abuse@spaceship.com",
+      "domains": ["spaceship.com"],
+      "asns": [],
+      "webform_url": "https://www.spaceship.com/legal/abuse-reporting/",
+      "prefers_arf": true
+    },
+    {
+      "name": "TinyURL",
+      "role": "shortener",
+      "abuse_email": "abuse@tinyurl.com",
+      "domains": ["tinyurl.com"],
+      "asns": [],
+      "webform_url": "https://tinyurl.com/app/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Bitly",
+      "role": "shortener",
+      "abuse_email": "abuse@bitly.com",
+      "domains": ["bitly.com", "bit.ly", "j.mp"],
+      "asns": [],
+      "webform_url": "https://bitly.com/pages/trust/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Rebrandly",
+      "role": "shortener",
+      "abuse_email": "abuse@rebrandly.com",
+      "domains": ["rebrandly.com", "rebrand.ly", "rb.gy"],
+      "asns": [],
+      "webform_url": "https://www.rebrandly.com/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Cutt.ly",
+      "role": "shortener",
+      "abuse_email": "abuse@cutt.ly",
+      "domains": ["cutt.ly"],
+      "asns": [],
+      "webform_url": "https://cutt.ly/report",
+      "prefers_arf": true
+    },
+    {
+      "name": "Typeform",
+      "role": "saas",
+      "abuse_email": "abuse@typeform.com",
+      "domains": ["typeform.com"],
+      "asns": [],
+      "webform_url": "https://www.typeform.com/help/a/report-abuse-360029577951/",
+      "prefers_arf": true
+    },
+    {
+      "name": "JotForm",
+      "role": "saas",
+      "abuse_email": "abuse@jotform.com",
+      "domains": ["jotform.com", "jotform.us", "jotform.me"],
+      "asns": [],
+      "webform_url": "https://www.jotform.com/report-abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Netlify",
+      "role": "saas",
+      "abuse_email": "fraud@netlify.com",
+      "domains": ["netlify.com", "netlify.app"],
+      "asns": [],
+      "webform_url": "https://www.netlify.com/trust-center/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Vercel",
+      "role": "saas",
+      "abuse_email": "abuse@vercel.com",
+      "domains": ["vercel.com", "vercel.app"],
+      "asns": [],
+      "webform_url": "https://vercel.com/abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "GitHub",
+      "role": "saas",
+      "abuse_email": "abuse@github.com",
+      "domains": ["github.com", "github.io"],
+      "asns": [],
+      "webform_url": "https://support.github.com/contact/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "GitLab",
+      "role": "saas",
+      "abuse_email": "abuse@gitlab.com",
+      "domains": ["gitlab.com", "gitlab.io"],
+      "asns": [],
+      "webform_url": "https://about.gitlab.com/support/general-policies/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Dropbox",
+      "role": "saas",
+      "abuse_email": "abuse@dropbox.com",
+      "domains": ["dropbox.com", "dropboxusercontent.com"],
+      "asns": [],
+      "webform_url": "https://www.dropbox.com/report_abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Canva",
+      "role": "saas",
+      "abuse_email": "abuse@canva.com",
+      "domains": ["canva.com", "canva.site"],
+      "asns": [],
+      "webform_url": "https://www.canva.com/help/report-content/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Notion",
+      "role": "saas",
+      "abuse_email": "abuse@makenotion.com",
+      "domains": ["makenotion.com", "notion.so", "notion.site"],
+      "asns": [],
+      "webform_url": "https://www.notion.so/help",
+      "prefers_arf": true
+    },
+    {
       "name": "Calendly",
       "role": "saas",
       "abuse_email": "abuse@calendly.com",
@@ -137,10 +281,37 @@
       "prefers_arf": true
     },
     {
+      "name": "Cal.com",
+      "role": "saas",
+      "abuse_email": "abuse@cal.com",
+      "domains": ["cal.com"],
+      "asns": [],
+      "webform_url": "https://cal.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Airtable",
+      "role": "saas",
+      "abuse_email": "abuse@airtable.com",
+      "domains": ["airtable.com"],
+      "asns": [],
+      "webform_url": "https://www.airtable.com/company/trust",
+      "prefers_arf": true
+    },
+    {
+      "name": "Tally",
+      "role": "saas",
+      "abuse_email": "abuse@tally.so",
+      "domains": ["tally.so"],
+      "asns": [],
+      "webform_url": "https://tally.so/help/report-abuse",
+      "prefers_arf": true
+    },
+    {
       "name": "Telegram",
       "role": "saas",
       "abuse_email": "abuse@telegram.org",
-      "domains": ["telegram.org", "t.me", "telegram.me"],
+      "domains": ["telegram.org", "t.me", "telegram.me", "telegram.dog"],
       "asns": [],
       "webform_url": "https://telegram.org/support",
       "prefers_arf": true

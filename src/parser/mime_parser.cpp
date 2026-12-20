@@ -608,9 +608,8 @@ bool containsCaseInsensitive(std::string_view haystack, std::string_view needle_
     return lower.find(needle_lower) != std::string::npos;
 }
 
-bool isForwarderHeader(const core::HeaderSpan& h) noexcept {
+bool isUnconditionalForwarderHeader(const core::HeaderSpan& h) {
     if (h.name_lower == "x-forwarded-to" ||
-        h.name_lower == "list-id" ||
         h.name_lower.rfind("resent-", 0) == 0U) {
         return true;
     }
@@ -626,6 +625,115 @@ bool isForwarderHeader(const core::HeaderSpan& h) noexcept {
         }
     }
     return false;
+}
+
+std::string extractListIdHost(std::string_view value) {
+    value = trimAscii(value);
+    if (value.empty()) {
+        return {};
+    }
+    bool in_quote = false;
+    std::size_t lt = std::string_view::npos;
+    std::string_view candidate;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (in_quote) {
+            if (c == '\\' && i + 1U < value.size()) {
+                ++i;
+            } else if (c == '"') {
+                in_quote = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_quote = true;
+        } else if (c == '<') {
+            lt = i;
+        } else if (c == '>' && lt != std::string_view::npos) {
+            candidate = trimAscii(value.substr(lt + 1U, i - (lt + 1U)));
+            break;
+        }
+    }
+    if (candidate.empty()) {
+        std::size_t pos = value.size();
+        while (pos > 0U) {
+            while (pos > 0U && isAsciiSpace(static_cast<unsigned char>(value[pos - 1U]))) {
+                --pos;
+            }
+            const std::size_t end = pos;
+            while (pos > 0U && !isAsciiSpace(static_cast<unsigned char>(value[pos - 1U]))) {
+                --pos;
+            }
+            const std::string_view tok = value.substr(pos, end - pos);
+            if (tok.find('.') != std::string_view::npos) {
+                candidate = tok;
+                break;
+            }
+        }
+    }
+    if (candidate.empty()) {
+        return {};
+    }
+    if (const std::size_t at = candidate.rfind('@'); at != std::string_view::npos) {
+        candidate = trimAscii(candidate.substr(at + 1U));
+    }
+    while (!candidate.empty() && (candidate.front() == '.' || candidate.front() == '<')) {
+        candidate.remove_prefix(1);
+    }
+    while (!candidate.empty() && (candidate.back() == '.' || candidate.back() == '>')) {
+        candidate.remove_suffix(1);
+    }
+    if (candidate.find('.') == std::string_view::npos) {
+        return {};
+    }
+    for (unsigned char c : candidate) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_')) {
+            return {};
+        }
+    }
+    return core::toLowerAscii(candidate);
+}
+
+bool isExactOrSubdomainOf(std::string_view host_lower, std::string_view domain_lower) noexcept {
+    if (host_lower.empty() || domain_lower.empty()) {
+        return false;
+    }
+    if (host_lower == domain_lower) {
+        return true;
+    }
+    if (host_lower.size() > domain_lower.size()) {
+        const std::size_t diff = host_lower.size() - domain_lower.size();
+        return host_lower[diff - 1U] == '.' && host_lower.substr(diff) == domain_lower;
+    }
+    return false;
+}
+
+bool isSelfOriginatedListId(
+    std::string_view list_id_value,
+    std::string_view from_domain,
+    bool has_duplicate_or_multi_from,
+    const core::IPslLookup* psl) {
+    if (has_duplicate_or_multi_from) {
+        return false;
+    }
+    const std::string list_host = extractListIdHost(list_id_value);
+    if (list_host.empty()) {
+        return false;
+    }
+    std::string from_norm = core::toLowerAscii(trimAscii(from_domain));
+    while (!from_norm.empty() && from_norm.back() == '.') {
+        from_norm.pop_back();
+    }
+    if (from_norm.empty() || from_norm.find('.') == std::string::npos) {
+        return false;
+    }
+    if (psl != nullptr) {
+        const std::string list_reg = psl->registrableDomain(list_host, true);
+        const std::string from_reg = psl->registrableDomain(from_norm, true);
+        return !list_reg.empty() && !from_reg.empty() && list_reg == from_reg;
+    }
+    return isExactOrSubdomainOf(list_host, from_norm);
 }
 
 // Civil date to UTC days since 1970-01-01 (Howard Hinnant algorithm)
@@ -1408,7 +1516,7 @@ core::ParsedMessage MimeParser::parse(
     std::vector<std::string> list_unsubscribe_values;
 
     for (const auto& h : msg.headers) {
-        if (isForwarderHeader(h)) {
+        if (isUnconditionalForwarderHeader(h)) {
             msg.has_forwarder_markers = true;
         }
 
@@ -1462,6 +1570,20 @@ core::ParsedMessage MimeParser::parse(
     if (from_header_count > 1U) {
         msg.has_duplicate_or_multi_from = true;
         pushWarningUnique(msg.parser_warnings, "duplicate_from_header");
+    }
+
+    if (!msg.has_forwarder_markers) {
+        for (const auto& h : msg.headers) {
+            if (h.name_lower == "list-id" &&
+                !isSelfOriginatedListId(
+                    h.value_utf8,
+                    msg.from_domain,
+                    msg.has_duplicate_or_multi_from,
+                    options.psl)) {
+                msg.has_forwarder_markers = true;
+                break;
+            }
+        }
     }
 
     // 4. Per-message std::pmr::monotonic_buffer_resource arena for recursive MIME extraction
