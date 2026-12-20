@@ -370,6 +370,25 @@ std::string domainFromAddress(std::string_view addr) {
     return dom;
 }
 
+std::string normalizeRecipientDomain(std::string_view raw_dom) {
+    if (raw_dom.empty()) {
+        return {};
+    }
+    const auto canon = core::canonicalizeDomain(raw_dom);
+    if (canon.valid && !canon.ascii_domain.empty()) {
+        return canon.ascii_domain;
+    }
+    return {};
+}
+
+std::string extractFirstMailboxDomain(std::string_view header_val) {
+    const auto mailboxes = splitMailboxList(header_val);
+    if (mailboxes.empty()) {
+        return {};
+    }
+    return normalizeRecipientDomain(domainFromAddress(extractAddrSpec(mailboxes.front())));
+}
+
 struct HeaderParam {
     std::string name_lower;
     std::string value;
@@ -753,10 +772,14 @@ struct MimeWalkContext {
     const UrlExtractor& url_extractor;
     UrlExtractOptions url_opts;
     UrlExtractOutput url_out;
+    UrlExtractOutput embedded_url_out;
     core::ParsedMessage& msg;
     std::pmr::monotonic_buffer_resource& arena;
     std::size_t total_decoded_bytes = 0;
+    std::size_t total_smuggling_bytes_used = 0;
     bool decoded_cap_hit = false;
+    bool has_rfc822_or_headers_part = false;
+    bool has_embedded_rfc822 = false;
     std::string plain_text_for_simhash;
     std::string html_for_dom_and_simhash;
 
@@ -800,7 +823,8 @@ struct MimeWalkContext {
         int32_t parent_idx,
         uint32_t depth,
         const std::vector<core::HeaderSpan>* pre_parsed_headers,
-        std::size_t pre_body_offset) {
+        std::size_t pre_body_offset,
+        bool inside_embedded_rfc822 = false) {
         if (depth > limits.max_mime_depth) {
             pushWarningUnique(msg.parser_warnings, "mime_max_depth_exceeded");
             return;
@@ -905,6 +929,14 @@ struct MimeWalkContext {
         const std::string filename = msg.parts[static_cast<std::size_t>(my_idx)].filename_utf8;
         const bool is_attachment = msg.parts[static_cast<std::size_t>(my_idx)].is_attachment;
 
+        if (ct == "message/delivery-status" || ct == "message/global-delivery-status") {
+            msg.is_bounce_ndr = true;
+        }
+        if (ct == "message/rfc822" || ct == "message/global" ||
+            ct == "text/rfc822-headers" || ct == "message/global-headers") {
+            has_rfc822_or_headers_part = true;
+        }
+
         // 1. Multipart container: split on "--" + boundary linearly without copying
         if (ct.rfind("multipart/", 0) == 0U) {
             if (boundary.empty()) {
@@ -991,7 +1023,8 @@ struct MimeWalkContext {
                         my_idx,
                         depth + 1U,
                         nullptr,
-                        0U);
+                        0U,
+                        inside_embedded_rfc822);
                 }
             }
             return;
@@ -1035,6 +1068,7 @@ struct MimeWalkContext {
                 pushWarningUnique(msg.parser_warnings, "mime_max_depth_exceeded");
                 return;
             }
+            has_embedded_rfc822 = true;
             if (cte == "7bit" || cte == "8bit" || cte == "binary" || cte.empty()) {
                 processPart(
                     backing_buf,
@@ -1044,7 +1078,8 @@ struct MimeWalkContext {
                     my_idx,
                     depth + 1U,
                     nullptr,
-                    0U);
+                    0U,
+                    true);
             } else {
                 const std::string_view inner_view(
                     reinterpret_cast<const char*>(decoded_buf.data()), decoded_buf.size());
@@ -1056,10 +1091,13 @@ struct MimeWalkContext {
                     my_idx,
                     depth + 1U,
                     nullptr,
-                    0U);
+                    0U,
+                    true);
             }
             return;
         }
+
+        UrlExtractOutput& active_url_out = inside_embedded_rfc822 ? embedded_url_out : url_out;
 
         // 4. Identify specialized payload types (PDF, ICS, SVG, HTML, text/plain)
         const bool is_pdf =
@@ -1078,7 +1116,7 @@ struct MimeWalkContext {
                 }
                 if (opts.extract_urls) {
                     for (const auto& uri : pdf_res.raw_uris) {
-                        url_extractor.addRawUri(uri, "pdf", url_opts, url_out);
+                        url_extractor.addRawUri(uri, "pdf", url_opts, active_url_out);
                     }
                 }
             }
@@ -1128,31 +1166,33 @@ struct MimeWalkContext {
 
         if (is_ics) {
             if (opts.extract_urls) {
-                url_extractor.extractFromIcs(utf8_text, url_opts, url_out);
+                url_extractor.extractFromIcs(utf8_text, url_opts, active_url_out);
             }
         } else if (is_svg) {
             if (opts.extract_urls) {
-                const bool had_inline = url_out.has_inline_image;
-                url_out.has_inline_image = false;
-                url_extractor.extractFromSvg(utf8_text, url_opts, url_out);
-                if (url_out.has_inline_image) {
+                const bool had_inline = active_url_out.has_inline_image;
+                active_url_out.has_inline_image = false;
+                url_extractor.extractFromSvg(utf8_text, url_opts, active_url_out);
+                if (active_url_out.has_inline_image) {
                     msg.parts[static_cast<std::size_t>(my_idx)].has_inline_image = true;
                 }
-                url_out.has_inline_image = had_inline || url_out.has_inline_image;
+                active_url_out.has_inline_image = had_inline || active_url_out.has_inline_image;
             }
         } else if (is_html) {
             if (opts.extract_urls) {
-                const bool had_inline = url_out.has_inline_image;
-                url_out.has_inline_image = false;
+                const bool had_inline = active_url_out.has_inline_image;
+                active_url_out.has_inline_image = false;
+                active_url_out.smuggling_bytes_used = total_smuggling_bytes_used;
                 url_extractor.extractFromHtml(
                     utf8_text,
                     is_attachment ? "html_attachment" : "text/html",
                     url_opts,
-                    url_out);
-                if (url_out.has_inline_image) {
+                    active_url_out);
+                total_smuggling_bytes_used = active_url_out.smuggling_bytes_used;
+                if (active_url_out.has_inline_image) {
                     msg.parts[static_cast<std::size_t>(my_idx)].has_inline_image = true;
                 }
-                url_out.has_inline_image = had_inline || url_out.has_inline_image;
+                active_url_out.has_inline_image = had_inline || active_url_out.has_inline_image;
             }
             if (opts.compute_hashes && html_for_dom_and_simhash.size() < kMaxDomHtmlCollect) {
                 const std::size_t rem = kMaxDomHtmlCollect - html_for_dom_and_simhash.size();
@@ -1161,7 +1201,7 @@ struct MimeWalkContext {
             }
         } else if (is_plain) {
             if (opts.extract_urls) {
-                url_extractor.extractFromPlainText(utf8_text, "text/plain", url_opts, url_out);
+                url_extractor.extractFromPlainText(utf8_text, "text/plain", url_opts, active_url_out);
             }
             if (opts.compute_hashes && plain_text_for_simhash.size() < kMaxSimHashTextCollect) {
                 const std::size_t rem = kMaxSimHashTextCollect - plain_text_for_simhash.size();
@@ -1514,6 +1554,13 @@ core::ParsedMessage MimeParser::parse(
     std::size_t from_header_count = 0;
     std::size_t received_count = 0;
     std::vector<std::string> list_unsubscribe_values;
+    std::string delivered_to_dom;
+    std::string envelope_to_dom;
+    std::string x_original_to_dom;
+    std::string to_dom;
+    std::size_t to_header_count = 0;
+    bool has_return_path_header = false;
+    bool has_bounce_auto_submitted = false;
 
     for (const auto& h : msg.headers) {
         if (isUnconditionalForwarderHeader(h)) {
@@ -1541,9 +1588,45 @@ core::ParsedMessage MimeParser::parse(
             if (!mailboxes.empty()) {
                 msg.reply_to_domain = domainFromAddress(extractAddrSpec(mailboxes.front()));
             }
-        } else if (h.name_lower == "return-path" && msg.return_path_address.empty()) {
-            msg.return_path_address = extractAddrSpec(h.value_utf8);
-            msg.return_path_domain = domainFromAddress(msg.return_path_address);
+        } else if (h.name_lower == "return-path") {
+            has_return_path_header = true;
+            if (msg.return_path_address.empty()) {
+                msg.return_path_address = extractAddrSpec(h.value_utf8);
+                msg.return_path_domain = domainFromAddress(msg.return_path_address);
+            }
+        } else if (h.name_lower == "delivered-to" && delivered_to_dom.empty()) {
+            delivered_to_dom = extractFirstMailboxDomain(h.value_utf8);
+        } else if (h.name_lower == "envelope-to" && envelope_to_dom.empty()) {
+            envelope_to_dom = extractFirstMailboxDomain(h.value_utf8);
+        } else if (h.name_lower == "x-original-to" && x_original_to_dom.empty()) {
+            x_original_to_dom = extractFirstMailboxDomain(h.value_utf8);
+        } else if (h.name_lower == "to") {
+            ++to_header_count;
+            const auto mailboxes = splitMailboxList(h.value_utf8);
+            if (to_header_count == 1U && mailboxes.size() == 1U) {
+                to_dom = normalizeRecipientDomain(domainFromAddress(extractAddrSpec(mailboxes.front())));
+            } else {
+                to_dom.clear();
+            }
+        } else if (h.name_lower == "content-type") {
+            const std::string_view raw_ct =
+                raw_bytes.substr(h.value_span.offset, h.value_span.length);
+            const auto parsed_ct = parseMediaHeader(raw_ct, h.value_span.offset);
+            if (parsed_ct.primary_lower == "multipart/report") {
+                for (const auto& p : parsed_ct.params) {
+                    if (p.name_lower == "report-type" &&
+                        core::toLowerAscii(trimAscii(p.value)) == "delivery-status") {
+                        msg.is_bounce_ndr = true;
+                        break;
+                    }
+                }
+            }
+        } else if (h.name_lower == "auto-submitted") {
+            const auto parsed_as = parseMediaHeader(h.value_utf8, 0U);
+            if (parsed_as.primary_lower == "auto-replied" ||
+                parsed_as.primary_lower == "auto-generated") {
+                has_bounce_auto_submitted = true;
+            }
         } else if (h.name_lower == "message-id" && msg.message_id.empty()) {
             msg.message_id = std::string(trimAscii(h.value_utf8));
         } else if (h.name_lower == "feedback-id" && msg.feedback_id.empty()) {
@@ -1565,6 +1648,28 @@ core::ParsedMessage MimeParser::parse(
         } else if (h.name_lower == "list-unsubscribe") {
             list_unsubscribe_values.push_back(h.value_utf8);
         }
+    }
+
+    if (!delivered_to_dom.empty()) {
+        msg.recipient_domain = std::move(delivered_to_dom);
+    } else if (!envelope_to_dom.empty()) {
+        msg.recipient_domain = std::move(envelope_to_dom);
+    } else if (!x_original_to_dom.empty()) {
+        msg.recipient_domain = std::move(x_original_to_dom);
+    }
+    (void)to_header_count;
+    (void)to_dom;
+
+    bool is_bounce_from = false;
+    if (!msg.from_address.empty()) {
+        const std::size_t at = msg.from_address.find('@');
+        const std::string_view local = (at == std::string_view::npos)
+            ? std::string_view(msg.from_address)
+            : std::string_view(msg.from_address).substr(0, at);
+        is_bounce_from = (local == "mailer-daemon" || local == "postmaster");
+    } else if (!msg.from_raw_utf8.empty()) {
+        const std::string raw_lower = core::toLowerAscii(trimAscii(msg.from_raw_utf8));
+        is_bounce_from = (raw_lower == "mailer-daemon" || raw_lower == "postmaster");
     }
 
     if (from_header_count > 1U) {
@@ -1611,9 +1716,13 @@ core::ParsedMessage MimeParser::parse(
         *active_url_extractor,
         url_opts,
         UrlExtractOutput{},
+        UrlExtractOutput{},
         msg,
         arena,
         0U,
+        0U,
+        false,
+        false,
         false,
         {},
         {},
@@ -1627,15 +1736,54 @@ core::ParsedMessage MimeParser::parse(
     }
 
     // Recursively walk MIME tree starting at root part (depth 0)
-    ctx.processPart(raw_bytes, true, 0U, raw_bytes.size(), -1, 0U, &msg.headers, body_offset);
+    ctx.processPart(raw_bytes, true, 0U, raw_bytes.size(), -1, 0U, &msg.headers, body_offset, false);
 
-    if (ctx.url_out.hit_url_cap) {
-        pushWarningUnique(msg.parser_warnings, "url_extraction_cap_exceeded");
+    if (!msg.is_bounce_ndr &&
+        has_return_path_header &&
+        msg.return_path_address.empty() &&
+        (has_bounce_auto_submitted || is_bounce_from) &&
+        ctx.has_rfc822_or_headers_part) {
+        msg.is_bounce_ndr = true;
     }
-    for (const auto& w : ctx.url_out.warnings) {
-        pushWarningUnique(msg.parser_warnings, w);
+
+    if (msg.is_bounce_ndr && ctx.has_embedded_rfc822) {
+        if (ctx.embedded_url_out.hit_url_cap) {
+            pushWarningUnique(msg.parser_warnings, "url_extraction_cap_exceeded");
+        }
+        for (const auto& w : ctx.embedded_url_out.warnings) {
+            pushWarningUnique(msg.parser_warnings, w);
+        }
+        msg.urls = std::move(ctx.embedded_url_out.urls);
+    } else {
+        const std::size_t max_urls = std::min(limits.max_urls, kMaxExtractedUrls);
+        bool hit_cap = ctx.url_out.hit_url_cap || ctx.embedded_url_out.hit_url_cap;
+        for (const auto& w : ctx.url_out.warnings) {
+            pushWarningUnique(msg.parser_warnings, w);
+        }
+        for (const auto& w : ctx.embedded_url_out.warnings) {
+            pushWarningUnique(msg.parser_warnings, w);
+        }
+        msg.urls = std::move(ctx.url_out.urls);
+        if (!ctx.embedded_url_out.urls.empty()) {
+            std::unordered_set<std::string> seen;
+            seen.reserve(msg.urls.size() + ctx.embedded_url_out.urls.size());
+            for (const auto& u : msg.urls) {
+                seen.insert(u.canonical_url);
+            }
+            for (auto& u : ctx.embedded_url_out.urls) {
+                if (msg.urls.size() >= max_urls) {
+                    hit_cap = true;
+                    break;
+                }
+                if (seen.insert(u.canonical_url).second) {
+                    msg.urls.push_back(std::move(u));
+                }
+            }
+        }
+        if (hit_cap) {
+            pushWarningUnique(msg.parser_warnings, "url_extraction_cap_exceeded");
+        }
     }
-    msg.urls = std::move(ctx.url_out.urls);
 
     // 5. Compute 64-bit Charikar SimHash and 64-bit HTML DOM tag-skeleton hash
     if (options.compute_hashes) {

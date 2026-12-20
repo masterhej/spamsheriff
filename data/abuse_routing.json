@@ -23,7 +23,7 @@
       "name": "Google LLC",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@google.com",
-      "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com"],
+      "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "c.gle", "g.co", "goo.gl", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com"],
       "asns": [15169, 396982],
       "webform_url": "https://support.google.com/mail/contact/abuse",
       "prefers_arf": true
@@ -62,6 +62,33 @@
       "domains": ["mailchimp.com", "mcsv.net", "mandrillapp.com"],
       "asns": [14782],
       "webform_url": "https://mailchimp.com/contact/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "SparkPost / MessageBird",
+      "role": "esp",
+      "abuse_email": "abuse@sparkpost.com",
+      "domains": ["sparkpost.com", "sparkpostmail.com", "spmailtechnolo.com"],
+      "asns": [],
+      "webform_url": "https://www.sparkpost.com/policies/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Alibaba Cloud / DirectMail",
+      "role": "isp_esp",
+      "abuse_email": "abuse@alibaba-inc.com",
+      "domains": ["alibaba-inc.com", "alibaba.com", "aliyun.com", "aliyuncs.com"],
+      "asns": [45102, 37963, 24429],
+      "webform_url": "https://www.alibabacloud.com/trust-center",
+      "prefers_arf": true
+    },
+    {
+      "name": "Adobe Marketo",
+      "role": "esp",
+      "abuse_email": "mktabuse@adobe.com",
+      "domains": ["adobe.com", "mktdns.com", "mktoweb.com", "cloudplatformonline.com"],
+      "asns": [],
+      "webform_url": "https://www.adobe.com/trust/compliance.html",
       "prefers_arf": true
     },
     {
@@ -152,6 +179,15 @@
       "domains": ["spaceship.com"],
       "asns": [],
       "webform_url": "https://www.spaceship.com/legal/abuse-reporting/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Dynadot",
+      "role": "registrar",
+      "abuse_email": "abuse@dynadot.com",
+      "domains": ["dynadot.com"],
+      "asns": [],
+      "webform_url": "https://www.dynadot.com/report_abuse",
       "prefers_arf": true
     },
     {

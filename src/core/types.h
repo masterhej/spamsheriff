@@ -477,6 +477,7 @@ struct ParsedMessage {
     std::string reply_to_domain;
     std::string return_path_address;
     std::string return_path_domain;
+    std::string recipient_domain;
     std::string message_id;
     std::string feedback_id;
     int64_t header_date_utc = 0;
@@ -487,6 +488,7 @@ struct ParsedMessage {
     std::vector<std::string> parser_warnings;
     uint64_t simhash64 = 0;
     uint64_t dom_hash64 = 0;
+    bool is_bounce_ndr = false;
     bool has_forwarder_markers = false;
     bool has_overlong_lines = false;
     bool has_nul_bytes = false;

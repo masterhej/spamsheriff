@@ -7,6 +7,7 @@ www.w3.org
 schemas.microsoft.com
 schemas.openxmlformats.org
 schemas.xmlsoap.org
+products.office.com
 purl.org
 xmlns.com
 schema.org
@@ -28,6 +29,7 @@ test
 # Common web font & static asset CDNs embedded in benign templates
 fonts.googleapis.com
 fonts.gstatic.com
+gstatic.com
 use.typekit.net
 cdn.jsdelivr.net
 cdnjs.cloudflare.com

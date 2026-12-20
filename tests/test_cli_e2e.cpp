@@ -2288,6 +2288,891 @@ void testHostingIpAndFcrdnsHeloAttribution() {
     engine.shutdown();
 }
 
+// --- Test (h): Tracking-Token Registrar Recovery, Zero-Config Recipient Self-Report Guard,
+//               NDR Backscatter Safety, M365 Corroboration & Same-Operator Consolidation,
+//               Hosting+Registrar Role Merge, and 14-Day Interactive Pre-Approval ---
+void testCorpusAttributionConsolidationAndUxGaps() {
+    std::cout << "[RUN] testCorpusAttributionConsolidationAndUxGaps\n";
+
+    TempDir tmp("corpus_ux_gaps");
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 120);
+    const std::string five_days_ago = dispatch::formatRfc5322UtcDate(now_ts - (5LL * 86400LL));
+    const std::string twenty_days_ago = dispatch::formatRfc5322UtcDate(now_ts - (20LL * 86400LL));
+
+    test::MockDnsResolver mock_dns;
+    StubWhodisClient stub_whodis;
+
+    // 1. Tracking-token URL on clean host recovers payload domain registrar,
+    //    while high-entropy canary subdomain suppresses both host & apex.
+    stub_whodis.addResult(
+        "198.51.100.81",
+        makeStubIpWhodis("198.51.100.81", "198.51.100.81/32", 64541U,
+                         "Origin Net Track", "abuse@origin-track.example"));
+    stub_whodis.addResult(
+        "203.0.113.81",
+        makeStubIpWhodis("203.0.113.81", "203.0.113.81/32", 64551U,
+                         "Track WebHost LLC", "abuse@track-host.example"));
+    stub_whodis.addResult(
+        "track-spam.example",
+        makeStubDomainWhodis("track-spam.example", "Track Registrar Inc", "abuse@track-registrar.example"));
+    stub_whodis.addResult(
+        "secret-canary.example",
+        makeStubDomainWhodis("secret-canary.example", "Canary Reg Inc", "abuse@canary-reg.example"));
+    mock_dns.addA("click.track-spam.example", "203.0.113.81");
+    mock_dns.addA("track-spam.example", "203.0.113.81");
+    mock_dns.addMx("origin-track.example", "mx.origin-track.example", 10);
+    mock_dns.addA("mx.origin-track.example", "192.0.2.41");
+    mock_dns.addMx("track-host.example", "mx.track-host.example", 10);
+    mock_dns.addA("mx.track-host.example", "192.0.2.42");
+    mock_dns.addMx("track-registrar.example", "mx.track-registrar.example", 10);
+    mock_dns.addA("mx.track-registrar.example", "192.0.2.43");
+
+    // 2. Zero-config recipient_domain self-report guard (victim-own.example never queried/reported)
+    stub_whodis.addResult(
+        "198.51.100.82",
+        makeStubIpWhodis("198.51.100.82", "198.51.100.82/32", 64542U,
+                         "Origin Net Recip", "abuse@origin-recip.example"));
+    stub_whodis.addResult(
+        "victim-own.example",
+        makeStubDomainWhodis("victim-own.example", "Victim Own Reg", "abuse@victim-own-reg.example"));
+    stub_whodis.addResult(
+        "evil-promo.example",
+        makeStubDomainWhodis("evil-promo.example", "Evil Promo Reg", "abuse@evil-promo-reg.example"));
+    mock_dns.addA("portal.victim-own.example", "203.0.113.82");
+    mock_dns.addA("victim-own.example", "203.0.113.82");
+    mock_dns.addMx("origin-recip.example", "mx.origin-recip.example", 10);
+    mock_dns.addA("mx.origin-recip.example", "192.0.2.44");
+    mock_dns.addMx("victim-own-reg.example", "mx.victim-own-reg.example", 10);
+    mock_dns.addA("mx.victim-own-reg.example", "192.0.2.45");
+    mock_dns.addMx("evil-promo-reg.example", "mx.evil-promo-reg.example", 10);
+    mock_dns.addA("mx.evil-promo-reg.example", "192.0.2.46");
+
+    // 3. Backscatter / NDR bounce: skip outer bouncing victim MTA + clear forwarder hold,
+    //    approve embedded SaaS & website spam payloads.
+    stub_whodis.addResult(
+        "198.51.100.83",
+        makeStubIpWhodis("198.51.100.83", "198.51.100.83/32", 64543U,
+                         "Innocent Bouncing ISP", "abuse@bouncing-victim-isp.example"));
+    stub_whodis.addResult(
+        "ndr-spam-site.example",
+        makeStubDomainWhodis("ndr-spam-site.example", "NDR Spam Registrar", "abuse@ndr-reg.example"));
+    mock_dns.addMx("bouncing-victim-isp.example", "mx.bouncing-victim-isp.example", 10);
+    mock_dns.addA("mx.bouncing-victim-isp.example", "192.0.2.47");
+    mock_dns.addMx("calendly.com", "mx.calendly.example", 10);
+    mock_dns.addA("mx.calendly.example", "192.0.2.48");
+    mock_dns.addMx("ndr-reg.example", "mx.ndr-reg.example", 10);
+    mock_dns.addA("mx.ndr-reg.example", "192.0.2.49");
+
+    // 4A. Real M365 IP + m365 header + SPF PermError -> corroborated & consolidated into ONE
+    //     abuse@messaging.microsoft.com Class A target with IP + Acct!
+    stub_whodis.addResult(
+        "198.51.100.84",
+        makeStubIpWhodis("198.51.100.84", "198.51.100.84/32", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    mock_dns.addTxt("broken-spf.example", "v=spf1 include:broken-spf.example -all");
+    mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
+    mock_dns.addA("mx.microsoft.example", "192.0.2.50");
+    mock_dns.addMx("messaging.microsoft.com", "mx.messaging.microsoft.example", 10);
+    mock_dns.addA("mx.messaging.microsoft.example", "192.0.2.51");
+
+    // 4B. Spoofed M365 X-header from unrelated rogue IP + SPF PermError -> NOT corroborated!
+    stub_whodis.addResult(
+        "198.51.100.85",
+        makeStubIpWhodis("198.51.100.85", "198.51.100.85/32", 64545U,
+                         "Rogue Bulletproof Net", "abuse@rogue-bp.example"));
+    mock_dns.addMx("rogue-bp.example", "mx.rogue-bp.example", 10);
+    mock_dns.addA("mx.rogue-bp.example", "192.0.2.52");
+
+    // 4C. Duplicate verified-operator HostingProvider dedup (prefer curated abuse@amazonaws.com)
+    //     + HostingProvider & Registrar exact-contact merge preserving both roles (GoDaddy)
+    stub_whodis.addResult(
+        "198.51.100.86",
+        makeStubIpWhodis("198.51.100.86", "198.51.100.86/32", 64546U,
+                         "Origin Net Consolidate", "abuse@origin-consol.example"));
+    stub_whodis.addResult(
+        "203.0.113.86",
+        makeStubIpWhodis("203.0.113.86", "203.0.113.86/32", 16509U,
+                         "Amazon Web Services", "ec2-alt@amazonaws.com"));
+    stub_whodis.addResult(
+        "203.0.113.87",
+        makeStubIpWhodis("203.0.113.87", "203.0.113.87/32", 16509U,
+                         "Amazon Web Services", "abuse@amazonaws.com"));
+    stub_whodis.addResult(
+        "203.0.113.88",
+        makeStubIpWhodis("203.0.113.88", "203.0.113.88/32", 26496U,
+                         "GoDaddy", "abuse@godaddy.com"));
+    stub_whodis.addResult(
+        "both-role.example",
+        makeStubDomainWhodis("both-role.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+    mock_dns.addA("cdn1.aws-dup.example", "203.0.113.86");
+    mock_dns.addA("cdn2.aws-dup.example", "203.0.113.87");
+    mock_dns.addA("www.both-role.example", "203.0.113.88");
+    mock_dns.addMx("origin-consol.example", "mx.origin-consol.example", 10);
+    mock_dns.addA("mx.origin-consol.example", "192.0.2.53");
+    mock_dns.addMx("amazonaws.com", "mx.amazonaws.example", 10);
+    mock_dns.addA("mx.amazonaws.example", "192.0.2.54");
+    mock_dns.addMx("godaddy.com", "mx.godaddy.example", 10);
+    mock_dns.addA("mx.godaddy.example", "192.0.2.55");
+
+    // 5. 5-day-old UserConfirmed (pre-approved) vs 20-day-old UserConfirmed (REVIEW_HOLD)
+    //    vs 5-day-old CuratedFolder (REVIEW_HOLD)
+    stub_whodis.addResult(
+        "198.51.100.89",
+        makeStubIpWhodis("198.51.100.89", "198.51.100.89/32", 64549U,
+                         "Aging Origin Net", "abuse@aging-origin.example"));
+    stub_whodis.addResult(
+        "aging-spam.example",
+        makeStubDomainWhodis("aging-spam.example", "Aging Registrar LLC", "abuse@aging-reg.example"));
+    mock_dns.addMx("aging-origin.example", "mx.aging-origin.example", 10);
+    mock_dns.addA("mx.aging-origin.example", "192.0.2.56");
+    mock_dns.addMx("aging-reg.example", "mx.aging-reg.example", 10);
+    mock_dns.addA("mx.aging-reg.example", "192.0.2.57");
+
+    cli::EngineOptions opts;
+    opts.data_dir = tmp.path / "data";
+    opts.dns_override = &mock_dns;
+    opts.whodis_override = &stub_whodis;
+    opts.auto_start_whodis = false;
+    opts.evaluation_time_override = now_ts;
+
+    cli::EngineFacade engine(opts);
+    CHECK(engine.initialize());
+    CHECK(engine.listMailhosts().empty());
+    CHECK(engine.listUserIdentities().empty());
+
+    // Add DirectIngress mailhost for mx.example.org (note: victim-own.example is NOT added!)
+    core::MailhostRecord mh;
+    mh.kind = core::MailhostKind::DirectIngress;
+    mh.label = "Test MX";
+    mh.trusted_domains = {"mx.example.org"};
+    mh.authserv_ids = {"mx.example.org"};
+    mh.calibrated_at = now_ts;
+    CHECK(engine.addMailhost(mh).has_value());
+
+    const std::string eml_track =
+        "Received: from relay.track-spam.example ([198.51.100.81])\r\n"
+        " by mx.example.org with ESMTPS id QTRK81;\r\n"
+        " " + recent_date + "\r\n"
+        "From: newsletter@unrelated-sender.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap1a Tracking Token Registrar\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <gap1a@unrelated-sender.example>\r\n"
+        "\r\n"
+        "Click: https://click.track-spam.example/r/9f8e7d6c5b4a3210fedcba9876543210?tok=aGVsbG8td29ybGQtdHJhY2tpbmctdG9rZW4tMTIzNDU2Nzg5MA==\r\n"
+        "Pixel: https://a1b2c3d4e5f60708.secret-canary.example/open.gif\r\n";
+
+    const std::string eml_recip_guard =
+        "Delivered-To: alice@victim-own.example\r\n"
+        "Received: from mailer.evil-promo.example ([198.51.100.82])\r\n"
+        " by mx.example.org with ESMTPS id QREC82;\r\n"
+        " " + recent_date + "\r\n"
+        "From: billing@evil-promo.example\r\n"
+        "To: alice@victim-own.example\r\n"
+        "Subject: Gap1b Recipient Self-Report Guard\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <gap1b@evil-promo.example>\r\n"
+        "\r\n"
+        "Your portal https://portal.victim-own.example/pay and https://victim-own.example/home\r\n"
+        "Offer: https://evil-promo.example/deal\r\n";
+
+    const std::string eml_ndr =
+        "Return-Path: <>\r\n"
+        "Received: from mail.bouncing-victim.example ([198.51.100.83])\r\n"
+        " by mx.example.org with ESMTPS id QNDR83;\r\n"
+        " " + recent_date + "\r\n"
+        "X-Forwarded-To: srs0=abcd=ef=bouncing-victim.example=user@fwd.example\r\n"
+        "From: MAILER-DAEMON@bouncing-victim.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap2 Undelivered Mail Returned to Sender\r\n"
+        "Date: " + recent_date + "\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/report; report-type=delivery-status; boundary=\"NDR_BND_83\"\r\n"
+        "\r\n"
+        "--NDR_BND_83\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "Delivery to recipient failed permanently.\r\n"
+        "--NDR_BND_83\r\n"
+        "Content-Type: message/delivery-status\r\n\r\n"
+        "Reporting-MTA: dns; mail.bouncing-victim.example\r\n"
+        "Action: failed\r\n"
+        "Status: 5.1.1\r\n"
+        "--NDR_BND_83\r\n"
+        "Content-Type: message/rfc822\r\n\r\n"
+        "From: spammer@ndr-spam-site.example\r\n"
+        "To: innocent@bouncing-victim.example\r\n"
+        "Subject: Embedded Backscatter Spam\r\n\r\n"
+        "Book call: https://calendly.com/backscatter-spammer/30min\r\n"
+        "Site: https://ndr-spam-site.example/offer\r\n"
+        "--NDR_BND_83--\r\n";
+
+    const std::string eml_m365_ok =
+        "Return-Path: <bounce@broken-spf.example>\r\n"
+        "Received: from mail-nam01.outbound.protection.outlook.com ([198.51.100.84])\r\n"
+        " by mx.example.org with ESMTPS id QM36584;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@broken-spf.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap34a M365 Corroborated Consolidated\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <gap34a@broken-spf.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: 11112222-3333-4444-5555-666677778888\r\n"
+        "\r\n"
+        "Unsolicited M365 tenant spam with broken SPF.\r\n";
+
+    const std::string eml_m365_spoof =
+        "Return-Path: <bounce@broken-spf.example>\r\n"
+        "Received: from rogue.bulletproof.example ([198.51.100.85])\r\n"
+        " by mx.example.org with ESMTPS id QSPOOF85;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@broken-spf.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap3 Spoofed M365 Header Unrelated IP\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <gap3spoof@broken-spf.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: deadbeef-0000-0000-0000-000000000000\r\n"
+        "\r\n"
+        "Forged X-MS-Exchange header from unrelated rogue IP.\r\n";
+
+    const std::string eml_consol_hosting =
+        "Received: from mta.origin-consol.example ([198.51.100.86])\r\n"
+        " by mx.example.org with ESMTPS id QCON86;\r\n"
+        " " + recent_date + "\r\n"
+        "From: sales@origin-consol.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap4bc Hosting Dedup And Registrar Role Merge\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <gap4bc@origin-consol.example>\r\n"
+        "\r\n"
+        "A1: https://cdn1.aws-dup.example/a\r\n"
+        "A2: https://cdn2.aws-dup.example/b\r\n"
+        "GD: https://www.both-role.example/promo\r\n";
+
+    const std::string eml_5d_user =
+        "Received: from mta.aging-spam.example ([198.51.100.89])\r\n"
+        " by mx.example.org with ESMTPS id QAGE5D;\r\n"
+        " " + five_days_ago + "\r\n"
+        "From: bulk@aging-spam.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap5 Five Day Old UserConfirmed\r\n"
+        "Date: " + five_days_ago + "\r\n"
+        "Message-ID: <gap5-5d@aging-spam.example>\r\n"
+        "\r\n"
+        "Visit https://aging-spam.example/offer\r\n";
+
+    const std::string eml_20d_user =
+        "Received: from mta.aging-spam.example ([198.51.100.89])\r\n"
+        " by mx.example.org with ESMTPS id QAGE20D;\r\n"
+        " " + twenty_days_ago + "\r\n"
+        "From: bulk@aging-spam.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap5 Twenty Day Old UserConfirmed\r\n"
+        "Date: " + twenty_days_ago + "\r\n"
+        "Message-ID: <gap5-20d@aging-spam.example>\r\n"
+        "\r\n"
+        "Visit https://aging-spam.example/old-offer\r\n";
+
+    const std::string eml_5d_curated =
+        "Received: from mta.aging-spam.example ([198.51.100.89])\r\n"
+        " by mx.example.org with ESMTPS id QAGE5DCUR;\r\n"
+        " " + five_days_ago + "\r\n"
+        "From: bulk@aging-spam.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Gap5 Five Day Old CuratedFolder\r\n"
+        "Date: " + five_days_ago + "\r\n"
+        "Message-ID: <gap5-5d-cur@aging-spam.example>\r\n"
+        "\r\n"
+        "Visit https://aging-spam.example/curated-offer\r\n";
+
+    engine.ingestRawBytes(eml_track, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_recip_guard, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_ndr, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_m365_ok, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_m365_spoof, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_consol_hosting, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_5d_user, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_20d_user, core::IngestSource::Cli);
+    engine.ingestRawBytesWithTrust(
+        eml_5d_curated, core::IngestSource::ImapPull, core::IngestOriginTrust::CuratedFolder);
+    CHECK(engine.waitUntilIdle(15s));
+
+    // Auto-Send remains strictly locked throughout!
+    CHECK(!engine.canEnableAutoSend(0));
+
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 9U);
+
+    bool ok_track = false;
+    bool ok_recip = false;
+    bool ok_ndr = false;
+    bool ok_m365 = false;
+    bool ok_m365_spoof = false;
+    bool ok_consol = false;
+    bool ok_5d = false;
+    bool ok_20d = false;
+    bool ok_5d_cur = false;
+
+    for (const auto& row : rows) {
+        const auto detail = engine.getMessageDetail(row.msg_id);
+        CHECK(detail.has_value());
+        if (!detail.has_value()) continue;
+
+        if (row.subject_utf8 == "Gap1a Tracking Token Registrar") {
+            ok_track = true;
+            bool saw_registrar = false;
+            bool saw_hosting = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::Registrar &&
+                    t.abuse_contact == "abuse@track-registrar.example") {
+                    saw_registrar = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::HostingProvider &&
+                           t.abuse_contact == "abuse@track-host.example") {
+                    saw_hosting = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+                CHECK(t.abuse_contact != "abuse@canary-reg.example");
+            }
+            CHECK(saw_registrar);
+            CHECK(saw_hosting);
+        } else if (row.subject_utf8 == "Gap1b Recipient Self-Report Guard") {
+            ok_recip = true;
+            bool saw_evil_reg = false;
+            bool saw_victim_own = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::Registrar &&
+                    t.abuse_contact == "abuse@evil-promo-reg.example") {
+                    saw_evil_reg = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+                if (t.abuse_contact == "abuse@victim-own-reg.example" ||
+                    core::toLowerAscii(t.operator_name).find("victim-own") != std::string::npos) {
+                    saw_victim_own = true;
+                }
+            }
+            CHECK(saw_evil_reg);
+            CHECK(!saw_victim_own);
+        } else if (row.subject_utf8 == "Gap2 Undelivered Mail Returned to Sender") {
+            ok_ndr = true;
+            CHECK(row.injection_ip.empty());
+            CHECK(detail->message.injection_ip.empty());
+            for (const auto& art : detail->artifacts) {
+                CHECK(!(art.kind == core::ArtifactKind::IpAddress &&
+                        art.canonical_value == "198.51.100.83"));
+            }
+            bool saw_outer_origin = false;
+            bool saw_outer_esp = false;
+            bool saw_calendly = false;
+            bool saw_ndr_reg = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork ||
+                    t.abuse_contact == "abuse@bouncing-victim-isp.example") {
+                    saw_outer_origin = true;
+                }
+                if (t.role == core::TargetRole::EspOperator) {
+                    saw_outer_esp = true;
+                }
+                if (t.role == core::TargetRole::SaasBackend &&
+                    t.abuse_contact == "abuse@calendly.com") {
+                    saw_calendly = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    const auto arf = engine.buildArfForTarget(t.id);
+                    CHECK(arf.ok);
+                    CHECK(arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
+                    CHECK(arf.part2_feedback_report.find("198.51.100.83") == std::string::npos);
+                    CHECK(arf.part1_brief.find("198.51.100.83") == std::string::npos);
+                }
+                if (t.role == core::TargetRole::Registrar &&
+                    t.abuse_contact == "abuse@ndr-reg.example") {
+                    saw_ndr_reg = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                }
+            }
+            CHECK(!saw_outer_origin);
+            CHECK(!saw_outer_esp);
+            CHECK(saw_calendly);
+            CHECK(saw_ndr_reg);
+        } else if (row.subject_utf8 == "Gap34a M365 Corroborated Consolidated") {
+            ok_m365 = true;
+            CHECK(detail->auth.spf_verdict == core::AuthVerdict::PermError);
+            std::size_t ms_targets = 0;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact.find("microsoft.com") != std::string::npos) {
+                    ++ms_targets;
+                    CHECK(t.abuse_contact == "abuse@messaging.microsoft.com");
+                    CHECK(t.evidence_class == core::EvidenceClass::ClassA_TrustedIngress);
+                    CHECK(t.confidence >= 0.97);
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.operator_name.find("Microsoft 365 / Exchange Online") != std::string::npos);
+                    CHECK(t.operator_name.find("198.51.100.84") != std::string::npos);
+                    CHECK(t.operator_name.find("11112222-3333-4444-5555-666677778888") != std::string::npos);
+                }
+            }
+            CHECK(ms_targets == 1U);
+        } else if (row.subject_utf8 == "Gap3 Spoofed M365 Header Unrelated IP") {
+            ok_m365_spoof = true;
+            CHECK(detail->auth.spf_verdict == core::AuthVerdict::PermError);
+            bool saw_rogue = false;
+            bool saw_spoof_approved = false;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact == "abuse@rogue-bp.example") {
+                    saw_rogue = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.abuse_contact == "abuse@messaging.microsoft.com") {
+                    CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    if (t.decision_state == core::DecisionState::Approved) {
+                        saw_spoof_approved = true;
+                    }
+                }
+            }
+            CHECK(saw_rogue);
+            CHECK(!saw_spoof_approved);
+        } else if (row.subject_utf8 == "Gap4bc Hosting Dedup And Registrar Role Merge") {
+            ok_consol = true;
+            std::size_t aws_count = 0;
+            bool saw_aws_curated = false;
+            std::size_t gd_count = 0;
+            bool saw_gd_both_roles = false;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact.find("amazonaws.com") != std::string::npos) {
+                    ++aws_count;
+                    if (t.abuse_contact == "abuse@amazonaws.com") {
+                        saw_aws_curated = true;
+                    }
+                } else if (t.abuse_contact == "abuse@godaddy.com") {
+                    ++gd_count;
+                    if (t.operator_name.find("Hosts & Registers") != std::string::npos ||
+                        t.operator_name.find("Registrar") != std::string::npos) {
+                        saw_gd_both_roles = true;
+                    }
+                }
+            }
+            CHECK(aws_count == 1U);
+            CHECK(saw_aws_curated);
+            CHECK(gd_count == 1U);
+            CHECK(saw_gd_both_roles);
+        } else if (row.subject_utf8 == "Gap5 Five Day Old UserConfirmed") {
+            ok_5d = true;
+            bool saw_origin_approved = false;
+            bool saw_reg_approved = false;
+            for (const auto& t : detail->targets) {
+                CHECK((t.eligibility_flags & forensics::EligibilityFlags::kFlagAutoSendAllowed) == 0ULL);
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@aging-origin.example") {
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.confidence >= 0.85);
+                    saw_origin_approved = true;
+                } else if (t.role == core::TargetRole::Registrar &&
+                           t.abuse_contact == "abuse@aging-reg.example") {
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.confidence >= 0.85);
+                    saw_reg_approved = true;
+                }
+            }
+            CHECK(saw_origin_approved);
+            CHECK(saw_reg_approved);
+        } else if (row.subject_utf8 == "Gap5 Twenty Day Old UserConfirmed") {
+            ok_20d = true;
+            CHECK(!detail->targets.empty());
+            for (const auto& t : detail->targets) {
+                CHECK(t.decision_state == core::DecisionState::ReviewHold);
+            }
+        } else if (row.subject_utf8 == "Gap5 Five Day Old CuratedFolder") {
+            ok_5d_cur = true;
+            CHECK(!detail->targets.empty());
+            for (const auto& t : detail->targets) {
+                CHECK(t.decision_state == core::DecisionState::ReviewHold);
+            }
+        }
+    }
+
+    CHECK(ok_track);
+    CHECK(ok_recip);
+    CHECK(ok_ndr);
+    CHECK(ok_m365);
+    CHECK(ok_m365_spoof);
+    CHECK(ok_consol);
+    CHECK(ok_5d);
+    CHECK(ok_20d);
+    CHECK(ok_5d_cur);
+
+    CHECK(stub_whodis.wasQueried("track-spam.example"));
+    CHECK(!stub_whodis.wasQueried("secret-canary.example"));
+    CHECK(!mock_dns.queriedContaining("a1b2c3d4e5f60708"));
+    CHECK(!stub_whodis.wasQueried("victim-own.example"));
+    CHECK(!mock_dns.queriedContaining("victim-own.example"));
+
+    engine.shutdown();
+
+    // 4A negative check: when EspOperator fails Gate 5 MX (NXDOMAIN), OriginNetwork must NOT be dropped!
+    {
+        TempDir tmp_neg("m365_esp_mx_fail");
+        test::MockDnsResolver neg_dns;
+        StubWhodisClient neg_whodis;
+        neg_whodis.addResult(
+            "198.51.100.84",
+            makeStubIpWhodis("198.51.100.84", "198.51.100.84/32", 8075U,
+                             "Microsoft Corporation", "abuse@microsoft.com"));
+        neg_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
+        neg_dns.addA("mx.microsoft.example", "192.0.2.50");
+        // messaging.microsoft.com has NO MX record -> NXDOMAIN -> EspOperator fails Gate 5!
+
+        cli::EngineOptions nopts;
+        nopts.data_dir = tmp_neg.path / "data";
+        nopts.dns_override = &neg_dns;
+        nopts.whodis_override = &neg_whodis;
+        nopts.auto_start_whodis = false;
+        nopts.evaluation_time_override = now_ts;
+
+        cli::EngineFacade neg_engine(nopts);
+        CHECK(neg_engine.initialize());
+        CHECK(neg_engine.addMailhost(mh).has_value());
+
+        neg_engine.ingestRawBytes(eml_m365_ok, core::IngestSource::Cli);
+        CHECK(neg_engine.waitUntilIdle(15s));
+
+        const auto neg_rows = neg_engine.listRowSummaries();
+        CHECK(neg_rows.size() == 1U);
+        if (!neg_rows.empty()) {
+            const auto neg_detail = neg_engine.getMessageDetail(neg_rows[0].msg_id);
+            CHECK(neg_detail.has_value());
+            if (neg_detail.has_value()) {
+                bool saw_origin_ms = false;
+                for (const auto& t : neg_detail->targets) {
+                    if (t.role == core::TargetRole::OriginNetwork &&
+                        t.abuse_contact == "abuse@microsoft.com") {
+                        saw_origin_ms = true;
+                        CHECK(t.decision_state == core::DecisionState::Approved);
+                    }
+                }
+                CHECK(saw_origin_ms);
+            }
+        }
+        neg_engine.shutdown();
+    }
+}
+
+void testSlice3HardeningRegressions() {
+    std::cout << "[test_cli_e2e] Running testSlice3HardeningRegressions...\n";
+    TempDir tmp("slice3_hardening");
+
+    const int64_t now_ts = 1761100000;
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 900);
+
+    test::MockDnsResolver mock_dns;
+    StubWhodisClient stub_whodis;
+
+    // (a) Non-bounce email with Return-Path: <> + From: sender@spam.example + message/rfc822 attachment
+    stub_whodis.addResult(
+        "198.51.100.91",
+        makeStubIpWhodis("198.51.100.91", "198.51.100.91/32", 64591U,
+                         "Non-NDR Origin Net", "abuse@non-ndr-origin.example"));
+    mock_dns.addMx("non-ndr-origin.example", "mx.non-ndr-origin.example", 10);
+    mock_dns.addA("mx.non-ndr-origin.example", "192.0.2.91");
+
+    // (b) Real NDR with embedded SaaS target
+    stub_whodis.addResult(
+        "198.51.100.92",
+        makeStubIpWhodis("198.51.100.92", "198.51.100.92/32", 64592U,
+                         "Bouncing Victim ISP", "abuse@bouncing-mta-isp.example"));
+    mock_dns.addMx("bouncing-mta-isp.example", "mx.bouncing-mta-isp.example", 10);
+    mock_dns.addA("mx.bouncing-mta-isp.example", "192.0.2.92");
+    mock_dns.addMx("calendly.com", "mx.calendly.example", 10);
+    mock_dns.addA("mx.calendly.example", "192.0.2.98");
+
+    // (c) Untrusted To: deals@evil-promo.example without Delivered-To
+    stub_whodis.addResult(
+        "198.51.100.93",
+        makeStubIpWhodis("198.51.100.93", "198.51.100.93/32", 64593U,
+                         "To-Spoof Origin Net", "abuse@to-spoof-origin.example"));
+    stub_whodis.addResult(
+        "evil-promo.example",
+        makeStubDomainWhodis("evil-promo.example", "Evil Promo Registrar", "abuse@evil-promo-reg.example"));
+    mock_dns.addMx("to-spoof-origin.example", "mx.to-spoof-origin.example", 10);
+    mock_dns.addA("mx.to-spoof-origin.example", "192.0.2.93");
+    mock_dns.addMx("evil-promo-reg.example", "mx.evil-promo-reg.example", 10);
+    mock_dns.addA("mx.evil-promo-reg.example", "192.0.2.94");
+
+    // (d) Unrelated IP with non-abuse technical entity email noc@microsoft.com + spoofed M365 X-header
+    {
+        core::WhodisResult wr = makeStubIpWhodis(
+            "198.51.100.94", "198.51.100.94/32", 64594U,
+            "Unrelated Rogue Net", "abuse@unrelated-rogue.example");
+        core::WhodisEntity tech_ent;
+        tech_ent.handle = "TECH-MS-94";
+        tech_ent.name = "Technical Contact";
+        tech_ent.roles = {"technical"};
+        tech_ent.emails = {"noc@microsoft.com"};
+        wr.entities.push_back(std::move(tech_ent));
+        stub_whodis.addResult("198.51.100.94", std::move(wr));
+    }
+    mock_dns.addTxt("broken-spf-reg.example", "v=spf1 include:broken-spf-reg.example -all");
+    mock_dns.addMx("unrelated-rogue.example", "mx.unrelated-rogue.example", 10);
+    mock_dns.addA("mx.unrelated-rogue.example", "192.0.2.95");
+    mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
+    mock_dns.addA("mx.microsoft.example", "192.0.2.96");
+    mock_dns.addMx("messaging.microsoft.com", "mx.messaging.microsoft.example", 10);
+    mock_dns.addA("mx.messaging.microsoft.example", "192.0.2.97");
+
+    // (e) Same-operator OriginNetwork with CDN_CLOAKED_NOT_ORIGIN (ASN 13335) + passing M365 EspOperator:
+    //     both distinct-contact (4b.2) and exact-contact (4b.1) variants!
+    stub_whodis.addResult(
+        "198.51.100.95",
+        makeStubIpWhodis("198.51.100.95", "198.51.100.95/32", 13335U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    stub_whodis.addResult(
+        "198.51.100.96",
+        makeStubIpWhodis("198.51.100.96", "198.51.100.96/32", 13335U,
+                         "Microsoft Corporation", "abuse@messaging.microsoft.com"));
+
+    cli::EngineOptions opts;
+    opts.data_dir = tmp.path / "data";
+    opts.dns_override = &mock_dns;
+    opts.whodis_override = &stub_whodis;
+    opts.auto_start_whodis = false;
+    opts.evaluation_time_override = now_ts;
+
+    cli::EngineFacade engine(opts);
+    CHECK(engine.initialize());
+
+    core::MailhostRecord mh;
+    mh.kind = core::MailhostKind::DirectIngress;
+    mh.label = "Test MX";
+    mh.trusted_domains = {"mx.example.org"};
+    mh.authserv_ids = {"mx.example.org"};
+    mh.calibrated_at = now_ts;
+    CHECK(engine.addMailhost(mh).has_value());
+
+    const std::string eml_non_ndr_rfc822 =
+        "Return-Path: <>\r\n"
+        "Received: from mta.spam.example ([198.51.100.91])\r\n"
+        " by mx.example.org with ESMTPS id QNONNDR91;\r\n"
+        " " + recent_date + "\r\n"
+        "From: sender@spam.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: RegA Non-NDR Null Return-Path With RFC822 Attachment\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <rega-91@spam.example>\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/mixed; boundary=\"NON_NDR_91\"\r\n"
+        "\r\n"
+        "--NON_NDR_91\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "Forwarded spam pitch with empty Return-Path.\r\n"
+        "--NON_NDR_91\r\n"
+        "Content-Type: message/rfc822\r\n\r\n"
+        "From: nested@spam.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: Nested Spam\r\n\r\n"
+        "Buy now!\r\n"
+        "--NON_NDR_91--\r\n";
+
+    const std::string eml_real_ndr =
+        "Return-Path: <>\r\n"
+        "Received: from mta.bouncing-mta.example ([198.51.100.92])\r\n"
+        " by mx.example.org with ESMTPS id QNDR92;\r\n"
+        " " + recent_date + "\r\n"
+        "From: MAILER-DAEMON@bouncing-mta.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: RegB Real NDR ARF Source-IP Hygiene\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <regb-92@bouncing-mta.example>\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/report; report-type=delivery-status; boundary=\"NDR_92\"\r\n"
+        "\r\n"
+        "--NDR_92\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "Undeliverable.\r\n"
+        "--NDR_92\r\n"
+        "Content-Type: message/delivery-status\r\n\r\n"
+        "Reporting-MTA: dns; mta.bouncing-mta.example\r\n"
+        "Action: failed\r\n"
+        "Status: 5.1.1\r\n"
+        "--NDR_92\r\n"
+        "Content-Type: message/rfc822\r\n\r\n"
+        "From: spammer@embedded.example\r\n"
+        "To: innocent@bouncing-mta.example\r\n"
+        "Subject: Embedded SaaS Spam\r\n\r\n"
+        "Schedule: https://calendly.com/ndr-leak-test/15min\r\n"
+        "--NDR_92--\r\n";
+
+    const std::string eml_to_untrusted =
+        "Received: from mta.to-spoof.example ([198.51.100.93])\r\n"
+        " by mx.example.org with ESMTPS id QTOSPF93;\r\n"
+        " " + recent_date + "\r\n"
+        "From: promo@unrelated-mailer.example\r\n"
+        "To: deals@evil-promo.example\r\n"
+        "Subject: RegC Untrusted To Header Never Suppresses Domain\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <regc-93@unrelated-mailer.example>\r\n"
+        "\r\n"
+        "Visit https://evil-promo.example/deal\r\n";
+
+    const std::string eml_tech_email_spoof =
+        "Return-Path: <b@broken-spf-reg.example>\r\n"
+        "Received: from rogue.unrelated.example ([198.51.100.94])\r\n"
+        " by mx.example.org with ESMTPS id QTECH94;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@broken-spf-reg.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: RegD Technical Entity Email Never Corroborates M365\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <regd-94@broken-spf-reg.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: 99998888-7777-6666-5555-444433332222\r\n"
+        "\r\n"
+        "Forged M365 header from IP with non-abuse technical contact noc@microsoft.com.\r\n";
+
+    const std::string eml_cdn_hold_4b2 =
+        "Return-Path: <b@broken-spf-reg.example>\r\n"
+        "Received: from edge.cdn-ms.example ([198.51.100.95])\r\n"
+        " by mx.example.org with ESMTPS id QCDN95;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@broken-spf-reg.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: RegE1 Same-Operator CDN Hold Preserved 4b2\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <rege1-95@broken-spf-reg.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\r\n"
+        "\r\n"
+        "Origin has CDN_CLOAKED_NOT_ORIGIN while ESP passes.\r\n";
+
+    const std::string eml_cdn_hold_4b1 =
+        "Return-Path: <b@broken-spf-reg.example>\r\n"
+        "Received: from edge2.cdn-ms.example ([198.51.100.96])\r\n"
+        " by mx.example.org with ESMTPS id QCDN96;\r\n"
+        " " + recent_date + "\r\n"
+        "From: deals@broken-spf-reg.example\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: RegE2 Same-Operator CDN Hold Preserved 4b1\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <rege2-96@broken-spf-reg.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee\r\n"
+        "\r\n"
+        "Origin and ESP share exact abuse contact while Origin has CDN_CLOAKED_NOT_ORIGIN.\r\n";
+
+    engine.ingestRawBytes(eml_non_ndr_rfc822, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_real_ndr, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_to_untrusted, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_tech_email_spoof, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_cdn_hold_4b2, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_cdn_hold_4b1, core::IngestSource::Cli);
+    CHECK(engine.waitUntilIdle(15s));
+
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 6U);
+
+    bool ok_a = false;
+    bool ok_b = false;
+    bool ok_c = false;
+    bool ok_d = false;
+    bool ok_e1 = false;
+    bool ok_e2 = false;
+
+    for (const auto& row : rows) {
+        const auto detail = engine.getMessageDetail(row.msg_id);
+        CHECK(detail.has_value());
+        if (!detail.has_value()) continue;
+
+        if (row.subject_utf8 == "RegA Non-NDR Null Return-Path With RFC822 Attachment") {
+            ok_a = true;
+            CHECK(detail->message.injection_ip == "198.51.100.91");
+            bool saw_origin_approved = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@non-ndr-origin.example" &&
+                    t.decision_state == core::DecisionState::Approved) {
+                    saw_origin_approved = true;
+                }
+            }
+            CHECK(saw_origin_approved);
+        } else if (row.subject_utf8 == "RegB Real NDR ARF Source-IP Hygiene") {
+            ok_b = true;
+            CHECK(row.injection_ip.empty());
+            CHECK(detail->message.injection_ip.empty());
+            for (const auto& art : detail->artifacts) {
+                CHECK(!(art.kind == core::ArtifactKind::IpAddress &&
+                        art.canonical_value == "198.51.100.92"));
+            }
+            bool saw_calendly = false;
+            for (const auto& t : detail->targets) {
+                CHECK(t.role != core::TargetRole::OriginNetwork);
+                CHECK(t.abuse_contact != "abuse@bouncing-mta-isp.example");
+                if (t.role == core::TargetRole::SaasBackend &&
+                    t.abuse_contact == "abuse@calendly.com") {
+                    saw_calendly = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    const auto arf = engine.buildArfForTarget(t.id);
+                    CHECK(arf.ok);
+                    CHECK(arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
+                    CHECK(arf.part2_feedback_report.find("198.51.100.92") == std::string::npos);
+                    CHECK(arf.part1_brief.find("198.51.100.92") == std::string::npos);
+                }
+            }
+            CHECK(saw_calendly);
+        } else if (row.subject_utf8 == "RegC Untrusted To Header Never Suppresses Domain") {
+            ok_c = true;
+            bool saw_evil_reg_approved = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::Registrar &&
+                    t.abuse_contact == "abuse@evil-promo-reg.example" &&
+                    t.decision_state == core::DecisionState::Approved) {
+                    saw_evil_reg_approved = true;
+                }
+            }
+            CHECK(saw_evil_reg_approved);
+        } else if (row.subject_utf8 == "RegD Technical Entity Email Never Corroborates M365") {
+            ok_d = true;
+            CHECK(detail->auth.spf_verdict == core::AuthVerdict::PermError);
+            bool saw_rogue_origin = false;
+            bool saw_m365_held = false;
+            for (const auto& t : detail->targets) {
+                if (t.role == core::TargetRole::OriginNetwork &&
+                    t.abuse_contact == "abuse@unrelated-rogue.example") {
+                    saw_rogue_origin = true;
+                    CHECK(t.decision_state == core::DecisionState::Approved);
+                } else if (t.role == core::TargetRole::EspOperator &&
+                           t.abuse_contact == "abuse@messaging.microsoft.com") {
+                    saw_m365_held = true;
+                    CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                }
+            }
+            CHECK(saw_rogue_origin);
+            CHECK(saw_m365_held);
+        } else if (row.subject_utf8 == "RegE1 Same-Operator CDN Hold Preserved 4b2" ||
+                   row.subject_utf8 == "RegE2 Same-Operator CDN Hold Preserved 4b1") {
+            if (row.subject_utf8 == "RegE1 Same-Operator CDN Hold Preserved 4b2") {
+                ok_e1 = true;
+            } else {
+                ok_e2 = true;
+            }
+            std::size_t ms_count = 0;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact.find("microsoft.com") != std::string::npos) {
+                    ++ms_count;
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK((t.eligibility_flags & forensics::EligibilityFlags::kGate4_IndependentOperator) == 0ULL);
+                    CHECK((t.eligibility_flags & forensics::EligibilityFlags::kFlagCdnCloaked) != 0ULL);
+                    CHECK(t.reasons_json.find("CDN_CLOAKED_NOT_ORIGIN") != std::string::npos);
+                }
+            }
+            CHECK(ms_count == 1U);
+        }
+    }
+
+    CHECK(ok_a);
+    CHECK(ok_b);
+    CHECK(ok_c);
+    CHECK(ok_d);
+    CHECK(ok_e1);
+    CHECK(ok_e2);
+    CHECK(stub_whodis.wasQueried("evil-promo.example"));
+
+    engine.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -2301,6 +3186,8 @@ int main() {
     testDirectoryWatcherHardening();
     testZeroConfigEspSaasDedupAndDkimCanary();
     testHostingIpAndFcrdnsHeloAttribution();
+    testCorpusAttributionConsolidationAndUxGaps();
+    testSlice3HardeningRegressions();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

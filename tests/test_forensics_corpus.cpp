@@ -2343,6 +2343,80 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         }
         ++g_cases_passed;
     }
+
+    // Case 51: Gate 8 user_identities self-domain guard, Gate 3 corroborated vs spoofed M365 ESP
+    //          under SPF PermError, and Gate 2 strict <= 48h freshness invariant.
+    {
+        // 51a: Synthetic recipient UserIdentityRecord blocks reporting the recipient's own domain
+        //      even when no MailhostRecord matches it, while freemail identities do NOT block Google.
+        auto in_self = makeBaselineInput(base_msg, base_chain);
+        in_self.is_phishing_or_malware = true;
+        UserIdentityRecord synth_recipient;
+        synth_recipient.email_lower = "@recipient-own.example";
+        in_self.user_identities = {synth_recipient};
+
+        auto self_reg = makeValidCandidate();
+        self_reg.role = TargetRole::Registrar;
+        self_reg.attribution_source = AttributionSource::PayloadUrlDomain;
+        self_reg.resource_value = "portal.recipient-own.example";
+        self_reg.resource_asn = 0;
+        self_reg.fallback_contact = "abuse@indie-reg.example";
+        const auto self_reg_res = engine.evaluateCandidate(in_self, self_reg);
+        CHECK(!self_reg_res.eligible);
+        CHECK(containsStr(self_reg_res.why_held, "SELF_IDENTITY_DOMAIN_GUARD_BLOCKED"));
+
+        // Freemail user identity (gmail.com) must NOT block reporting Google abuse desk
+        auto in_gmail = makeBaselineInput(base_msg, base_chain);
+        UserIdentityRecord gmail_uid;
+        gmail_uid.email_lower = "user@gmail.com";
+        in_gmail.user_identities = {gmail_uid};
+        auto google_saas = makeValidCandidate();
+        google_saas.role = TargetRole::SaasBackend;
+        google_saas.attribution_source = AttributionSource::SaasResource;
+        google_saas.resource_value = "https://forms.gle/synthetic-lure";
+        google_saas.resource_asn = 0;
+        google_saas.fallback_contact = "abuse@google.com";
+        const auto google_res = engine.evaluateCandidate(in_gmail, google_saas);
+        CHECK(google_res.eligible);
+        CHECK(!containsStr(google_res.why_held, "SELF_IDENTITY_DOMAIN_GUARD_BLOCKED"));
+
+        // 51b: Corroborated M365 EspOperator (resource_asn = 8075) promoted to Class B even with
+        //      SPF PermError & DKIM Fail; uncorroborated spoofed X-header stays Class C & held!
+        auto in_esp = makeBaselineInput(base_msg, base_chain);
+        in_esp.auth.spf_verdict = AuthVerdict::PermError;
+        in_esp.auth.dkim_verdict = AuthVerdict::Fail;
+
+        auto m365_corroborated = makeValidCandidate();
+        m365_corroborated.role = TargetRole::EspOperator;
+        m365_corroborated.attribution_source = AttributionSource::EspHeaderOrFeedbackId;
+        m365_corroborated.resource_value = "m365";
+        m365_corroborated.operator_name = "Microsoft 365 / Exchange Online (Acct tenant-1)";
+        m365_corroborated.resource_asn = 8075U;
+        m365_corroborated.fallback_contact = "abuse@messaging.microsoft.com";
+        const auto m365_ok = engine.evaluateCandidate(in_esp, m365_corroborated);
+        CHECK(m365_ok.eligible);
+        CHECK(m365_ok.record.evidence_class == EvidenceClass::ClassB_CryptoOrAuthoritative);
+        CHECK(m365_ok.record.abuse_contact == "abuse@messaging.microsoft.com");
+
+        auto m365_spoofed = m365_corroborated;
+        m365_spoofed.resource_asn = 0U; // No matching Class A IP operator!
+        const auto m365_bad = engine.evaluateCandidate(in_esp, m365_spoofed);
+        CHECK(!m365_bad.eligible);
+        CHECK(m365_bad.record.evidence_class == EvidenceClass::ClassC_Unauthenticated);
+        CHECK(containsStr(m365_bad.why_held, "CLASS_C_UNAUTHENTICATED_REJECTED"));
+
+        // 51c: Gate 2 stays strictly <= 48h (5-day-old spam is STILL held & auto_send_allowed == false!)
+        auto in_5d = makeBaselineInput(base_msg, base_chain);
+        in_5d.evaluation_time_utc = base_chain.arrival_date_utc + (5LL * 86400LL);
+        in_5d.user_requested_auto_send = true;
+        const auto res_5d = engine.evaluateCandidate(in_5d, makeValidCandidate());
+        CHECK(!res_5d.eligible);
+        CHECK(!res_5d.auto_send_allowed);
+        CHECK(res_5d.record.decision_state == DecisionState::ReviewHold);
+        CHECK(containsStr(res_5d.why_held, "STALE_EVIDENCE_HOLD"));
+        CHECK((res_5d.record.eligibility_flags & EligibilityFlags::kFlagAutoSendAllowed) == 0ULL);
+        ++g_cases_passed;
+    }
 }
 
 } // namespace

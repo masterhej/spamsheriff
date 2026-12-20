@@ -318,6 +318,13 @@ private:
                         answers.push_back(answer);
                     }
                 }
+                if (answers.empty() && qtype != 5U) {
+                    for (const auto& answer : it->second) {
+                        if (answer.type == 5U) {
+                            answers.push_back(answer);
+                        }
+                    }
+                }
             }
         }
 
@@ -1321,6 +1328,398 @@ for line in sys.stdin:
     CHECK(std::find(raw_v5.abuse_emails.begin(), raw_v5.abuse_emails.end(), "too-deep-raw@overflow.example") == raw_v5.abuse_emails.end());
 }
 
+void testWhodisProtocolV6AndStreamingItem() {
+    TempDir temp("whodis_v6");
+    const auto mock_script = temp.path / "v6_engine.py";
+    {
+        std::ofstream ofs(mock_script);
+        ofs << R"PY(#!/usr/bin/env python3
+import json
+import sys
+
+def build_item(target):
+    if target == "198.51.100.88":
+        obj = {
+            "kind": "ip",
+            "handle": "NET-198-51-100-88",
+            "name": "Synthetic Net V6",
+            "cidr": ["198.51.100.0/24"],
+            "asn": 64512,
+            "registry": "arin",
+            "network_type": "DIRECT ASSIGNMENT",
+            "entities": [
+                {
+                    "handle": "ABUSE-V6",
+                    "name": "V6 Abuse",
+                    "roles": ["abuse"],
+                    "email": "abuse@v6-net.example",
+                }
+            ],
+        }
+    else:
+        obj = {
+            "kind": "domain",
+            "handle": "DOM-V6",
+            "name": target,
+            "registrar": "Synthetic V6 Registrar",
+            "entities": [
+                {
+                    "handle": "ABUSE-DOM-V6",
+                    "name": "V6 Domain Abuse",
+                    "roles": ["abuse"],
+                    "email": "abuse@v6-demo.example",
+                }
+            ],
+        }
+    return {
+        "input": target,
+        "report": {
+            "schema_version": 6,
+            "operation": "registration",
+            "registration": {
+                "route": {"protocol": "rdap", "endpoint": "mock://rdap"},
+                "object": obj,
+            },
+            "errors": [],
+        },
+        "raw_sources": [],
+    }
+
+for line in sys.stdin:
+    req = json.loads(line)
+    req_id = req.get("id")
+    method = req.get("method", "")
+    if method == "hello":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocol_version": 6}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "run":
+        targets = (req.get("params") or {}).get("targets", [])
+        items = [build_item(t) for t in targets]
+        for idx, item in enumerate(items):
+            progress = {
+                "jsonrpc": "2.0",
+                "method": "progress",
+                "params": {"completed": idx + 1, "total": len(items)},
+            }
+            streamed = {
+                "jsonrpc": "2.0",
+                "method": "item",
+                "params": {"request_id": req_id, "item": item},
+            }
+            sys.stdout.write(json.dumps(progress) + "\n")
+            sys.stdout.write(json.dumps(streamed) + "\n")
+            sys.stdout.flush()
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"token": "v6-stream", "items": items},
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+)PY";
+    }
+    CHECK(::chmod(mock_script.c_str(), 0755) == 0);
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_path = mock_script;
+    options.enable_cli_fallback = false;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
+    CHECK(client.transportStateForTest() == spamkiller::net::WhodisTransportState::EngineReady);
+    CHECK(client.engineRestartCountForTest() == 0U);
+
+    auto promise = makeBatchPromise();
+    auto future = promise->get_future();
+    client.lookupRegistration({"v6-demo.example", "198.51.100.88"}, spamkiller::core::OpSecMode::Passive,
+        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    CHECK(future.wait_for(5s) == std::future_status::ready);
+    if (future.wait_for(0s) != std::future_status::ready) {
+        return;
+    }
+    const auto results = future.get();
+    CHECK(results.size() == 2U);
+    if (results.size() == 2U) {
+        CHECK(results[0].ok);
+        CHECK(results[0].target == "v6-demo.example");
+        CHECK(results[0].registrar_name == "Synthetic V6 Registrar");
+        CHECK(std::find(results[0].abuse_emails.begin(), results[0].abuse_emails.end(), "abuse@v6-demo.example") != results[0].abuse_emails.end());
+
+        CHECK(results[1].ok);
+        CHECK(results[1].target == "198.51.100.88");
+        CHECK(results[1].asn == 64512U);
+        CHECK(std::find(results[1].abuse_emails.begin(), results[1].abuse_emails.end(), "abuse@v6-net.example") != results[1].abuse_emails.end());
+    }
+    CHECK(client.engineRestartCountForTest() == 0U);
+}
+
+void testWhodisCliPartialFailure() {
+    TempDir temp("whodis_cli_partial");
+    const auto cli_script = temp.path / "partial_cli.py";
+    {
+        std::ofstream ofs(cli_script);
+        ofs << R"PY(#!/usr/bin/env python3
+import json
+import sys
+
+args = sys.argv[1:]
+targets = args[args.index("--") + 1:] if "--" in args else []
+
+items = []
+for t in reversed(targets):
+    if t == "good-batch.example" or t == "good-only.example":
+        items.append({
+            "input": t,
+            "report": {
+                "schema_version": 6,
+                "operation": "registration",
+                "registration": {
+                    "route": {"protocol": "rdap", "endpoint": "mock://rdap"},
+                    "object": {
+                        "kind": "domain",
+                        "handle": "DOM-GOOD",
+                        "name": t,
+                        "registrar": "Synthetic Partial Registrar",
+                        "entities": [
+                            {
+                                "handle": "ABUSE-GOOD",
+                                "name": "Good Abuse",
+                                "roles": ["abuse"],
+                                "email": "abuse@good-batch.example",
+                            }
+                        ],
+                    },
+                },
+                "errors": [],
+            },
+            "raw_sources": [],
+        })
+    elif t == "bad-batch.example":
+        items.append({
+            "input": t,
+            "report": {
+                "schema_version": 6,
+                "operation": "registration",
+                "errors": [{"message": "unsupported TLD lookup error"}],
+            },
+            "raw_sources": [],
+        })
+    # "omitted-batch.example" is intentionally omitted from items.
+
+sys.stdout.write(json.dumps({"items": items}) + "\n")
+sys.stdout.flush()
+sys.stderr.write("one or more targets failed\n")
+sys.stderr.flush()
+sys.exit(1)
+)PY";
+    }
+    CHECK(::chmod(cli_script.c_str(), 0755) == 0);
+
+    spamkiller::net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_path = temp.path / "missing-whodis-engine";
+    options.cli_path = cli_script.string();
+    options.enable_cli_fallback = true;
+    spamkiller::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.transportStateForTest() == spamkiller::net::WhodisTransportState::CliFallback; }, 5s));
+
+    // Case 1: CLI exits 1 with 1 valid domain + 1 error domain (reversed order in JSON)
+    {
+        auto promise = makeBatchPromise();
+        auto future = promise->get_future();
+        client.lookupRegistration({"good-batch.example", "bad-batch.example"}, spamkiller::core::OpSecMode::Passive,
+            [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+        CHECK(future.wait_for(5s) == std::future_status::ready);
+        if (future.wait_for(0s) == std::future_status::ready) {
+            const auto results = future.get();
+            CHECK(results.size() == 2U);
+            if (results.size() == 2U) {
+                CHECK(results[0].target == "good-batch.example");
+                CHECK(results[0].ok);
+                CHECK(results[0].registrar_name == "Synthetic Partial Registrar");
+                CHECK(std::find(results[0].abuse_emails.begin(), results[0].abuse_emails.end(), "abuse@good-batch.example") != results[0].abuse_emails.end());
+
+                CHECK(results[1].target == "bad-batch.example");
+                CHECK(!results[1].ok);
+                CHECK(results[1].error.find("unsupported TLD") != std::string::npos);
+            }
+        }
+    }
+
+    // Case 2: CLI exits 1 with 1 valid domain + 1 omitted domain
+    {
+        auto promise = makeBatchPromise();
+        auto future = promise->get_future();
+        client.lookupRegistration({"good-only.example", "omitted-batch.example"}, spamkiller::core::OpSecMode::Passive,
+            [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+        CHECK(future.wait_for(5s) == std::future_status::ready);
+        if (future.wait_for(0s) == std::future_status::ready) {
+            const auto results = future.get();
+            CHECK(results.size() == 2U);
+            if (results.size() == 2U) {
+                CHECK(results[0].target == "good-only.example");
+                CHECK(results[0].ok);
+                CHECK(results[1].target == "omitted-batch.example");
+                CHECK(!results[1].ok);
+                CHECK(!results[1].error.empty());
+            }
+        }
+    }
+}
+
+void testDnsAresSplitCnameChaseAndLoop() {
+    FakeDnsServer server;
+    const std::string dkim_qname = "selector1._domainkey.m365-demo.example";
+    const std::string dkim_cname_target = "selector1-demo._domainkey.ab12cd34ef56gh78ij.d-v1.dkim.mail.example";
+    const std::string dkim_txt = "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A";
+
+    // Query 1 returns ONLY CNAME; Query 2 returns TXT at the high-entropy provider CNAME target.
+    server.addAnswer(dkim_qname, 5, dkim_cname_target, 30);
+    server.addAnswer(dkim_cname_target, 16, dkim_txt, 30);
+
+    // Passive identity-leak CNAME target must be blocked before hitting DNS.
+    server.addAnswer("selector2._domainkey.m365-demo.example", 5, "recipient.tracker.example", 30);
+    server.addAnswer("recipient.tracker.example", 16, "v=DKIM1; k=rsa; p=LEAKED", 30);
+
+    // CNAME loop: loop-a -> loop-b -> loop-a must terminate cleanly without hanging.
+    server.addAnswer("loop-a.cname-demo.example", 5, "loop-b.cname-demo.example", 30);
+    server.addAnswer("loop-b.cname-demo.example", 5, "loop-a.cname-demo.example", 30);
+
+    // Multi-hop CNAME chase for A record.
+    server.addAnswer("alias1.cname-demo.example", 5, "alias2.cname-demo.example", 30);
+    server.addAnswer("alias2.cname-demo.example", 5, "host.cname-demo.example", 30);
+    server.addAnswer("host.cname-demo.example", 1, "203.0.113.44", 30);
+
+    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    CHECK(psl_path.has_value());
+    spamkiller::core::PslLookup psl;
+    CHECK(psl_path && psl.loadFromFile(*psl_path));
+
+    TempDir temp("dnscname");
+    spamkiller::store::Store store;
+    std::string err;
+    CHECK(store.open(temp.path, &err));
+
+    spamkiller::net::NetReactor reactor;
+    spamkiller::net::DnsAresOptions opts;
+    opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
+    opts.timeout_ms = 500;
+    opts.tries = 1;
+    opts.store = &store;
+    opts.psl = &psl;
+    opts.user_identities = {"recipient@victim.example"};
+    spamkiller::net::DnsAresClient dns(reactor, opts);
+    CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
+
+    auto wait_response = [&](const std::string& name, spamkiller::core::DnsRecordType type, spamkiller::core::OpSecMode mode) {
+        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        auto future = promise->get_future();
+        dns.resolve(name, type, mode,
+            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+        CHECK(future.wait_for(4s) == std::future_status::ready);
+        if (future.wait_for(0s) != std::future_status::ready) {
+            return spamkiller::core::DnsResponse{};
+        }
+        return future.get();
+    };
+
+    // Confirm the CNAME target itself would be considered high-entropy by canary detection,
+    // yet Passive CNAME chasing still succeeds because the initial query passed and no user identity leaked.
+    CHECK(spamkiller::core::detectCanaryDomain(dkim_cname_target, psl, opts.user_identities).is_canary);
+
+    const auto chased = wait_response(dkim_qname, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
+    CHECK(chased.status == spamkiller::core::DnsStatus::Ok);
+    bool found_dkim_txt = false;
+    for (const auto& rec : chased.records) {
+        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == dkim_txt) {
+            found_dkim_txt = true;
+        }
+    }
+    CHECK(found_dkim_txt);
+    CHECK(server.queryCount(dkim_qname + "/16") == 1);
+    CHECK(server.queryCount(dkim_cname_target + "/16") == 1);
+
+    // Chased result is cached under the original query key (no second wire query).
+    const auto cached_chased = wait_response(dkim_qname, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
+    CHECK(cached_chased.status == spamkiller::core::DnsStatus::Ok);
+    CHECK(server.queryCount(dkim_qname + "/16") == 1);
+    CHECK(server.queryCount(dkim_cname_target + "/16") == 1);
+
+    // Passive mode still blocks a CNAME target containing a user_identities derivative.
+    const auto identity_blocked = wait_response(
+        "selector2._domainkey.m365-demo.example",
+        spamkiller::core::DnsRecordType::TXT,
+        spamkiller::core::OpSecMode::Passive);
+    CHECK(identity_blocked.status == spamkiller::core::DnsStatus::SkippedCanaryRisk);
+    CHECK(server.queryCount("recipient.tracker.example/16") == 0);
+
+    // Multi-hop A chase succeeds.
+    const auto chased_a = wait_response("alias1.cname-demo.example", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Passive);
+    CHECK(chased_a.status == spamkiller::core::DnsStatus::Ok);
+    bool found_ip = false;
+    for (const auto& rec : chased_a.records) {
+        if (rec.type == spamkiller::core::DnsRecordType::A && rec.value == "203.0.113.44") {
+            found_ip = true;
+        }
+    }
+    CHECK(found_ip);
+
+    // CNAME loop terminates cleanly without hanging and produces no TXT record.
+    const auto looped = wait_response("loop-a.cname-demo.example", spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
+    bool loop_has_txt = false;
+    for (const auto& rec : looped.records) {
+        if (rec.type == spamkiller::core::DnsRecordType::TXT) {
+            loop_has_txt = true;
+        }
+    }
+    CHECK(!loop_has_txt);
+    CHECK(server.queryCount("loop-a.cname-demo.example/16") == 1);
+    CHECK(server.queryCount("loop-b.cname-demo.example/16") == 1);
+
+    store.close();
+}
+
+void testCanaryYyyymmddDateExemption() {
+    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    CHECK(psl_path.has_value());
+    spamkiller::core::PslLookup psl;
+    CHECK(psl_path && psl.loadFromFile(*psl_path));
+
+    // Valid YYYYMMDD dates (including leap-year Feb 29) are NOT canary.
+    CHECK(!spamkiller::core::detectCanarySubdomain("20260707").is_canary);
+    CHECK(!spamkiller::core::detectCanarySubdomain("20230601").is_canary);
+    CHECK(!spamkiller::core::detectCanarySubdomain("20240229").is_canary);
+    CHECK(!spamkiller::core::detectCanaryDomain("20260707._domainkey.sender.example", psl).is_canary);
+    CHECK(!spamkiller::core::detectCanaryDomain("20230601._domainkey.sender.example", psl).is_canary);
+    CHECK(!spamkiller::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl).is_canary);
+
+    // Random 8+ digit subscriber IDs and invalid calendar dates MUST still be flagged as canary.
+    CHECK(spamkiller::core::detectCanarySubdomain("84920173").is_canary);
+    CHECK(spamkiller::core::detectCanarySubdomain("12345678").is_canary);
+    CHECK(spamkiller::core::detectCanarySubdomain("99999999").is_canary);
+    CHECK(spamkiller::core::detectCanarySubdomain("20261301").is_canary);
+    CHECK(spamkiller::core::detectCanarySubdomain("20261345").is_canary);
+    CHECK(spamkiller::core::detectCanarySubdomain("20250229").is_canary);
+    CHECK(spamkiller::core::detectCanaryDomain("84920173._domainkey.sender.example", psl).is_canary);
+    CHECK(spamkiller::core::detectCanaryDomain("12345678.tracker.example", psl).is_canary);
+    CHECK(spamkiller::core::detectCanaryDomain("20261301.tracker.example", psl).is_canary);
+
+    // user_identities matches MUST still trigger canary detection even alongside a valid YYYYMMDD label.
+    const std::vector<std::string> identities = {"tenant-co@victim.example", "alice@recipient.example"};
+    const auto id_match_1 = spamkiller::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl, identities);
+    CHECK(id_match_1.is_canary);
+    CHECK(std::find(id_match_1.reasons.begin(), id_match_1.reasons.end(), "user_identity_match") != id_match_1.reasons.end());
+
+    const auto id_match_2 = spamkiller::core::detectCanaryDomain("alice.20260707.sender.example", psl, identities);
+    CHECK(id_match_2.is_canary);
+    CHECK(std::find(id_match_2.reasons.begin(), id_match_2.reasons.end(), "user_identity_match") != id_match_2.reasons.end());
+}
+
 } // namespace
 
 int main() {
@@ -1334,6 +1733,10 @@ int main() {
     testWhodisCliFallback();
     testReviewRegressions();
     testWhodisNestedRdapEntities();
+    testWhodisProtocolV6AndStreamingItem();
+    testWhodisCliPartialFailure();
+    testDnsAresSplitCnameChaseAndLoop();
+    testCanaryYyyymmddDateExemption();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";

@@ -353,6 +353,40 @@ bool isBase32Char(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7');
 }
 
+bool isValidYyyymmddDate(std::string_view label) noexcept {
+    if (label.size() != 8U) {
+        return false;
+    }
+    for (char c : label) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    const int year = (label[0] - '0') * 1000 +
+                     (label[1] - '0') * 100 +
+                     (label[2] - '0') * 10 +
+                     (label[3] - '0');
+    const int month = (label[4] - '0') * 10 + (label[5] - '0');
+    const int day = (label[6] - '0') * 10 + (label[7] - '0');
+    if (year < 1990 || year > 2099) {
+        return false;
+    }
+    if (month < 1 || month > 12) {
+        return false;
+    }
+    static constexpr std::array<int, 12> kDaysInMonth = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+    int max_day = kDaysInMonth[static_cast<std::size_t>(month - 1)];
+    if (month == 2) {
+        const bool leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        if (leap) {
+            max_day = 29;
+        }
+    }
+    return day >= 1 && day <= max_day;
+}
+
 bool hasDecimalRunAtLeast(std::string_view s, std::size_t min_len) noexcept {
     std::size_t run = 0;
     for (char c : s) {
@@ -878,7 +912,10 @@ CanaryCheckResult detectCanarySubdomain(
     const std::string lower = toLowerAscii(subdomain_prefix);
     std::vector<std::string> labels;
     std::string concat;
+    std::string identity_concat;
+    std::size_t concat_label_count = 0;
     concat.reserve(lower.size());
+    identity_concat.reserve(lower.size());
 
     auto isDnsProtocolLabel = [](std::string_view lbl) noexcept {
         return lbl == "_domainkey" || lbl == "_dmarc" || lbl == "_spf" ||
@@ -894,7 +931,11 @@ CanaryCheckResult detectCanarySubdomain(
             : std::string_view(lower).substr(pos, dot - pos);
         if (!lbl.empty() && !isDnsProtocolLabel(lbl)) {
             labels.emplace_back(lbl);
-            concat.append(lbl);
+            identity_concat.append(lbl);
+            if (!isValidYyyymmddDate(lbl)) {
+                concat.append(lbl);
+                ++concat_label_count;
+            }
         }
         if (dot == std::string::npos) {
             break;
@@ -906,18 +947,20 @@ CanaryCheckResult detectCanarySubdomain(
         return result;
     }
 
-    auto checkCandidate = [&](std::string_view candidate, std::string_view scope) {
+    auto checkCandidate = [&](std::string_view candidate, std::string_view scope, bool skip_run_checks) {
         if (candidate.size() >= 12U && shannonEntropy(candidate) > 3.3) {
             pushUnique(result.reasons, std::string("high_entropy_") + std::string(scope));
         }
-        if (hasDecimalRunAtLeast(candidate, 8U)) {
-            pushUnique(result.reasons, std::string("decimal_run_") + std::string(scope));
-        }
-        if (hasHexRunAtLeast(candidate, 8U)) {
-            pushUnique(result.reasons, std::string("hex_run_") + std::string(scope));
-        }
-        if (hasBase32RunAtLeast(candidate, 8U)) {
-            pushUnique(result.reasons, std::string("base32_run_") + std::string(scope));
+        if (!skip_run_checks) {
+            if (hasDecimalRunAtLeast(candidate, 8U)) {
+                pushUnique(result.reasons, std::string("decimal_run_") + std::string(scope));
+            }
+            if (hasHexRunAtLeast(candidate, 8U)) {
+                pushUnique(result.reasons, std::string("hex_run_") + std::string(scope));
+            }
+            if (hasBase32RunAtLeast(candidate, 8U)) {
+                pushUnique(result.reasons, std::string("base32_run_") + std::string(scope));
+            }
         }
         if (containsUuidPattern(candidate)) {
             pushUnique(result.reasons, std::string("uuid_") + std::string(scope));
@@ -925,18 +968,18 @@ CanaryCheckResult detectCanarySubdomain(
     };
 
     for (const auto& lbl : labels) {
-        checkCandidate(lbl, "label");
+        checkCandidate(lbl, "label", isValidYyyymmddDate(lbl));
     }
-    if (labels.size() >= 2U) {
-        checkCandidate(concat, "concat");
+    if (concat_label_count >= 2U) {
+        checkCandidate(concat, "concat", false);
     }
 
     // Check against user_identities derivatives across single and concatenated labels
     if (!user_identities.empty()) {
         const auto needles = buildIdentityNeedles(user_identities);
-        const std::string concat_alnum = stripNonAlnumLower(concat);
+        const std::string concat_alnum = stripNonAlnumLower(identity_concat);
         for (const auto& needle : needles) {
-            bool matched = (concat.find(needle) != std::string::npos) ||
+            bool matched = (identity_concat.find(needle) != std::string::npos) ||
                            (concat_alnum.find(needle) != std::string::npos);
             if (!matched) {
                 for (const auto& lbl : labels) {

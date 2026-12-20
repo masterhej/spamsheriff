@@ -1234,6 +1234,48 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
         pushUnique(out.why_held, "NON_GLOBAL_UNICAST_IP_BLOCKED");
     }
 
+    // Never report the user's own identity/recipient domain (skipping shared freemail/benign/verified operators).
+    auto checkUserIdentityDomain = [&](std::string_view raw_ident) {
+        std::string dom = extractEmailDomain(raw_ident);
+        if (dom.empty()) {
+            const std::string norm = normalizeDomain(raw_ident);
+            if (norm.find('.') != std::string::npos && norm.find('@') == std::string::npos) {
+                dom = norm;
+            }
+        }
+        if (dom.empty()) {
+            return;
+        }
+        const std::string reg = registrableOf(dom, input.psl);
+        const std::string guard_dom = !reg.empty() ? reg : dom;
+        if (guard_dom.empty() ||
+            isFreemailDomain(guard_dom) ||
+            isBenignDomain(guard_dom) ||
+            findVerifiedOperator({}, guard_dom, 0U) != nullptr) {
+            return;
+        }
+        if (!resource_is_ip && !resource_host.empty() &&
+            domainMatchesSuffix(resource_host, guard_dom)) {
+            gate8_ok = false;
+            pushUnique(out.why_held, "SELF_IDENTITY_DOMAIN_GUARD_BLOCKED");
+        }
+        if (!contact_dom_low.empty() &&
+            domainMatchesSuffix(contact_dom_low, guard_dom)) {
+            gate8_ok = false;
+            pushUnique(out.why_held, "SELF_IDENTITY_DOMAIN_GUARD_BLOCKED");
+        }
+    };
+    for (const auto& uid : input.user_identities) {
+        if (!uid.email_lower.empty()) {
+            checkUserIdentityDomain(uid.email_lower);
+        }
+        for (const auto& alias : uid.aliases) {
+            if (!alias.empty()) {
+                checkUserIdentityDomain(alias);
+            }
+        }
+    }
+
     if (!resource_is_ip && !resource_host.empty() && isBenignDomain(resource_host)) {
         gate8_ok = false;
         pushUnique(out.why_held, "BENIGN_DOMAIN_GUARD_BLOCKED");

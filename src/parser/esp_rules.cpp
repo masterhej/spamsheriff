@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -158,6 +159,80 @@ std::string findFirstHeaderValue(const core::ParsedMessage& msg, std::string_vie
         }
     }
     return {};
+}
+
+std::string extractJsonScalarString(
+    const nuski::core::JsonValue::Object& obj,
+    const std::string& key) {
+    const auto it = obj.find(key);
+    if (it == obj.end()) {
+        return {};
+    }
+    if (const auto* s = it->second.getIf<std::string>(); s != nullptr) {
+        return std::string(trimAscii(*s));
+    }
+    const std::string serialized = it->second.serialize();
+    if (!serialized.empty() && serialized != "null" && serialized != "true" &&
+        serialized != "false" && serialized.front() != '{' && serialized.front() != '[' &&
+        serialized.front() != '"') {
+        return serialized;
+    }
+    return {};
+}
+
+std::optional<std::string> decodeSparkPostMsfblTenant(std::string_view raw_val) {
+    const std::size_t pipe = raw_val.find('|');
+    if (pipe == std::string_view::npos || pipe + 1U >= raw_val.size()) {
+        return std::nullopt;
+    }
+
+    const std::string_view encoded = raw_val.substr(pipe + 1U);
+    std::string cleaned_b64;
+    cleaned_b64.reserve(encoded.size() + 3U);
+    for (char c : encoded) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        if (c == '-') {
+            cleaned_b64.push_back('+');
+        } else if (c == '_') {
+            cleaned_b64.push_back('/');
+        } else {
+            cleaned_b64.push_back(c);
+        }
+    }
+    if (cleaned_b64.empty() || (cleaned_b64.size() % 4U) == 1U) {
+        return std::nullopt;
+    }
+    while ((cleaned_b64.size() % 4U) != 0U) {
+        cleaned_b64.push_back('=');
+    }
+
+    const auto decoded = core::base64Decode(cleaned_b64);
+    if (!decoded.has_value() || decoded->empty()) {
+        return std::nullopt;
+    }
+
+    const std::string_view json_sv(
+        reinterpret_cast<const char*>(decoded->data()), decoded->size());
+    const auto parsed = nuski::core::JsonValue::parse(json_sv);
+    if (!parsed.has_value()) {
+        return std::nullopt;
+    }
+    const auto* obj = parsed->getIf<nuski::core::JsonValue::Object>();
+    if (obj == nullptr) {
+        return std::nullopt;
+    }
+
+    const std::string customer_id = extractJsonScalarString(*obj, "customer_id");
+    if (customer_id.empty()) {
+        return std::nullopt;
+    }
+    const std::string subaccount_id = extractJsonScalarString(*obj, "subaccount_id");
+    if (!subaccount_id.empty() && subaccount_id != "0") {
+        return customer_id + "/sub:" + subaccount_id;
+    }
+    return customer_id;
 }
 
 std::string splitAndPick(std::string_view value, std::string_view delimiter, std::size_t idx) {
@@ -651,10 +726,18 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
         if (!rule.tenant_extract.header.empty()) {
             const std::string raw_hdr_val = findFirstHeaderValue(msg, rule.tenant_extract.header);
             if (!raw_hdr_val.empty()) {
-                m.tenant_id = core::sanitizeUtf8(splitAndPick(
-                    raw_hdr_val,
-                    rule.tenant_extract.delimiter,
-                    rule.tenant_extract.field_index));
+                if (rule.id == "sparkpost" && rule.tenant_extract.header == "x-msfbl") {
+                    if (const auto sp_tenant = decodeSparkPostMsfblTenant(raw_hdr_val);
+                        sp_tenant.has_value() && !sp_tenant->empty()) {
+                        m.tenant_id = core::sanitizeUtf8(*sp_tenant);
+                    }
+                }
+                if (m.tenant_id.empty()) {
+                    m.tenant_id = core::sanitizeUtf8(splitAndPick(
+                        raw_hdr_val,
+                        rule.tenant_extract.delimiter,
+                        rule.tenant_extract.field_index));
+                }
             }
         }
         // SendGrid embeds its numeric customer account ID in VERP Return-Path

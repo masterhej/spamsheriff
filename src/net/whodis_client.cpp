@@ -739,7 +739,7 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             if (auto self = weak.lock()) {
                 if (!self->closing && self->hello_generation == gen &&
                     self->transportState() == WhodisTransportState::EngineHandshaking) {
-                    self->handleEngineFailure("timed out waiting for whodis protocol v5 hello");
+                    self->handleEngineFailure("timed out waiting for whodis protocol v5/v6 hello");
                 }
             }
         });
@@ -887,7 +887,8 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             return;
         }
 
-        if (stringMember(root, "method") == "progress") {
+        const std::string method = stringMember(root, "method");
+        if (method == "progress" || method == "item") {
             return;
         }
         const std::string id = jsonIdToString(memberOf(root, "id"));
@@ -900,8 +901,10 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         const JsonValue* result_value = memberOf(root, "result");
         if (id.find("-hello-") != std::string::npos) {
             const auto* result = result_value != nullptr ? objectOf(*result_value) : nullptr;
-            if (error_value != nullptr || result == nullptr || intMember(result, "protocol_version", -1) != 5) {
-                handleEngineFailure("whodis hello did not confirm protocol_version 5");
+            const int64_t protocol_version = result != nullptr ? intMember(result, "protocol_version", -1) : -1;
+            if (error_value != nullptr || result == nullptr ||
+                (protocol_version != 5 && protocol_version != 6)) {
+                handleEngineFailure("whodis hello did not confirm protocol_version 5 or 6");
                 return;
             }
             reactor.cancelTimer(hello_timer);
@@ -1631,7 +1634,7 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         chunk->terminal = true;
 
         std::vector<core::WhodisResult> results;
-        if (job->exit_status == 0 && !job->output.empty()) {
+        if (job->exit_status != -2 && !job->output.empty()) {
             results = parseCliOutput(job->output, *chunk);
         }
         if (results.empty()) {
@@ -1650,87 +1653,157 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
     }
 
     std::vector<core::WhodisResult> parseCliOutput(const std::string& output, const Chunk& chunk) {
-        std::vector<core::WhodisResult> out;
         const std::string text(trimView(output));
         if (text.empty()) {
-            return out;
+            return {};
         }
 
-        auto append_engine_items = [&](const JsonValue::Array& items) {
-            for (size_t i = 0; i < items.size() && i < chunk.targets.size(); ++i) {
-                const auto* item = objectOf(items[i]);
-                if (item != nullptr) {
-                    out.push_back(parseRunItem(*item, chunk.targets[i].second));
+        std::vector<core::WhodisResult> parsed_results(chunk.targets.size());
+        std::vector<bool> matched(chunk.targets.size(), false);
+        std::unordered_map<std::string, std::deque<size_t>> by_target;
+        for (size_t i = 0; i < chunk.targets.size(); ++i) {
+            by_target[core::toLowerAscii(trimView(chunk.targets[i].second))].push_back(i);
+        }
+        size_t matched_count = 0;
+
+        auto assign_slot = [&](std::string_view raw_input, size_t fallback_index) -> std::optional<size_t> {
+            const std::string norm_input = core::toLowerAscii(trimView(raw_input));
+            if (!norm_input.empty()) {
+                auto it = by_target.find(norm_input);
+                if (it != by_target.end()) {
+                    while (!it->second.empty() && matched[it->second.front()]) {
+                        it->second.pop_front();
+                    }
+                    if (!it->second.empty()) {
+                        const size_t slot = it->second.front();
+                        it->second.pop_front();
+                        return slot;
+                    }
                 }
+                return std::nullopt;
             }
+            if (fallback_index < chunk.targets.size() && !matched[fallback_index]) {
+                return fallback_index;
+            }
+            return std::nullopt;
+        };
+
+        auto parse_cli_item = [&](const JsonValue::Object& item, size_t fallback_index) -> bool {
+            const std::string raw_input = stringMember(&item, "input");
+            const auto slot = assign_slot(raw_input, fallback_index);
+            if (!slot.has_value()) {
+                return false;
+            }
+            const std::string& fallback_target = chunk.targets[*slot].second;
+            if (objectMember(&item, "report") != nullptr) {
+                auto res = parseRunItem(item, fallback_target);
+                if (res.error.empty()) {
+                    const std::string top_err = stringMember(&item, "error");
+                    if (!top_err.empty()) {
+                        res.error = top_err;
+                        res.ok = false;
+                    }
+                }
+                parsed_results[*slot] = std::move(res);
+            } else if (const auto* lookup = objectMember(&item, "result")) {
+                JsonValue::Object report;
+                report.emplace("operation", JsonValue("registration"));
+                report.emplace("registration", JsonValue(*lookup));
+                JsonValue::Object pseudo;
+                pseudo.emplace("input", JsonValue(raw_input.empty() ? fallback_target : raw_input));
+                pseudo.emplace("report", JsonValue(std::move(report)));
+                if (const auto* raw_sources = memberOf(&item, "raw_sources")) {
+                    pseudo.emplace("raw_sources", *raw_sources);
+                }
+                parsed_results[*slot] = parseRunItem(pseudo, fallback_target);
+            } else if (objectMember(&item, "registration") != nullptr) {
+                JsonValue::Object pseudo;
+                pseudo.emplace("input", JsonValue(raw_input.empty() ? fallback_target : raw_input));
+                pseudo.emplace("report", JsonValue(item));
+                parsed_results[*slot] = parseRunItem(pseudo, fallback_target);
+            } else {
+                std::string err_msg = stringMember(&item, "error");
+                if (err_msg.empty()) {
+                    if (const auto* err_obj = objectMember(&item, "error")) {
+                        err_msg = stringMember(err_obj, "message");
+                    }
+                }
+                if (err_msg.empty() && raw_input.empty()) {
+                    return false;
+                }
+                core::WhodisResult failed;
+                failed.target = fallback_target;
+                failed.ok = false;
+                failed.error = err_msg.empty() ? "whodis CLI item failed" : err_msg;
+                failed.fetched_at = unixNow();
+                parsed_results[*slot] = std::move(failed);
+            }
+            matched[*slot] = true;
+            ++matched_count;
+            return true;
         };
 
         if (const auto parsed = JsonValue::parse(text); parsed.has_value()) {
             if (const auto* root = objectOf(*parsed)) {
                 if (const auto* engine_items = arrayMember(root, "items")) {
-                    bool engine_shape = false;
-                    if (!engine_items->empty()) {
-                        const auto* first = objectOf(engine_items->front());
-                        engine_shape = first != nullptr && objectMember(first, "report") != nullptr;
-                    }
-                    if (engine_shape) {
-                        append_engine_items(*engine_items);
-                    } else {
-                        for (size_t i = 0; i < engine_items->size() && i < chunk.targets.size(); ++i) {
-                            const auto* item = objectOf((*engine_items)[i]);
-                            if (item == nullptr) {
-                                continue;
-                            }
-                            const auto* lookup = objectMember(item, "result");
-                            if (lookup == nullptr) {
-                                continue;
-                            }
-                            JsonValue::Object report;
-                            report.emplace("operation", JsonValue("registration"));
-                            report.emplace("registration", JsonValue(*lookup));
-                            JsonValue::Object pseudo;
-                            pseudo.emplace("input", JsonValue(stringMember(item, "input")));
-                            pseudo.emplace("report", JsonValue(std::move(report)));
-                            out.push_back(parseRunItem(pseudo, chunk.targets[i].second));
+                    for (size_t i = 0; i < engine_items->size(); ++i) {
+                        if (const auto* item = objectOf((*engine_items)[i])) {
+                            (void)parse_cli_item(*item, i);
                         }
                     }
                 } else if (const auto* reports = arrayMember(root, "reports")) {
-                    for (size_t i = 0; i < reports->size() && i < chunk.targets.size(); ++i) {
+                    for (size_t i = 0; i < reports->size(); ++i) {
                         const auto* report_value = objectOf((*reports)[i]);
                         if (report_value == nullptr) {
                             continue;
                         }
+                        const std::string raw_input = stringMember(report_value, "input");
+                        const auto slot = assign_slot(raw_input, i);
+                        if (!slot.has_value()) {
+                            continue;
+                        }
                         JsonValue::Object pseudo;
-                        pseudo.emplace("input", JsonValue(chunk.targets[i].second));
+                        pseudo.emplace("input", JsonValue(chunk.targets[*slot].second));
                         pseudo.emplace("report", JsonValue(*report_value));
-                        out.push_back(parseRunItem(pseudo, chunk.targets[i].second));
+                        parsed_results[*slot] = parseRunItem(pseudo, chunk.targets[*slot].second);
+                        matched[*slot] = true;
+                        ++matched_count;
                     }
                 } else if (objectMember(root, "registration") != nullptr) {
-                    JsonValue::Object pseudo;
-                    pseudo.emplace("input", JsonValue(chunk.targets.empty() ? std::string() : chunk.targets[0].second));
-                    pseudo.emplace("report", JsonValue(*root));
-                    out.push_back(parseRunItem(pseudo, chunk.targets.empty() ? std::string() : chunk.targets[0].second));
+                    const std::string raw_input = stringMember(root, "input");
+                    const auto slot = assign_slot(raw_input, 0U);
+                    if (slot.has_value()) {
+                        JsonValue::Object pseudo;
+                        pseudo.emplace("input", JsonValue(chunk.targets[*slot].second));
+                        pseudo.emplace("report", JsonValue(*root));
+                        parsed_results[*slot] = parseRunItem(pseudo, chunk.targets[*slot].second);
+                        matched[*slot] = true;
+                        ++matched_count;
+                    }
+                }
+            } else if (const auto* root_array = arrayOf(*parsed)) {
+                for (size_t i = 0; i < root_array->size(); ++i) {
+                    if (const auto* item = objectOf((*root_array)[i])) {
+                        (void)parse_cli_item(*item, i);
+                    }
                 }
             }
         }
 
-        if (out.empty()) {
+        if (matched_count == 0U) {
             std::string_view rest(text);
             size_t line_index = 0;
-            while (!rest.empty() && line_index < chunk.targets.size()) {
+            while (!rest.empty()) {
                 const size_t newline = rest.find('\n');
                 const std::string_view line = trimView(rest.substr(0, newline));
                 if (!line.empty()) {
                     if (const auto parsed_line = JsonValue::parse(line); parsed_line.has_value()) {
                         if (const auto* object = objectOf(*parsed_line)) {
-                            if (objectMember(object, "report") != nullptr) {
-                                out.push_back(parseRunItem(*object, chunk.targets[line_index].second));
-                                ++line_index;
-                            } else if (objectMember(object, "registration") != nullptr) {
-                                JsonValue::Object pseudo;
-                                pseudo.emplace("input", JsonValue(chunk.targets[line_index].second));
-                                pseudo.emplace("report", JsonValue(*object));
-                                out.push_back(parseRunItem(pseudo, chunk.targets[line_index].second));
+                            if (objectMember(object, "report") != nullptr ||
+                                objectMember(object, "registration") != nullptr ||
+                                objectMember(object, "result") != nullptr ||
+                                (!stringMember(object, "input").empty() && !stringMember(object, "error").empty())) {
+                                (void)parse_cli_item(*object, line_index);
                                 ++line_index;
                             }
                         }
@@ -1743,14 +1816,20 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             }
         }
 
-        while (out.size() < chunk.targets.size()) {
-            core::WhodisResult missing;
-            missing.target = chunk.targets[out.size()].second;
-            missing.error = "whodis CLI output omitted target result";
-            missing.fetched_at = unixNow();
-            out.push_back(std::move(missing));
+        if (matched_count == 0U) {
+            return {};
         }
-        return out;
+
+        for (size_t i = 0; i < chunk.targets.size(); ++i) {
+            if (!matched[i]) {
+                core::WhodisResult missing;
+                missing.target = chunk.targets[i].second;
+                missing.error = "whodis CLI output omitted target result";
+                missing.fetched_at = unixNow();
+                parsed_results[i] = std::move(missing);
+            }
+        }
+        return parsed_results;
     }
 
     void cancelRunOnReactor(uint64_t handle) {

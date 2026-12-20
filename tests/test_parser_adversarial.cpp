@@ -465,6 +465,131 @@ void testMimeParserAndHardCaps(
         CHECK(!hasWarning(p.parser_warnings, "mime_decoded_size_cap_exceeded"));
         CHECK(hasUrlHost(p.urls, "chunk.evil.example"));
     }
+
+    // 10. RFC 3464 Bounce / NDR detection, URL isolation, recipient_domain priority, and benign products.office.com
+    {
+        CHECK(url_ext.isBenignDomain("products.office.com"));
+
+        const std::string ndr_raw =
+            "Return-Path: <>\r\n"
+            "Delivered-To: Victim@Corp-Recipient.Example\r\n"
+            "Envelope-To: alias@env-recipient.example\r\n"
+            "X-Original-To: orig@orig-recipient.example\r\n"
+            "From: Mail Delivery Subsystem <MAILER-DAEMON@relay.example>\r\n"
+            "To: victim@to-recipient.example\r\n"
+            "Subject: Undelivered Mail Returned to Sender\r\n"
+            "MIME-Version: 1.0\r\n"
+            "Content-Type: multipart/report; report-type=Delivery-Status; boundary=\"NDR-B1\"\r\n\r\n"
+            "--NDR-B1\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            "Delivery failed. Diagnostic info: https://bounce-info.relay.example/txid=1\r\n"
+            "Outer wrapper SaaS link: https://outer-ndr.vercel.app/status\r\n"
+            "--NDR-B1\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n"
+            "<html><body><img src=\"https://products.office.com/ndr-logo.png\">"
+            "<a href=\"https://bounce-info.relay.example/html-help\">Help</a></body></html>\r\n"
+            "--NDR-B1\r\n"
+            "Content-Type: message/delivery-status\r\n\r\n"
+            "Reporting-MTA: dns; mx.relay.example\r\n"
+            "Action: failed\r\n"
+            "Status: 5.1.1\r\n"
+            "--NDR-B1\r\n"
+            "Content-Type: message/rfc822\r\n\r\n"
+            "From: spoofed@victim-brand.example\r\n"
+            "To: bounced-target@remote.example\r\n"
+            "Subject: Verify account\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n"
+            "<html><body><a href=\"https://lure-test.netlify.app/verify\">Verify</a></body></html>\r\n"
+            "--NDR-B1--\r\n";
+
+        const auto parsed = parser.parse(ndr_raw, opts);
+        CHECK(parsed.is_bounce_ndr);
+        CHECK(parsed.recipient_domain == "corp-recipient.example");
+        CHECK(!hasUrlHost(parsed.urls, "bounce-info.relay.example"));
+        CHECK(!hasUrlHost(parsed.urls, "outer-ndr.vercel.app"));
+        CHECK(!hasUrlHost(parsed.urls, "products.office.com"));
+        CHECK(hasUrlHost(parsed.urls, "lure-test.netlify.app"));
+
+        bool saw_netlify = false;
+        bool saw_vercel = false;
+        for (const auto& s : parsed.saas_matches) {
+            if (s.provider_id == "netlify" && s.resource_id == "lure-test") {
+                saw_netlify = true;
+            } else if (s.provider_id == "vercel") {
+                saw_vercel = true;
+            }
+        }
+        CHECK(saw_netlify);
+        CHECK(!saw_vercel);
+    }
+
+    // Heuristic NDR detection (null Return-Path + Auto-Submitted / mailer-daemon + rfc822 / rfc822-headers)
+    {
+        const std::string heuristic_ndr_with_rfc822 =
+            "Return-Path: <>\r\n"
+            "Auto-Submitted: auto-replied\r\n"
+            "From: noreply@relay.example\r\n"
+            "Content-Type: multipart/mixed; boundary=\"HN1\"\r\n\r\n"
+            "--HN1\r\n"
+            "Content-Type: text/plain\r\n\r\n"
+            "Bounce wrapper https://outer-wrapper.relay.example/diag\r\n"
+            "--HN1\r\n"
+            "Content-Type: message/rfc822\r\n\r\n"
+            "From: phish@sender.example\r\n"
+            "Subject: Original\r\n\r\n"
+            "Embedded payload https://inner-payload.evil.example/go\r\n"
+            "--HN1--\r\n";
+        const auto p_h1 = parser.parse(heuristic_ndr_with_rfc822, opts);
+        CHECK(p_h1.is_bounce_ndr);
+        CHECK(!hasUrlHost(p_h1.urls, "outer-wrapper.relay.example"));
+        CHECK(hasUrlHost(p_h1.urls, "inner-payload.evil.example"));
+
+        // NDR with text/rfc822-headers only (no embedded message/rfc822) keeps outer URLs without crashing
+        const std::string headers_only_ndr =
+            "Return-Path: <>\r\n"
+            "From: Postmaster <postmaster@relay.example>\r\n"
+            "Content-Type: multipart/mixed; boundary=\"HN2\"\r\n\r\n"
+            "--HN2\r\n"
+            "Content-Type: text/plain\r\n\r\n"
+            "Notice https://headers-only.relay.example/info\r\n"
+            "--HN2\r\n"
+            "Content-Type: text/rfc822-headers\r\n\r\n"
+            "From: sender@evil.example\r\n"
+            "Subject: Original\r\n"
+            "--HN2--\r\n";
+        const auto p_h2 = parser.parse(headers_only_ndr, opts);
+        CHECK(p_h2.is_bounce_ndr);
+        CHECK(hasUrlHost(p_h2.urls, "headers-only.relay.example"));
+    }
+
+    // recipient_domain priority order: trusted envelope headers only (Delivered-To > Envelope-To > X-Original-To);
+    // untrusted To: header alone must NOT populate recipient_domain (prevents spammer self-guard spoofing).
+    {
+        const auto p_env = parser.parse(
+            "Envelope-To: <u@Env.Example>\r\nX-Original-To: u@orig.example\r\nTo: u@to.example\r\n\r\nhi\r\n",
+            opts);
+        CHECK(p_env.recipient_domain == "env.example");
+
+        const auto p_orig = parser.parse(
+            "X-Original-To: u@Orig.Example\r\nTo: u@to.example\r\n\r\nhi\r\n",
+            opts);
+        CHECK(p_orig.recipient_domain == "orig.example");
+
+        const auto p_single_to = parser.parse(
+            "To: \"Doe, Jane\" <jane@Single-To.Example>\r\n\r\nhi\r\n",
+            opts);
+        CHECK(p_single_to.recipient_domain.empty());
+
+        const auto p_multi_to = parser.parse(
+            "To: a@one.example, b@two.example\r\n\r\nhi\r\n",
+            opts);
+        CHECK(p_multi_to.recipient_domain.empty());
+
+        const auto p_dup_to = parser.parse(
+            "To: a@one.example\r\nTo: b@two.example\r\n\r\nhi\r\n",
+            opts);
+        CHECK(p_dup_to.recipient_domain.empty());
+    }
 }
 
 void testUrlDeobfuscator(
@@ -975,6 +1100,104 @@ void testEspAndSaasRules(
     for (const auto& m : saas_matches) {
         CHECK(m.url.find("compute-1.amazonaws.com") == std::string::npos);
         CHECK(m.url.find("/document/d/12345") == std::string::npos);
+    }
+
+    // 4. SparkPost X-MSFBL base64 JSON customer_id decoding (with whitespace & subaccount_id)
+    {
+        auto b64 = [](std::string_view s) {
+            return spamkiller::core::base64Encode(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+        };
+        const std::string sp_json = R"({"r":"victim@corp.example","customer_id":"8845","subaccount_id":"0"})";
+        const std::string sp_b64 = b64(sp_json);
+        const std::string sp_folded =
+            sp_b64.substr(0, 12U) + "\r\n " + sp_b64.substr(12U);
+        const std::string sp_raw =
+            "X-MSFBL: opaque-prefix|" + sp_folded + "\r\n"
+            "From: sender@mail.example\r\n\r\nhi\r\n";
+        const auto parsed_sp = mp.parse(sp_raw, opts);
+        bool saw_sp = false;
+        for (const auto& m : parsed_sp.esp_matches) {
+            if (m.provider_id == "sparkpost") {
+                saw_sp = true;
+                CHECK(m.tenant_id == "8845");
+                CHECK(m.abuse_email == "abuse@sparkpost.com");
+            }
+        }
+        CHECK(saw_sp);
+
+        // Non-zero subaccount_id and numeric JSON fields
+        const std::string sp_sub_json = R"({"customer_id":8845,"subaccount_id":42})";
+        std::string sp_sub_b64 = b64(sp_sub_json);
+        while (!sp_sub_b64.empty() && sp_sub_b64.back() == '=') {
+            sp_sub_b64.pop_back(); // test unpadded tolerance
+        }
+        const std::string sp_sub_raw =
+            "X-MSFBL: sig|" + sp_sub_b64 + "\r\n"
+            "From: sender@mail.example\r\n\r\nhi\r\n";
+        const auto parsed_sp_sub = mp.parse(sp_sub_raw, opts);
+        bool saw_sp_sub = false;
+        for (const auto& m : parsed_sp_sub.esp_matches) {
+            if (m.provider_id == "sparkpost") {
+                saw_sp_sub = true;
+                CHECK(m.tenant_id == "8845/sub:42");
+            }
+        }
+        CHECK(saw_sp_sub);
+    }
+
+    // 5. Adobe Marketo: X-Binding + X-MarketoID matches 'marketo' and NEVER 'sparkpost'
+    {
+        const std::string mkt_raw =
+            "X-Binding: 987654\r\n"
+            "X-MarketoID: 123-ABC-456:7890:12345\r\n"
+            "From: promo@brand.example\r\n\r\nhi\r\n";
+        const auto parsed_mkt = mp.parse(mkt_raw, opts);
+        bool saw_marketo = false;
+        bool saw_sparkpost = false;
+        for (const auto& m : parsed_mkt.esp_matches) {
+            if (m.provider_id == "marketo") {
+                saw_marketo = true;
+                CHECK(m.tenant_id == "123-ABC-456");
+                CHECK(m.abuse_email == "mktabuse@adobe.com");
+            } else if (m.provider_id == "sparkpost") {
+                saw_sparkpost = true;
+            }
+        }
+        CHECK(saw_marketo);
+        CHECK(!saw_sparkpost);
+    }
+
+    // 6. Alibaba DirectMail DKIM / Return-Path matching
+    {
+        const std::string ali_raw =
+            "Return-Path: <bounce@dm.aliyun.com>\r\n"
+            "DKIM-Signature: v=1; a=rsa-sha256; d=dm-fbl.aliyuncs.com; s=s1; bh=abc=; b=xyz=\r\n"
+            "Feedback-ID: 100:200:300:ali-tenant-77\r\n"
+            "From: sender@campaign.example\r\n\r\nhi\r\n";
+        const auto parsed_ali = mp.parse(ali_raw, opts);
+        bool saw_ali = false;
+        for (const auto& m : parsed_ali.esp_matches) {
+            if (m.provider_id == "alibaba_directmail") {
+                saw_ali = true;
+                CHECK(m.abuse_email == "abuse@alibaba-inc.com");
+                CHECK(m.tenant_id == "ali-tenant-77");
+            }
+        }
+        CHECK(saw_ali);
+
+        const std::string ali_dkim_only =
+            "DKIM-Signature: v=1; a=rsa-sha256; d=dm-fbl.aliyuncs.com; s=s1; bh=abc=; b=xyz=\r\n"
+            "From: sender@campaign.example\r\n\r\nhi\r\n";
+        const auto parsed_ali_dkim = mp.parse(ali_dkim_only, opts);
+        bool saw_ali_dkim = false;
+        for (const auto& m : parsed_ali_dkim.esp_matches) {
+            if (m.provider_id == "alibaba_directmail") {
+                saw_ali_dkim = true;
+                CHECK(m.abuse_email == "abuse@alibaba-inc.com");
+            }
+        }
+        CHECK(saw_ali_dkim);
     }
 }
 

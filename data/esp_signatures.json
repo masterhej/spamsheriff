@@ -95,7 +95,7 @@
     {
       "id": "sparkpost",
       "name": "SparkPost / MessageBird",
-      "headers": ["x-msfbl", "x-binding"],
+      "headers": ["x-msfbl"],
       "return_path_domains": ["sparkpostmail.com", "spmailtechnolo.com"],
       "dkim_domains": ["sparkpostmail.com"],
       "abuse_email": "abuse@sparkpost.com",
@@ -173,6 +173,34 @@
       "tenant_extract": {
         "header": "x-roving-id",
         "delimiter": "",
+        "field_index": 0
+      }
+    },
+    {
+      "id": "alibaba_directmail",
+      "name": "Alibaba DirectMail",
+      "headers": [],
+      "return_path_domains": ["dm.aliyun.com", "aliyuncs.com"],
+      "dkim_domains": ["dm-fbl.aliyuncs.com", "aliyuncs.com"],
+      "abuse_email": "abuse@alibaba-inc.com",
+      "webform_url": "https://www.alibabacloud.com/trust-center",
+      "tenant_extract": {
+        "header": "feedback-id",
+        "delimiter": ":",
+        "field_index": 3
+      }
+    },
+    {
+      "id": "marketo",
+      "name": "Adobe Marketo",
+      "headers": ["x-marketoid"],
+      "return_path_domains": ["mktdns.com", "mktomail.com"],
+      "dkim_domains": ["mktdns.com", "mktoweb.com"],
+      "abuse_email": "mktabuse@adobe.com",
+      "webform_url": "https://www.adobe.com/trust/compliance.html",
+      "tenant_extract": {
+        "header": "x-marketoid",
+        "delimiter": ":",
         "field_index": 0
       }
     }

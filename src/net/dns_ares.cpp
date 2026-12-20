@@ -328,10 +328,17 @@ bool parseIpv4Octets(std::string_view ip, uint8_t octets[4]) {
 } // namespace
 
 struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
+    static constexpr uint8_t kMaxCnameChaseDepth = 4U;
+
     struct Query {
         std::string key;
         std::string name;
+        std::string current_name;
         core::DnsRecordType type = core::DnsRecordType::A;
+        core::OpSecMode mode = core::OpSecMode::Passive;
+        uint8_t cname_depth = 0;
+        std::vector<std::string> visited_names;
+        std::vector<core::DnsRecord> accumulated_cnames;
         std::vector<core::DnsCallback> callbacks;
     };
 
@@ -639,12 +646,27 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         }
     }
 
+    static bool isChaseableType(core::DnsRecordType type) noexcept {
+        return type == core::DnsRecordType::A ||
+               type == core::DnsRecordType::AAAA ||
+               type == core::DnsRecordType::TXT ||
+               type == core::DnsRecordType::MX;
+    }
+
     bool suppressesCanary(const std::string& name, core::OpSecMode mode) const {
         if (mode != core::OpSecMode::Passive || options.psl == nullptr) {
             return false;
         }
         const auto check = core::detectCanaryDomain(name, *options.psl, options.user_identities);
         return check.is_canary;
+    }
+
+    bool cnameTargetLeaksIdentity(const std::string& cname_target, core::OpSecMode mode) const {
+        if (mode != core::OpSecMode::Passive || options.user_identities.empty()) {
+            return false;
+        }
+        const auto check = core::detectCanarySubdomain(cname_target, options.user_identities);
+        return std::find(check.reasons.begin(), check.reasons.end(), "user_identity_match") != check.reasons.end();
     }
 
     void startResolve(
@@ -692,7 +714,10 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         auto query = std::make_shared<Query>();
         query->key = key;
         query->name = name;
+        query->current_name = name;
         query->type = type;
+        query->mode = mode;
+        query->visited_names.push_back(name);
         query->callbacks.push_back(std::move(cb));
         requests.emplace(key, query);
         queued.push_back(std::move(query));
@@ -721,7 +746,7 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         context->key = query->key;
         const ares_status_t rc = ::ares_query_dnsrec(
             channel,
-            query->name.c_str(),
+            query->current_name.c_str(),
             ARES_CLASS_IN,
             static_cast<ares_dns_rec_type_t>(dnsTypeToAres(query->type)),
             &Impl::queryCallback,
@@ -752,8 +777,72 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             return;
         }
         auto query = it->second;
+        core::DnsResponse response = parseDnsRecord(status, dnsrec);
+
+        if (!closing && channel != nullptr &&
+            isChaseableType(query->type) &&
+            response.status == core::DnsStatus::Ok) {
+            bool has_requested_type = false;
+            std::vector<std::string> step_targets;
+            for (const auto& record : response.records) {
+                if (record.type == query->type) {
+                    has_requested_type = true;
+                    break;
+                }
+                if (record.type == core::DnsRecordType::CNAME && !record.value.empty()) {
+                    const std::string target = trimTrailingDot(
+                        core::toLowerAscii(core::sanitizeUtf8(trimView(record.value))));
+                    if (!target.empty()) {
+                        step_targets.push_back(target);
+                    }
+                }
+            }
+
+            if (!has_requested_type && !step_targets.empty() && query->cname_depth < kMaxCnameChaseDepth) {
+                const std::string& next_target = step_targets.back();
+                const bool already_visited =
+                    std::find(query->visited_names.begin(), query->visited_names.end(), next_target) !=
+                    query->visited_names.end();
+                if (!already_visited) {
+                    if (cnameTargetLeaksIdentity(next_target, query->mode)) {
+                        requests.erase(it);
+                        core::DnsResponse blocked;
+                        blocked.status = core::DnsStatus::SkippedCanaryRisk;
+                        blocked.error_message = "passive canary-risk CNAME target suppressed";
+                        completeQuery(query, std::move(blocked));
+                        return;
+                    }
+                    for (const auto& record : response.records) {
+                        if (record.type == core::DnsRecordType::CNAME) {
+                            query->accumulated_cnames.push_back(record);
+                        }
+                    }
+                    for (const auto& target : step_targets) {
+                        if (std::find(query->visited_names.begin(), query->visited_names.end(), target) ==
+                            query->visited_names.end()) {
+                            query->visited_names.push_back(target);
+                        }
+                    }
+                    query->current_name = next_target;
+                    ++query->cname_depth;
+                    queued.push_front(query);
+                    queued_count.store(queued.size(), std::memory_order_release);
+                    pumpQueue();
+                    return;
+                }
+            }
+        }
+
+        if (!query->accumulated_cnames.empty() && response.status == core::DnsStatus::Ok) {
+            std::vector<core::DnsRecord> merged;
+            merged.reserve(query->accumulated_cnames.size() + response.records.size());
+            merged.insert(merged.end(), query->accumulated_cnames.begin(), query->accumulated_cnames.end());
+            merged.insert(merged.end(), response.records.begin(), response.records.end());
+            response.records = std::move(merged);
+        }
+
         requests.erase(it);
-        completeQuery(query, parseDnsRecord(status, dnsrec));
+        completeQuery(query, std::move(response));
     }
 
     void completeQuery(const std::shared_ptr<Query>& query, core::DnsResponse response) {
