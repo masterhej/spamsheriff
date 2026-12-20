@@ -1489,6 +1489,26 @@ void testSpfAndDmarcAsync(const spamkiller::core::PslLookup& psl) {
             CHECK(!res.spf_aligned);
             CHECK(res.verdict == AuthVerdict::Fail);
         }
+
+        // 36e: DMARC Tree Walk MUST NOT walk up onto a private PSL public suffix (e.g. za.com)
+        //      and inherit its p=reject policy onto an unrelated third-party domain!
+        {
+            MockDnsResolver dns;
+            dns.setDeferred(true);
+            dns.addTxt("_dmarc.za.com", "v=DMARC1; p=reject;");
+
+            DmarcEvalInput in;
+            in.from_domain = "promo-site.za.com";
+            in.spf_result = SpfResult{AuthVerdict::None, "mail.promo-site.za.com", false, 0, 0, "none"};
+            in.psl = &psl;
+            in.opsec_mode = OpSecMode::Passive;
+
+            const auto res = runDmarc(std::move(in), dns);
+            CHECK(res.verdict == AuthVerdict::None);
+            CHECK(res.policy_domain.empty());
+            CHECK(res.organizational_domain == "promo-site.za.com");
+            CHECK(!dns.queriedContaining("_dmarc.za.com"));
+        }
         ++g_cases_passed;
     }
 }
@@ -2415,6 +2435,73 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         CHECK(res_5d.record.decision_state == DecisionState::ReviewHold);
         CHECK(containsStr(res_5d.why_held, "STALE_EVIDENCE_HOLD"));
         CHECK((res_5d.record.eligibility_flags & EligibilityFlags::kFlagAutoSendAllowed) == 0ULL);
+        ++g_cases_passed;
+    }
+
+    // Case 52: Generic non-abuse registry contact upgrades to curated abuse@ desk, and
+    //          dedicated same-domain DKIM+SPF cPanel/Exim server does not falsely hold Registrar.
+    {
+        // 52a: Stale registry contact info@dynadot.com upgrades to curated abuse@dynadot.com
+        auto in_reg = makeBaselineInput(base_msg, base_chain);
+        in_reg.is_phishing_or_malware = true;
+        auto dyn_cand = makeValidCandidate();
+        dyn_cand.role = TargetRole::Registrar;
+        dyn_cand.attribution_source = AttributionSource::PayloadUrlDomain;
+        dyn_cand.resource_value = "burner-sender.example";
+        dyn_cand.resource_asn = 0;
+        dyn_cand.fallback_contact.clear();
+        WhodisResult dyn_wr;
+        dyn_wr.ok = true;
+        dyn_wr.registrar_name = "Dynadot, LLC";
+        dyn_wr.abuse_emails = {"info@dynadot.com"};
+        dyn_cand.whodis = dyn_wr;
+        const auto dyn_res = engine.evaluateCandidate(in_reg, dyn_cand);
+        CHECK(dyn_res.eligible);
+        CHECK(dyn_res.record.abuse_contact == "abuse@dynadot.com");
+
+        // 52b: Dedicated same-domain DKIM+SPF cPanel/Exim MTA with soft X-AntiAbuse/esmtpsa markers
+        //      must NOT trigger COMPROMISED_HOST_REMEDIATION_ONLY on its Registrar; hard PHP marker STILL does!
+        ParsedMessage self_mta_msg = base_msg;
+        self_mta_msg.from_domain = "selfhost-spam.example";
+        EspMatch soft_marker;
+        soft_marker.provider_id = "cpanel_antiabuse";
+        soft_marker.provider_name = "cPanel AntiAbuse";
+        soft_marker.is_compromised_host = true;
+        self_mta_msg.esp_matches = {soft_marker};
+
+        ReceivedChainResult self_chain = base_chain;
+        self_chain.injection_rdns = "server.selfhost-spam.example";
+        self_chain.injection_helo = "server.selfhost-spam.example";
+
+        auto in_self_mta = makeBaselineInput(self_mta_msg, self_chain);
+        in_self_mta.is_phishing_or_malware = true;
+        in_self_mta.auth.spf_verdict = AuthVerdict::Pass;
+        in_self_mta.auth.spf_domain = "selfhost-spam.example";
+        DkimSignatureInfo self_dkim;
+        self_dkim.domain_d = "selfhost-spam.example";
+        self_dkim.verdict = AuthVerdict::Pass;
+        in_self_mta.auth.dkim_verdict = AuthVerdict::Pass;
+        in_self_mta.auth.dkim_sigs = {self_dkim};
+
+        auto self_reg = makeValidCandidate();
+        self_reg.role = TargetRole::Registrar;
+        self_reg.attribution_source = AttributionSource::PayloadUrlDomain;
+        self_reg.resource_value = "selfhost-spam.example";
+        self_reg.resource_asn = 0;
+        self_reg.fallback_contact = "abuse@namecheap.com";
+        const auto self_reg_ok = engine.evaluateCandidate(in_self_mta, self_reg);
+        CHECK(self_reg_ok.eligible);
+        CHECK(!containsStr(self_reg_ok.why_held, "COMPROMISED_HOST_REMEDIATION_ONLY"));
+
+        // Adding a hard PHP script injection marker MUST STILL hold Registrar!
+        EspMatch hard_marker;
+        hard_marker.provider_id = "php_originating_script";
+        hard_marker.provider_name = "Compromised PHP Script";
+        hard_marker.is_compromised_host = true;
+        self_mta_msg.esp_matches.push_back(hard_marker);
+        const auto self_reg_held = engine.evaluateCandidate(in_self_mta, self_reg);
+        CHECK(!self_reg_held.eligible);
+        CHECK(containsStr(self_reg_held.why_held, "COMPROMISED_HOST_REMEDIATION_ONLY"));
         ++g_cases_passed;
     }
 }

@@ -140,7 +140,9 @@ core::DnsRecordType dnsTypeFromCode(int64_t code) {
 }
 
 core::DnsStatus statusFromAres(ares_status_t status, const ares_dns_record_t* dnsrec) {
-    if (status == ARES_SUCCESS && dnsrec != nullptr) {
+    if (dnsrec != nullptr &&
+        (status == ARES_SUCCESS ||
+         (status == ARES_ENODATA && ::ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) > 0U))) {
         switch (::ares_dns_record_get_rcode(dnsrec)) {
             case ARES_RCODE_NOERROR: return core::DnsStatus::Ok;
             case ARES_RCODE_NXDOMAIN: return core::DnsStatus::NxDomain;
@@ -337,6 +339,8 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         core::DnsRecordType type = core::DnsRecordType::A;
         core::OpSecMode mode = core::OpSecMode::Passive;
         uint8_t cname_depth = 0;
+        bool tried_tcp = false;
+        std::optional<core::DnsResponse> udp_fallback_response;
         std::vector<std::string> visited_names;
         std::vector<core::DnsRecord> accumulated_cnames;
         std::vector<core::DnsCallback> callbacks;
@@ -350,11 +354,13 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
     struct SocketWatch {
         NetReactor::WatchId watch_id = 0;
         short events = 0;
+        bool is_tcp_channel = false;
     };
 
     NetReactor& reactor;
     DnsAresOptions options;
     ares_channel_t* channel = nullptr;
+    ares_channel_t* tcp_channel = nullptr;
     bool closing = false;
     std::atomic<bool> shutdown_started{false};
     std::atomic<bool> channel_ready{false};
@@ -410,15 +416,40 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         channel = created;
 
         bool servers_ok = true;
+        std::string servers_csv;
         if (!options.servers.empty()) {
-            std::string csv;
             for (const auto& server : options.servers) {
-                if (!csv.empty()) {
-                    csv.push_back(',');
+                if (!servers_csv.empty()) {
+                    servers_csv.push_back(',');
                 }
-                csv += server;
+                servers_csv += server;
             }
-            servers_ok = ::ares_set_servers_ports_csv(channel, csv.c_str()) == ARES_SUCCESS;
+            servers_ok = ::ares_set_servers_ports_csv(channel, servers_csv.c_str()) == ARES_SUCCESS;
+        }
+
+        if (servers_ok && options.tcp_fallback) {
+            ares_options tcp_opts{};
+            tcp_opts.flags = ARES_FLAG_EDNS | ARES_FLAG_NOSEARCH | ARES_FLAG_USEVC;
+            tcp_opts.timeout = options.timeout_ms;
+            tcp_opts.tries = 1;
+            tcp_opts.ndots = 0;
+            tcp_opts.ednspsz = options.edns_payload_size;
+            tcp_opts.sock_state_cb = &Impl::tcpSocketStateCallback;
+            tcp_opts.sock_state_cb_data = this;
+            tcp_opts.evsys = ARES_EVSYS_POLL;
+
+            const int tcp_mask = ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES |
+                                 ARES_OPT_NDOTS | ARES_OPT_SOCK_STATE_CB | ARES_OPT_EDNSPSZ;
+            ares_channel_t* created_tcp = nullptr;
+            if (::ares_init_options(&created_tcp, &tcp_opts, tcp_mask) == ARES_SUCCESS &&
+                created_tcp != nullptr) {
+                if (!servers_csv.empty() &&
+                    ::ares_set_servers_ports_csv(created_tcp, servers_csv.c_str()) != ARES_SUCCESS) {
+                    ::ares_destroy(created_tcp);
+                } else {
+                    tcp_channel = created_tcp;
+                }
+            }
         }
 
         channel_ready.store(servers_ok, std::memory_order_release);
@@ -459,6 +490,10 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             completeQuery(query, cancelledResponse());
         }
 
+        if (tcp_channel != nullptr) {
+            ::ares_destroy(tcp_channel);
+            tcp_channel = nullptr;
+        }
         if (channel != nullptr) {
             ::ares_destroy(channel);
             channel = nullptr;
@@ -479,10 +514,18 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         if (impl == nullptr) {
             return;
         }
-        impl->onSocketState(socket_fd, readable != 0, writable != 0);
+        impl->onSocketState(socket_fd, readable != 0, writable != 0, false);
     }
 
-    void onSocketState(ares_socket_t socket_fd, bool readable, bool writable) {
+    static void tcpSocketStateCallback(void* data, ares_socket_t socket_fd, int readable, int writable) {
+        auto* impl = static_cast<Impl*>(data);
+        if (impl == nullptr) {
+            return;
+        }
+        impl->onSocketState(socket_fd, readable != 0, writable != 0, true);
+    }
+
+    void onSocketState(ares_socket_t socket_fd, bool readable, bool writable, bool is_tcp_channel) {
         short events = 0;
         if (readable) {
             events = static_cast<short>(events | NetReactor::kEventRead);
@@ -519,10 +562,12 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             SocketWatch watch;
             watch.watch_id = id;
             watch.events = events;
+            watch.is_tcp_channel = is_tcp_channel;
             sockets.emplace(socket_fd, watch);
             return;
         }
 
+        it->second.is_tcp_channel = is_tcp_channel;
         if (it->second.events != events) {
             it->second.events = events;
             reactor.updateWatch(it->second.watch_id, events);
@@ -530,7 +575,13 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
     }
 
     void processSocket(ares_socket_t socket_fd, short revents) {
-        if (closing || channel == nullptr) {
+        if (closing) {
+            return;
+        }
+        auto it = sockets.find(socket_fd);
+        ares_channel_t* target_channel =
+            (it != sockets.end() && it->second.is_tcp_channel) ? tcp_channel : channel;
+        if (target_channel == nullptr) {
             return;
         }
         unsigned int flags = 0;
@@ -543,24 +594,36 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         ares_fd_events_t event{};
         event.fd = socket_fd;
         event.events = flags;
-        (void)::ares_process_fds(channel, &event, 1U, ARES_PROCESS_FLAG_NONE);
+        (void)::ares_process_fds(target_channel, &event, 1U, ARES_PROCESS_FLAG_NONE);
         scheduleAresProcessing();
     }
 
     void scheduleAresProcessing() {
-        if (closing || channel == nullptr) {
+        if (closing || (channel == nullptr && tcp_channel == nullptr)) {
             return;
         }
-        timeval max_tv{};
-        max_tv.tv_sec = 0;
-        max_tv.tv_usec = 100000;
-        timeval tv{};
-        const timeval* selected = ::ares_timeout(channel, &max_tv, &tv);
-        if (selected == nullptr) {
+        int64_t best_micros = std::numeric_limits<int64_t>::max();
+        auto considerChannel = [&](ares_channel_t* ch) {
+            if (ch == nullptr) {
+                return;
+            }
+            timeval max_tv{};
+            max_tv.tv_sec = 0;
+            max_tv.tv_usec = 100000;
+            timeval tv{};
+            const timeval* selected = ::ares_timeout(ch, &max_tv, &tv);
+            if (selected != nullptr) {
+                const int64_t micros =
+                    static_cast<int64_t>(selected->tv_sec) * 1000000LL + selected->tv_usec;
+                best_micros = std::min(best_micros, micros);
+            }
+        };
+        considerChannel(channel);
+        considerChannel(tcp_channel);
+        if (best_micros == std::numeric_limits<int64_t>::max()) {
             return;
         }
-        int64_t micros = static_cast<int64_t>(selected->tv_sec) * 1000000LL + selected->tv_usec;
-        micros = std::clamp<int64_t>(micros, 1000, 100000);
+        const int64_t micros = std::clamp<int64_t>(best_micros, 1000, 100000);
         const uint64_t generation = ++timer_generation;
         std::weak_ptr<Impl> weak;
         try {
@@ -570,10 +633,15 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         }
         (void)reactor.callAfter(std::chrono::milliseconds((micros + 999) / 1000), [weak, generation]() {
             auto owner = weak.lock();
-            if (!owner || owner->closing || owner->channel == nullptr || generation != owner->timer_generation) {
+            if (!owner || owner->closing || generation != owner->timer_generation) {
                 return;
             }
-            (void)::ares_process_fds(owner->channel, nullptr, 0U, ARES_PROCESS_FLAG_NONE);
+            if (owner->channel != nullptr) {
+                (void)::ares_process_fds(owner->channel, nullptr, 0U, ARES_PROCESS_FLAG_NONE);
+            }
+            if (owner->tcp_channel != nullptr) {
+                (void)::ares_process_fds(owner->tcp_channel, nullptr, 0U, ARES_PROCESS_FLAG_NONE);
+            }
             owner->scheduleAresProcessing();
         });
     }
@@ -737,15 +805,16 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         }
     }
 
-    void issueQuery(const std::shared_ptr<Query>& query) {
-        if (!query || closing || channel == nullptr) {
+    void issueQuery(const std::shared_ptr<Query>& query, bool use_tcp = false) {
+        ares_channel_t* target_channel = use_tcp ? tcp_channel : channel;
+        if (!query || closing || target_channel == nullptr) {
             return;
         }
         auto context = std::make_unique<QueryContext>();
         context->owner = shared_from_this();
         context->key = query->key;
         const ares_status_t rc = ::ares_query_dnsrec(
-            channel,
+            target_channel,
             query->current_name.c_str(),
             ARES_CLASS_IN,
             static_cast<ares_dns_rec_type_t>(dnsTypeToAres(query->type)),
@@ -833,6 +902,26 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             }
         }
 
+        // Middlebox / stub-resolver TCP retry: some firewalls and local resolvers drop large
+        // (>512-byte) 2048-bit DKIM TXT responses over UDP as empty NOERROR without TC=1.
+        // Retry once over TCP (ARES_FLAG_USEVC) before accepting NoData on DKIM or CNAME-chased TXT.
+        if (!closing && tcp_channel != nullptr && options.tcp_fallback &&
+            query->type == core::DnsRecordType::TXT && !query->tried_tcp &&
+            response.status == core::DnsStatus::NoData &&
+            (!query->accumulated_cnames.empty() ||
+             query->current_name.find("._domainkey.") != std::string::npos)) {
+            query->tried_tcp = true;
+            query->udp_fallback_response = std::move(response);
+            issueQuery(query, /*use_tcp=*/true);
+            return;
+        }
+
+        if (query->tried_tcp && query->udp_fallback_response.has_value() &&
+            !(response.status == core::DnsStatus::Ok && !response.records.empty())) {
+            response = std::move(*query->udp_fallback_response);
+            query->udp_fallback_response.reset();
+        }
+
         if (!query->accumulated_cnames.empty() && response.status == core::DnsStatus::Ok) {
             std::vector<core::DnsRecord> merged;
             merged.reserve(query->accumulated_cnames.size() + response.records.size());
@@ -867,6 +956,9 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         for (const auto& query : pending) {
             requests.erase(query->key);
             completeQuery(query, cancelledResponse());
+        }
+        if (tcp_channel != nullptr) {
+            ::ares_cancel(tcp_channel);
         }
         if (channel != nullptr) {
             ::ares_cancel(channel);

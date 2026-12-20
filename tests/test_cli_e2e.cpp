@@ -3173,6 +3173,227 @@ void testSlice3HardeningRegressions() {
     engine.shutdown();
 }
 
+void testCorpusExpansionSpfDropboxAndMergeRegressions() {
+    std::cout << "[test_cli_e2e] Running testCorpusExpansionSpfDropboxAndMergeRegressions...\n";
+    TempDir tmp("corpus_expansion_regs");
+    const auto data_dir = tmp.path / "data";
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 600);
+
+    test::MockDnsResolver mock_dns;
+    StubWhodisClient stub_whodis;
+
+    // A: SPF-only sender (no DKIM) + separate landing domain + stale info@dynadot.com contact
+    mock_dns.addTxt("spf-sender.example", "v=spf1 ip4:198.51.100.110 -all");
+    mock_dns.addA("spf-sender.example", "203.0.113.51");
+    mock_dns.addA("landing-shop.example", "203.0.113.52");
+    stub_whodis.addResult(
+        "198.51.100.110",
+        makeStubIpWhodis("198.51.100.110", "198.51.100.110/32", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    stub_whodis.addResult(
+        "203.0.113.51",
+        makeStubIpWhodis("203.0.113.51", "203.0.113.51/32", 64611U,
+                         "Sender Host LLC", "abuse@sender-host.example"));
+    stub_whodis.addResult(
+        "203.0.113.52",
+        makeStubIpWhodis("203.0.113.52", "203.0.113.52/32", 64612U,
+                         "Landing Host LLC", "abuse@landing-host.example"));
+    stub_whodis.addResult(
+        "spf-sender.example",
+        makeStubDomainWhodis("spf-sender.example", "Dynadot, LLC", "info@dynadot.com"));
+    stub_whodis.addResult(
+        "landing-shop.example",
+        makeStubDomainWhodis("landing-shop.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+
+    // B: Same-registrar & same-hosting multi-domain consolidation
+    mock_dns.addTxt("sender-two.example", "v=spf1 ip4:198.51.100.111 -all");
+    mock_dns.addA("sender-two.example", "203.0.113.61");
+    mock_dns.addA("landing-two.example", "203.0.113.62");
+    stub_whodis.addResult(
+        "198.51.100.111",
+        makeStubIpWhodis("198.51.100.111", "198.51.100.111/32", 64613U,
+                         "Origin Net Two", "abuse@origin-two.example"));
+    stub_whodis.addResult(
+        "203.0.113.61",
+        makeStubIpWhodis("203.0.113.61", "203.0.113.61/32", 64614U,
+                         "Shared Host Corp", "abuse@shared-host.example"));
+    stub_whodis.addResult(
+        "203.0.113.62",
+        makeStubIpWhodis("203.0.113.62", "203.0.113.62/32", 64614U,
+                         "Shared Host Corp", "abuse@shared-host.example"));
+    stub_whodis.addResult(
+        "sender-two.example",
+        makeStubDomainWhodis("sender-two.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+    stub_whodis.addResult(
+        "landing-two.example",
+        makeStubDomainWhodis("landing-two.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+
+    // C: 419 consumer Outlook scam with cross-account Gmail drop-box delivered to @gmail.com
+    stub_whodis.addResult(
+        "198.51.100.112",
+        makeStubIpWhodis("198.51.100.112", "198.51.100.112/32", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+
+    // MX + A records for all abuse contact domains
+    const std::vector<std::string> contact_domains = {
+        "microsoft.com", "messaging.microsoft.com", "dynadot.com", "godaddy.com",
+        "sender-host.example", "landing-host.example", "origin-two.example",
+        "shared-host.example", "google.com"};
+    for (const auto& cd : contact_domains) {
+        mock_dns.addMx(cd, "mx." + cd, 10);
+        mock_dns.addA("mx." + cd, "192.0.2.210");
+    }
+
+    cli::EngineOptions eopts;
+    eopts.data_dir = data_dir;
+    eopts.dns_override = &mock_dns;
+    eopts.whodis_override = &stub_whodis;
+    eopts.auto_start_whodis = false;
+    eopts.evaluation_time_override = now_ts;
+
+    cli::EngineFacade engine(eopts);
+    CHECK(engine.initialize());
+
+    core::MailhostRecord mh;
+    mh.label = "Victim MX";
+    mh.kind = core::MailhostKind::DirectIngress;
+    mh.trusted_domains = {"mx.example.org", "mx.google.example"};
+    mh.trusted_cidrs = {"192.0.2.0/24"};
+    CHECK(engine.addMailhost(mh).has_value());
+
+    const std::string eml_spf_only =
+        "Return-Path: <bounce@spf-sender.example>\r\n"
+        "Received: from m365.outbound.example ([198.51.100.110])\r\n"
+        " by mx.example.org with ESMTPS id QSPF110;\r\n"
+        " " + recent_date + "\r\n"
+        "From: Deals <deals@spf-sender.example>\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: ExpA SPF-Only Sender Registrar Hosting And Dynadot Upgrade\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <expa-110@spf-sender.example>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: 12345678-aaaa-bbbb-cccc-1234567890ab\r\n"
+        "\r\n"
+        "Shop now at https://landing-shop.example/go\r\n";
+
+    const std::string eml_merge_both =
+        "Return-Path: <bounce@sender-two.example>\r\n"
+        "Received: from mta.origin-two.example ([198.51.100.111])\r\n"
+        " by mx.example.org with ESMTPS id QMRG111;\r\n"
+        " " + recent_date + "\r\n"
+        "From: Deals <deals@sender-two.example>\r\n"
+        "To: victim@example.org\r\n"
+        "Subject: ExpB Multi-Domain Same-Registrar And Same-Host Label Merge\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <expb-111@sender-two.example>\r\n"
+        "\r\n"
+        "Click https://landing-two.example/promo\r\n";
+
+    const std::string eml_dropbox_419 =
+        "Delivered-To: victim.user@gmail.com\r\n"
+        "Return-Path: <lottery.scam@outlook.com>\r\n"
+        "Received: from m365.consumer.example ([198.51.100.112])\r\n"
+        " by mx.google.example with ESMTPS id Q419112;\r\n"
+        " " + recent_date + "\r\n"
+        "From: Award Board <lottery.scam@outlook.com>\r\n"
+        "To: victim.user@gmail.com\r\n"
+        "Subject: ExpC Consumer Outlook And Cross-Account Gmail Drop-box\r\n"
+        "Date: " + recent_date + "\r\n"
+        "Message-ID: <expc-112@outlook.com>\r\n"
+        "X-MS-Exchange-CrossTenant-Id: 84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "\r\n"
+        "<p>Claim prize via <a href=\"mailto:Email%3Aclaim.agent@gmail.com\">Email:claim.agent@gmail.com</a></p>\r\n";
+
+    engine.ingestRawBytes(eml_spf_only, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_merge_both, core::IngestSource::Cli);
+    engine.ingestRawBytes(eml_dropbox_419, core::IngestSource::Cli);
+    CHECK(engine.waitUntilIdle(15s));
+
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 3U);
+
+    bool ok_exp_a = false;
+    bool ok_exp_b = false;
+    bool ok_exp_c = false;
+    for (const auto& row : rows) {
+        const auto detail = engine.getMessageDetail(row.msg_id);
+        CHECK(detail.has_value());
+        if (!detail.has_value()) continue;
+
+        if (row.subject_utf8 == "ExpA SPF-Only Sender Registrar Hosting And Dynadot Upgrade") {
+            ok_exp_a = true;
+            bool saw_ms = false, saw_sender_host = false, saw_landing_host = false;
+            bool saw_godaddy = false, saw_dynadot_abuse = false, saw_dynadot_info = false;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact == "abuse@messaging.microsoft.com" &&
+                    t.decision_state == core::DecisionState::Approved) saw_ms = true;
+                if (t.abuse_contact == "abuse@sender-host.example" &&
+                    t.decision_state == core::DecisionState::Approved) saw_sender_host = true;
+                if (t.abuse_contact == "abuse@landing-host.example" &&
+                    t.decision_state == core::DecisionState::Approved) saw_landing_host = true;
+                if (t.abuse_contact == "abuse@godaddy.com" &&
+                    t.decision_state == core::DecisionState::Approved) saw_godaddy = true;
+                if (t.abuse_contact == "abuse@dynadot.com" &&
+                    t.decision_state == core::DecisionState::Approved) saw_dynadot_abuse = true;
+                if (t.abuse_contact == "info@dynadot.com") saw_dynadot_info = true;
+            }
+            CHECK(saw_ms);
+            CHECK(saw_sender_host);
+            CHECK(saw_landing_host);
+            CHECK(saw_godaddy);
+            CHECK(saw_dynadot_abuse);
+            CHECK(!saw_dynadot_info);
+        } else if (row.subject_utf8 == "ExpB Multi-Domain Same-Registrar And Same-Host Label Merge") {
+            ok_exp_b = true;
+            std::size_t gd_count = 0;
+            std::size_t sh_count = 0;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact == "abuse@godaddy.com") {
+                    ++gd_count;
+                    CHECK(t.operator_name.find("landing-two.example") != std::string::npos);
+                    CHECK(t.operator_name.find("sender-two.example") != std::string::npos);
+                } else if (t.abuse_contact == "abuse@shared-host.example") {
+                    ++sh_count;
+                    CHECK(t.operator_name.find("landing-two.example") != std::string::npos);
+                    CHECK(t.operator_name.find("sender-two.example") != std::string::npos);
+                }
+            }
+            CHECK(gd_count == 1U);
+            CHECK(sh_count == 1U);
+        } else if (row.subject_utf8 == "ExpC Consumer Outlook And Cross-Account Gmail Drop-box") {
+            ok_exp_c = true;
+            bool saw_outlook_acct = false;
+            bool saw_gmail_dropbox = false;
+            bool leaked_victim = false;
+            for (const auto& t : detail->targets) {
+                if (t.abuse_contact == "abuse@messaging.microsoft.com" &&
+                    t.decision_state == core::DecisionState::Approved &&
+                    t.operator_name.find("lottery.scam@outlook.com") != std::string::npos) {
+                    saw_outlook_acct = true;
+                }
+                if (t.role == core::TargetRole::SaasBackend &&
+                    t.abuse_contact == "abuse@google.com" &&
+                    t.decision_state == core::DecisionState::Approved &&
+                    t.operator_name.find("claim.agent@gmail.com") != std::string::npos) {
+                    saw_gmail_dropbox = true;
+                }
+                if (t.operator_name.find("victim.user@gmail.com") != std::string::npos) {
+                    leaked_victim = true;
+                }
+            }
+            CHECK(saw_outlook_acct);
+            CHECK(saw_gmail_dropbox);
+            CHECK(!leaked_victim);
+        }
+    }
+
+    CHECK(ok_exp_a);
+    CHECK(ok_exp_b);
+    CHECK(ok_exp_c);
+    engine.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -3188,6 +3409,7 @@ int main() {
     testHostingIpAndFcrdnsHeloAttribution();
     testCorpusAttributionConsolidationAndUxGaps();
     testSlice3HardeningRegressions();
+    testCorpusExpansionSpfDropboxAndMergeRegressions();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

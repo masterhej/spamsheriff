@@ -29,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <fcntl.h>
@@ -239,6 +240,20 @@ public:
         answers_[spamkiller::core::toLowerAscii(name)].push_back(std::move(answer));
     }
 
+    void addUdpSilentNoData(std::string name) {
+        if (!name.empty() && name.back() == '.') {
+            name.pop_back();
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        udp_silent_nodata_.insert(spamkiller::core::toLowerAscii(name));
+    }
+
+    [[nodiscard]] int tcpQueryCount(const std::string& key) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = tcp_query_counts_.find(key);
+        return it == tcp_query_counts_.end() ? 0 : it->second;
+    }
+
     [[nodiscard]] int queryCount(const std::string& key) const {
         std::lock_guard<std::mutex> lock(mu_);
         const auto it = query_counts_.find(key);
@@ -308,20 +323,28 @@ private:
 
         const std::string count_key = qname + "/" + std::to_string(qtype);
         std::vector<FakeDnsAnswer> answers;
+        bool simulate_udp_nodata = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             ++query_counts_[count_key];
-            const auto it = answers_.find(qname);
-            if (it != answers_.end()) {
-                for (const auto& answer : it->second) {
-                    if (answer.type == qtype) {
-                        answers.push_back(answer);
-                    }
-                }
-                if (answers.empty() && qtype != 5U) {
+            if (tcp) {
+                ++tcp_query_counts_[count_key];
+            } else if (udp_silent_nodata_.count(qname) > 0U) {
+                simulate_udp_nodata = true;
+            }
+            if (!simulate_udp_nodata) {
+                const auto it = answers_.find(qname);
+                if (it != answers_.end()) {
                     for (const auto& answer : it->second) {
-                        if (answer.type == 5U) {
+                        if (answer.type == qtype) {
                             answers.push_back(answer);
+                        }
+                    }
+                    if (answers.empty() && qtype != 5U) {
+                        for (const auto& answer : it->second) {
+                            if (answer.type == 5U) {
+                                answers.push_back(answer);
+                            }
                         }
                     }
                 }
@@ -332,7 +355,7 @@ private:
         response.reserve(512U + answers.size() * 64U);
         response.insert(response.end(), query.begin(), query.begin() + 12);
         response[2] = static_cast<uint8_t>(0x80U | (query[2] & 0x01U));
-        response[3] = static_cast<uint8_t>(0x80U | (answers.empty() ? 3U : 0U));
+        response[3] = static_cast<uint8_t>(0x80U | ((!simulate_udp_nodata && answers.empty()) ? 3U : 0U));
         response[6] = 0;
         response[7] = 0;
         response[10] = 0;
@@ -468,6 +491,8 @@ private:
     mutable std::mutex mu_;
     std::unordered_map<std::string, std::vector<FakeDnsAnswer>> answers_;
     std::unordered_map<std::string, int> query_counts_;
+    std::unordered_map<std::string, int> tcp_query_counts_;
+    std::unordered_set<std::string> udp_silent_nodata_;
     std::atomic<int> observed_edns_payload_{0};
 };
 
@@ -1720,6 +1745,67 @@ void testCanaryYyyymmddDateExemption() {
     CHECK(std::find(id_match_2.reasons.begin(), id_match_2.reasons.end(), "user_identity_match") != id_match_2.reasons.end());
 }
 
+void testDnsAresUdpSilentNoDataTcpFallback() {
+    FakeDnsServer server;
+    const std::string big_dkim_txt =
+        "v=DKIM1; k=rsa; p=" + std::string(392U, 'M');
+
+    // Direct DKIM query silently dropped (NOERROR ANCOUNT=0 without TC) on UDP, full key on TCP
+    const std::string direct_qname = "selector1._domainkey.silent-drop.example";
+    server.addAnswer(direct_qname, 16, big_dkim_txt, 60);
+    server.addUdpSilentNoData(direct_qname);
+
+    // Split-CNAME DKIM query where hop-2 TXT target is silently dropped on UDP, full key on TCP
+    const std::string cname_qname = "selector1._domainkey.m365-tenant.example";
+    const std::string cname_target = "selector1-m365-tenant-example._domainkey.dkim-provider.example";
+    server.addAnswer(cname_qname, 5, cname_target, 60);
+    server.addAnswer(cname_target, 16, big_dkim_txt, 60);
+    server.addUdpSilentNoData(cname_target);
+
+    spamkiller::net::NetReactor reactor;
+    spamkiller::net::DnsAresOptions opts;
+    opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
+    opts.timeout_ms = 500;
+    opts.tries = 1;
+    opts.tcp_fallback = true;
+    spamkiller::net::DnsAresClient dns(reactor, opts);
+    CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
+
+    auto wait_txt = [&](const std::string& name) {
+        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        auto future = promise->get_future();
+        dns.resolve(name, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive,
+            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+        CHECK(future.wait_for(4s) == std::future_status::ready);
+        if (future.wait_for(0s) != std::future_status::ready) {
+            return spamkiller::core::DnsResponse{};
+        }
+        return future.get();
+    };
+
+    const auto r1 = wait_txt(direct_qname);
+    CHECK(r1.status == spamkiller::core::DnsStatus::Ok);
+    bool got_r1 = false;
+    for (const auto& rec : r1.records) {
+        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
+            got_r1 = true;
+        }
+    }
+    CHECK(got_r1);
+    CHECK(server.tcpQueryCount(direct_qname + "/16") == 1);
+
+    const auto r2 = wait_txt(cname_qname);
+    CHECK(r2.status == spamkiller::core::DnsStatus::Ok);
+    bool got_r2 = false;
+    for (const auto& rec : r2.records) {
+        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
+            got_r2 = true;
+        }
+    }
+    CHECK(got_r2);
+    CHECK(server.tcpQueryCount(cname_target + "/16") == 1);
+}
+
 } // namespace
 
 int main() {
@@ -1737,6 +1823,7 @@ int main() {
     testWhodisCliPartialFailure();
     testDnsAresSplitCnameChaseAndLoop();
     testCanaryYyyymmddDateExemption();
+    testDnsAresUdpSilentNoDataTcpFallback();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";

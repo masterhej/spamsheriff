@@ -1201,6 +1201,131 @@ void testEspAndSaasRules(
     }
 }
 
+void testCorpusHardeningParser(
+    const spamkiller::core::PslLookup& psl,
+    const spamkiller::parser::UrlExtractor& ext,
+    const spamkiller::parser::EspRuleEngine& eng) {
+    using namespace spamkiller::parser;
+
+    MimeParser mp;
+    ParseOptions opts;
+    opts.psl = &psl;
+    opts.url_extractor = &ext;
+    opts.esp_engine = &eng;
+
+    // 1. RFC 2047 Big5 charset decoding (valid UTF-8 output, zero replacement chars)
+    {
+        // Big5 bytes 0xA4 0xA4 0xA4 0xE5 == UTF-8 "中文" (\xE4\xB8\xAD\xE6\x96\x87)
+        const std::string big5_bytes = std::string("Promo ") + "\xA4\xA4\xA4\xE5" + " Offer";
+        const std::string b64 = spamkiller::core::base64Encode(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(big5_bytes.data()), big5_bytes.size()));
+        const std::string raw =
+            "From: deals@charset.example\r\n"
+            "Subject: =?big5?B?" + b64 + "?=\r\n"
+            "\r\nBody\r\n";
+        const auto parsed = mp.parse(raw, opts);
+        CHECK(parsed.subject_utf8 == std::string("Promo \xE4\xB8\xAD\xE6\x96\x87 Offer"));
+        CHECK(parsed.subject_utf8.find("\xEF\xBF\xBD") == std::string::npos);
+    }
+
+    // 2. HTML href unbalanced trailing ']' stripping (while preserving IPv6 brackets)
+    {
+        UrlExtractOptions uopts;
+        uopts.psl = &psl;
+        UrlExtractOutput uout;
+        ext.extractFromHtml(
+            "<a href=\"https://promo.spam.example/tok123--]\">Go</a>"
+            "<a href=\"http://[2001:db8::1]/v6path\">V6</a>",
+            "text/html", uopts, uout);
+        const auto* u1 = findUrlByHost(uout.urls, "promo.spam.example");
+        CHECK(u1 != nullptr && u1->canonical_url == "https://promo.spam.example/tok123--");
+        const auto* u2 = findUrlByHost(uout.urls, "2001:db8::1");
+        CHECK(u2 != nullptr && u2->canonical_url == "http://[2001:db8::1]/v6path");
+    }
+
+    // 3. Blank X-Source-* headers do NOT trigger compromised-host markers; non-empty still do
+    {
+        const std::string blank_xsrc =
+            "From: support@selfhost.example\r\n"
+            "X-Source: \r\n"
+            "X-Source-Args:   \r\n"
+            "X-Source-Dir: \r\n"
+            "\r\nHi\r\n";
+        const auto p_blank = mp.parse(blank_xsrc, opts);
+        for (const auto& m : p_blank.esp_matches) {
+            CHECK(m.provider_id != "exim_source_args" && m.provider_id != "exim_source_dir");
+        }
+
+        const std::string real_xsrc =
+            "From: support@victim.example\r\n"
+            "X-Source-Args: /usr/bin/php /srv/victim/public_html/wp-cron.php\r\n"
+            "\r\nHi\r\n";
+        const auto p_real = mp.parse(real_xsrc, opts);
+        bool saw_exim = false;
+        for (const auto& m : p_real.esp_matches) {
+            if (m.provider_id == "exim_source_args" && m.is_compromised_host) {
+                saw_exim = true;
+            }
+        }
+        CHECK(saw_exim);
+    }
+
+    // 4. M365 shared consumer GUID maps to offending @outlook.com From: address
+    {
+        const std::string consumer_raw =
+            "From: Scammer <consumer.sender@outlook.com>\r\n"
+            "X-MS-Exchange-CrossTenant-Id: 84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa\r\n"
+            "\r\nHi\r\n";
+        const auto p_cons = mp.parse(consumer_raw, opts);
+        bool saw_cons_acct = false;
+        for (const auto& m : p_cons.esp_matches) {
+            if (m.provider_id == "m365" && m.tenant_id == "consumer.sender@outlook.com") {
+                saw_cons_acct = true;
+            }
+        }
+        CHECK(saw_cons_acct);
+    }
+
+    // 5. Scam drop-box extraction works across shared freemail inbox (Delivered-To: @gmail.com),
+    //    even with compute_hashes=false, while excluding recipient/From/unsubscribe/retina assets
+    {
+        const std::string scam_raw =
+            "Delivered-To: victim.inbox@gmail.com\r\n"
+            "From: Lottery <sender.scam@outlook.com>\r\n"
+            "To: victim.inbox@gmail.com\r\n"
+            "Subject: Claim Prize\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n"
+            "<p>Contact <a href=\"mailto:Email%3Ascam.collector@gmail.com\">Email:scam.collector@gmail.com</a></p>"
+            "<img src=\"https://cdn.spam.example/logo@2x.png\">"
+            "<p>Sent to victim.inbox@gmail.com. Unsubscribe: unsubscribe@spam.example</p>\r\n";
+        ParseOptions no_hash_opts = opts;
+        no_hash_opts.compute_hashes = false;
+        const auto p_scam = mp.parse(scam_raw, no_hash_opts);
+        CHECK(std::find(p_scam.dropbox_emails.begin(), p_scam.dropbox_emails.end(),
+                        "scam.collector@gmail.com") != p_scam.dropbox_emails.end());
+        CHECK(std::find(p_scam.dropbox_emails.begin(), p_scam.dropbox_emails.end(),
+                        "victim.inbox@gmail.com") == p_scam.dropbox_emails.end());
+        CHECK(std::find(p_scam.dropbox_emails.begin(), p_scam.dropbox_emails.end(),
+                        "sender.scam@outlook.com") == p_scam.dropbox_emails.end());
+        CHECK(std::find(p_scam.dropbox_emails.begin(), p_scam.dropbox_emails.end(),
+                        "unsubscribe@spam.example") == p_scam.dropbox_emails.end());
+        CHECK(std::find(p_scam.dropbox_emails.begin(), p_scam.dropbox_emails.end(),
+                        "logo@2x.png") == p_scam.dropbox_emails.end());
+
+        // Non-freemail corporate recipient domain still excludes colleague addresses on same domain
+        const std::string corp_raw =
+            "Delivered-To: alice@corp-victim.example\r\n"
+            "From: spam@evil.example\r\n"
+            "To: alice@corp-victim.example\r\n\r\n"
+            "Cc colleague bob@corp-victim.example or claim.desk@proton.me\r\n";
+        const auto p_corp = mp.parse(corp_raw, opts);
+        CHECK(std::find(p_corp.dropbox_emails.begin(), p_corp.dropbox_emails.end(),
+                        "claim.desk@proton.me") != p_corp.dropbox_emails.end());
+        CHECK(std::find(p_corp.dropbox_emails.begin(), p_corp.dropbox_emails.end(),
+                        "bob@corp-victim.example") == p_corp.dropbox_emails.end());
+    }
+}
+
 void testCampaignClusterer() {
     using namespace spamkiller::parser;
 
@@ -1419,6 +1544,7 @@ int main() {
     testUrlDeobfuscator(psl, url_ext);
     testPdfLinksAndBombs(psl, url_ext);
     testEspAndSaasRules(psl, url_ext, esp_eng);
+    testCorpusHardeningParser(psl, url_ext, esp_eng);
     testCampaignClusterer();
 
     if (g_failures > 0) {

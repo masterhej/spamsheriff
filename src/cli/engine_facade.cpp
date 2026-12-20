@@ -419,13 +419,41 @@ std::string selectPrimaryAbuseEmail(
     std::string_view resource_host,
     uint32_t asn,
     std::string_view fallback) {
+    auto upgradeGenericContact = [&](std::string picked) -> std::string {
+        const std::size_t at_pos = picked.find('@');
+        const std::string_view local_part = (at_pos != std::string::npos)
+            ? std::string_view(picked).substr(0, at_pos)
+            : std::string_view{};
+        const std::string_view dom_part = (at_pos != std::string::npos && at_pos + 1U < picked.size())
+            ? std::string_view(picked).substr(at_pos + 1U)
+            : std::string_view{};
+        const bool has_abuse_keyword =
+            local_part.find("abuse") != std::string_view::npos ||
+            local_part.find("security") != std::string_view::npos ||
+            local_part.find("fraud") != std::string_view::npos ||
+            local_part.find("cert") != std::string_view::npos ||
+            local_part.find("spam") != std::string_view::npos ||
+            local_part.find("trust") != std::string_view::npos ||
+            local_part.find("noc") != std::string_view::npos;
+        if (!has_abuse_keyword && !dom_part.empty()) {
+            const auto* op = policy.findVerifiedOperator({}, dom_part, 0U);
+            if (op == nullptr && whodis.has_value() && whodis->ok && !whodis->registrar_name.empty()) {
+                op = policy.findVerifiedOperatorByOrgName(whodis->registrar_name);
+            }
+            if (op != nullptr && !op->abuse_email.empty()) {
+                return core::toLowerAscii(op->abuse_email);
+            }
+        }
+        return picked;
+    };
+
     if (whodis.has_value() && whodis->ok) {
         for (const auto& ent : whodis->entities) {
             for (const auto& role : ent.roles) {
-                if (core::toLowerAscii(role) == "abuse") {
+                if (core::toLowerAscii(role).find("abuse") != std::string::npos) {
                     for (const auto& em : ent.emails) {
                         if (!em.empty() && !policy.isPrivacyProxyContact(em) && !policy.isDisallowedAbuseLocal(em)) {
-                            return core::toLowerAscii(em);
+                            return upgradeGenericContact(core::toLowerAscii(em));
                         }
                     }
                 }
@@ -433,7 +461,7 @@ std::string selectPrimaryAbuseEmail(
         }
         for (const auto& em : whodis->abuse_emails) {
             if (!em.empty() && !policy.isPrivacyProxyContact(em) && !policy.isDisallowedAbuseLocal(em)) {
-                return core::toLowerAscii(em);
+                return upgradeGenericContact(core::toLowerAscii(em));
             }
         }
     }
@@ -445,6 +473,12 @@ std::string selectPrimaryAbuseEmail(
         if (const auto* op = policy.findVerifiedOperatorByOrgName(whodis->org_name);
             op != nullptr && !op->abuse_email.empty()) {
             return core::toLowerAscii(op->abuse_email);
+        }
+        if (!whodis->registrar_name.empty()) {
+            if (const auto* op = policy.findVerifiedOperatorByOrgName(whodis->registrar_name);
+                op != nullptr && !op->abuse_email.empty()) {
+                return core::toLowerAscii(op->abuse_email);
+            }
         }
     }
     if (!fallback.empty()) {
@@ -730,6 +764,57 @@ std::string mergeHostingAndRegistrarLabel(
         return out;
     }
     out += " & Registrar";
+    return out;
+}
+
+std::string mergeSameRoleOperatorLabel(
+    std::string_view primary_label,
+    std::string_view secondary_label) {
+    if (primary_label.empty()) {
+        return std::string(secondary_label);
+    }
+    if (secondary_label.empty() || primary_label == secondary_label) {
+        return std::string(primary_label);
+    }
+    auto extractParenDetail = [](std::string_view lbl) -> std::string_view {
+        const std::size_t lp = lbl.rfind('(');
+        if (lp != std::string_view::npos && lbl.back() == ')' && lp + 1U < lbl.size() - 1U) {
+            return trimAscii(lbl.substr(lp + 1U, lbl.size() - lp - 2U));
+        }
+        return {};
+    };
+
+    std::string_view sec_detail = extractParenDetail(secondary_label);
+    if (sec_detail.empty()) {
+        sec_detail = trimAscii(secondary_label);
+    }
+    if (primary_label.find("(Hosts ") != std::string_view::npos ||
+        primary_label.find("(Hosts & Registers ") != std::string_view::npos) {
+        if (sec_detail.rfind("Hosts & Registers ", 0) == 0U) {
+            sec_detail = trimAscii(sec_detail.substr(18U));
+        } else if (sec_detail.rfind("Hosts ", 0) == 0U) {
+            sec_detail = trimAscii(sec_detail.substr(6U));
+        }
+    } else if (primary_label.find("(Drop-box: ") != std::string_view::npos) {
+        if (sec_detail.rfind("Drop-box: ", 0) == 0U) {
+            sec_detail = trimAscii(sec_detail.substr(10U));
+        }
+    }
+
+    if (sec_detail.empty() || primary_label.find(sec_detail) != std::string_view::npos) {
+        return std::string(primary_label);
+    }
+    if (primary_label.back() == ')' && primary_label.rfind('(') != std::string_view::npos) {
+        std::string out(primary_label.substr(0, primary_label.size() - 1U));
+        out += ", ";
+        out.append(sec_detail);
+        out.push_back(')');
+        return out;
+    }
+    std::string out(primary_label);
+    out += " (";
+    out.append(sec_detail);
+    out.push_back(')');
     return out;
 }
 
@@ -1509,6 +1594,95 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
     core::IDnsResolver* dns = activeDns();
     auto alive = alive_flag_;
 
+    auto enqueuePayloadHostA = [this, ctx, alive, dns, finishStage1Op](const std::string& host) mutable {
+        if (dns == nullptr || host.empty()) {
+            return;
+        }
+        ++ctx->stage1_remaining;
+        dns_in_flight_.fetch_add(1, std::memory_order_relaxed);
+        dns->resolve(
+            host,
+            core::DnsRecordType::A,
+            ctx->opsec_mode,
+            [this, ctx, alive, host, finishStage1Op](core::DnsResponse resp) mutable {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                auto apply = [this, ctx, alive, host, resp = std::move(resp),
+                              finishStage1Op]() mutable {
+                    if (!alive->load(std::memory_order_acquire) ||
+                        ctx->completed.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (shutting_down_.load(std::memory_order_acquire)) {
+                        if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                            completeMessageWork(ctx->sha256);
+                        }
+                        return;
+                    }
+                    if (resp.status == core::DnsStatus::Ok) {
+                        std::unordered_set<std::string> seen_ips_for_host;
+                        std::size_t added_for_host = 0;
+                        for (const auto& rec : resp.records) {
+                            if (rec.type != core::DnsRecordType::A) {
+                                continue;
+                            }
+                            const std::string ip = std::string(trimAscii(rec.value));
+                            if (ip.empty() || !forensics::isGlobalUnicastIp(ip)) {
+                                continue;
+                            }
+                            const std::string key_ip =
+                                sameIpAddress(ip, ctx->injection_ip) ? ctx->injection_ip : ip;
+                            if (!seen_ips_for_host.insert(key_ip).second) {
+                                continue;
+                            }
+                            if (++added_for_host > kMaxHostingIpsPerHost) {
+                                break;
+                            }
+
+                            auto& dom_list = ctx->hosting_ip_domains[key_ip];
+                            if (std::find(dom_list.begin(), dom_list.end(), host) == dom_list.end()) {
+                                dom_list.push_back(host);
+                            }
+
+                            if (key_ip != ctx->injection_ip &&
+                                ctx->hosting_ips_queried.count(key_ip) == 0U &&
+                                ctx->hosting_ips_queried.size() < kMaxDistinctHostingIpsPerMessage) {
+                                ctx->hosting_ips_queried.insert(key_ip);
+                                ctx->hosting_ip_order.push_back(key_ip);
+                                ++ctx->stage1_remaining;
+                                resolveIpRegistrationOnReactor(
+                                    key_ip,
+                                    ctx->opsec_mode,
+                                    [this, ctx, alive, key_ip, finishStage1Op](core::WhodisResult wres) mutable {
+                                        if (!alive->load(std::memory_order_acquire) ||
+                                            ctx->completed.load(std::memory_order_acquire)) {
+                                            return;
+                                        }
+                                        if (shutting_down_.load(std::memory_order_acquire)) {
+                                            if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                                completeMessageWork(ctx->sha256);
+                                            }
+                                            return;
+                                        }
+                                        ctx->hosting_ip_whodis[key_ip] = std::move(wres);
+                                        finishStage1Op();
+                                    },
+                                    /*exact_ip_only=*/true);
+                            }
+                        }
+                    }
+                    finishStage1Op();
+                };
+                if (reactor_.isReactorThread()) {
+                    apply();
+                } else {
+                    reactor_.post(std::move(apply));
+                }
+            });
+    };
+
     // 1. Async Auth pipeline: parallel DKIM/ARC key fetch + SPF -> Plane 3A EVP verify -> DMARC
     if (dns != nullptr) {
         ++ctx->stage1_remaining;
@@ -1647,13 +1821,96 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
             forensics::evaluateSpfAsync(
                 std::move(spf_in),
                 *dns,
-                [this, ctx, alive, onAuthPrereqDone](forensics::SpfResult sres) mutable {
+                [this, ctx, alive, onAuthPrereqDone, finishStage1Op, enqueuePayloadHostA](
+                    forensics::SpfResult sres) mutable {
                     if (!alive->load(std::memory_order_acquire)) {
                         return;
                     }
                     dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-                    auto apply = [ctx, sres = std::move(sres), onAuthPrereqDone]() mutable {
+                    auto apply = [this, ctx, alive, sres = std::move(sres),
+                                  onAuthPrereqDone, finishStage1Op, enqueuePayloadHostA]() mutable {
+                        if (!alive->load(std::memory_order_acquire) ||
+                            ctx->completed.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        if (shutting_down_.load(std::memory_order_acquire)) {
+                            if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                completeMessageWork(ctx->sha256);
+                            }
+                            return;
+                        }
                         ctx->spf_result = std::move(sres);
+
+                        // SPF-authenticated sender domain (even when DKIM is absent and a third-party
+                        // landing domain is present): resolve its registrar & hosting IP!
+                        if (!ctx->is_bounce_ndr &&
+                            ctx->spf_result.verdict == core::AuthVerdict::Pass &&
+                            !ctx->spf_result.evaluated_domain.empty()) {
+                            std::string spf_host = core::toLowerAscii(trimAscii(ctx->spf_result.evaluated_domain));
+                            while (!spf_host.empty() && spf_host.back() == '.') {
+                                spf_host.pop_back();
+                            }
+                            const std::string spf_reg_raw = psl_.registrableDomain(spf_host, true);
+                            const std::string spf_reg = !spf_reg_raw.empty() ? spf_reg_raw : spf_host;
+                            const bool is_recipient_spf =
+                                !ctx->recipient_reg.empty() &&
+                                (isExactOrSubdomainOf(spf_reg, ctx->recipient_reg) ||
+                                 isExactOrSubdomainOf(spf_host, ctx->recipient_reg));
+                            const bool spf_canary_blocked =
+                                (ctx->opsec_mode == core::OpSecMode::Passive) &&
+                                ((!spf_host.empty() &&
+                                  core::detectCanaryDomain(spf_host, psl_, ctx->identity_strings).is_canary) ||
+                                 (!spf_reg.empty() &&
+                                  core::detectCanaryDomain(spf_reg, psl_, ctx->identity_strings).is_canary));
+                            if (!spf_reg.empty() &&
+                                !is_recipient_spf &&
+                                !spf_canary_blocked &&
+                                !policy_engine_.isBenignDomain(spf_reg) &&
+                                !policy_engine_.isFreemailDomain(spf_reg) &&
+                                ctx->saas_domains.count(spf_reg) == 0U &&
+                                ctx->saas_domains.count(spf_host) == 0U &&
+                                policy_engine_.findVerifiedOperator({}, spf_reg, 0U) == nullptr &&
+                                policy_engine_.findVerifiedOperator({}, spf_host, 0U) == nullptr) {
+                                if (std::find(ctx->payload_domains.begin(), ctx->payload_domains.end(), spf_reg) ==
+                                        ctx->payload_domains.end() &&
+                                    ctx->payload_domains.size() < kMaxPayloadDomainsPerMessage) {
+                                    ctx->payload_domains.push_back(spf_reg);
+                                    ++ctx->stage1_remaining;
+                                    resolveDomainRegistrationOnReactor(
+                                        spf_reg,
+                                        ctx->opsec_mode,
+                                        [this, ctx, alive, spf_reg, finishStage1Op](core::WhodisResult wres) mutable {
+                                            if (!alive->load(std::memory_order_acquire) ||
+                                                ctx->completed.load(std::memory_order_acquire)) {
+                                                return;
+                                            }
+                                            if (shutting_down_.load(std::memory_order_acquire)) {
+                                                if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
+                                                    completeMessageWork(ctx->sha256);
+                                                }
+                                                return;
+                                            }
+                                            ctx->domain_whodis[spf_reg] = std::move(wres);
+                                            finishStage1Op();
+                                        });
+                                }
+                                auto maybeEnqueueSpfHost = [&](const std::string& h) {
+                                    if (!isValidHostname(h) ||
+                                        ctx->payload_hosts.size() >= kMaxPayloadHostsPerMessage ||
+                                        std::find(ctx->payload_hosts.begin(), ctx->payload_hosts.end(), h) !=
+                                            ctx->payload_hosts.end()) {
+                                        return;
+                                    }
+                                    ctx->payload_hosts.push_back(h);
+                                    enqueuePayloadHostA(h);
+                                };
+                                maybeEnqueueSpfHost(spf_host);
+                                if (spf_reg != spf_host) {
+                                    maybeEnqueueSpfHost(spf_reg);
+                                }
+                            }
+                        }
+
                         onAuthPrereqDone();
                     };
                     if (reactor_.isReactorThread()) {
@@ -1680,7 +1937,8 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
     }
 
     // 3. Unique non-benign payload eTLD+1 domain registrar lookups via cached/deduped Whodis
-    for (const auto& dom : ctx->payload_domains) {
+    const std::vector<std::string> initial_domains = ctx->payload_domains;
+    for (const auto& dom : initial_domains) {
         ++ctx->stage1_remaining;
         resolveDomainRegistrationOnReactor(
             dom,
@@ -1693,90 +1951,9 @@ void EngineFacade::startPhaseBOnReactor(std::shared_ptr<MessageWorkContext> ctx)
 
     // 3b. Async DNS A resolution for clean payload hosts -> Whodis IP registration for distinct web hosts
     if (dns != nullptr) {
-        for (const auto& host : ctx->payload_hosts) {
-            ++ctx->stage1_remaining;
-            dns_in_flight_.fetch_add(1, std::memory_order_relaxed);
-            dns->resolve(
-                host,
-                core::DnsRecordType::A,
-                ctx->opsec_mode,
-                [this, ctx, alive, host, finishStage1Op](core::DnsResponse resp) mutable {
-                    if (!alive->load(std::memory_order_acquire)) {
-                        return;
-                    }
-                    dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-                    auto apply = [this, ctx, alive, host, resp = std::move(resp),
-                                  finishStage1Op]() mutable {
-                        if (!alive->load(std::memory_order_acquire) ||
-                            ctx->completed.load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        if (shutting_down_.load(std::memory_order_acquire)) {
-                            if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
-                                completeMessageWork(ctx->sha256);
-                            }
-                            return;
-                        }
-                        if (resp.status == core::DnsStatus::Ok) {
-                            std::unordered_set<std::string> seen_ips_for_host;
-                            std::size_t added_for_host = 0;
-                            for (const auto& rec : resp.records) {
-                                if (rec.type != core::DnsRecordType::A) {
-                                    continue;
-                                }
-                                const std::string ip = std::string(trimAscii(rec.value));
-                                if (ip.empty() || !forensics::isGlobalUnicastIp(ip)) {
-                                    continue;
-                                }
-                                const std::string key_ip =
-                                    sameIpAddress(ip, ctx->injection_ip) ? ctx->injection_ip : ip;
-                                if (!seen_ips_for_host.insert(key_ip).second) {
-                                    continue;
-                                }
-                                if (++added_for_host > kMaxHostingIpsPerHost) {
-                                    break;
-                                }
-
-                                auto& dom_list = ctx->hosting_ip_domains[key_ip];
-                                if (std::find(dom_list.begin(), dom_list.end(), host) == dom_list.end()) {
-                                    dom_list.push_back(host);
-                                }
-
-                                if (key_ip != ctx->injection_ip &&
-                                    ctx->hosting_ips_queried.count(key_ip) == 0U &&
-                                    ctx->hosting_ips_queried.size() < kMaxDistinctHostingIpsPerMessage) {
-                                    ctx->hosting_ips_queried.insert(key_ip);
-                                    ctx->hosting_ip_order.push_back(key_ip);
-                                    ++ctx->stage1_remaining;
-                                    resolveIpRegistrationOnReactor(
-                                        key_ip,
-                                        ctx->opsec_mode,
-                                        [this, ctx, alive, key_ip, finishStage1Op](core::WhodisResult wres) mutable {
-                                            if (!alive->load(std::memory_order_acquire) ||
-                                                ctx->completed.load(std::memory_order_acquire)) {
-                                                return;
-                                            }
-                                            if (shutting_down_.load(std::memory_order_acquire)) {
-                                                if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
-                                                    completeMessageWork(ctx->sha256);
-                                                }
-                                                return;
-                                            }
-                                            ctx->hosting_ip_whodis[key_ip] = std::move(wres);
-                                            finishStage1Op();
-                                        },
-                                        /*exact_ip_only=*/true);
-                                }
-                            }
-                        }
-                        finishStage1Op();
-                    };
-                    if (reactor_.isReactorThread()) {
-                        apply();
-                    } else {
-                        reactor_.post(std::move(apply));
-                    }
-                });
+        const std::vector<std::string> initial_hosts = ctx->payload_hosts;
+        for (const auto& host : initial_hosts) {
+            enqueuePayloadHostA(host);
         }
     }
 
@@ -1932,10 +2109,18 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
             for (const auto& ent : wr.entities) {
                 for (const auto& em : ent.emails) {
                     collectEmail(em);
+                    if (const auto* op_em = policy_engine_.findVerifiedOperator({}, extractEmailDomain(em), 0U);
+                        op_em != nullptr && !op_em->abuse_email.empty()) {
+                        collectEmail(op_em->abuse_email);
+                    }
                 }
             }
             for (const auto& em : wr.abuse_emails) {
                 collectEmail(em);
+                if (const auto* op_em = policy_engine_.findVerifiedOperator({}, extractEmailDomain(em), 0U);
+                    op_em != nullptr && !op_em->abuse_email.empty()) {
+                    collectEmail(op_em->abuse_email);
+                }
             }
             if (const auto* op = policy_engine_.findVerifiedOperator({}, resource_host, wr.asn);
                 op != nullptr && !op->abuse_email.empty()) {
@@ -1943,6 +2128,12 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
             } else if (const auto* op_by_name = policy_engine_.findVerifiedOperatorByOrgName(wr.org_name);
                        op_by_name != nullptr && !op_by_name->abuse_email.empty()) {
                 collectEmail(op_by_name->abuse_email);
+            }
+            if (!wr.registrar_name.empty()) {
+                if (const auto* op_reg = policy_engine_.findVerifiedOperatorByOrgName(wr.registrar_name);
+                    op_reg != nullptr && !op_reg->abuse_email.empty()) {
+                    collectEmail(op_reg->abuse_email);
+                }
             }
         }
     };
@@ -1962,6 +2153,17 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
     }
     for (const auto& sm : ctx->parsed.saas_matches) {
         collectEmail(sm.abuse_email);
+    }
+    if (!ctx->is_bounce_ndr) {
+        for (const auto& db_email : ctx->parsed.dropbox_emails) {
+            const std::string db_dom = extractEmailDomain(db_email);
+            if (!db_dom.empty() && policy_engine_.isFreemailDomain(db_dom)) {
+                if (const auto* op = policy_engine_.findVerifiedOperator({}, db_dom, 0U);
+                    op != nullptr && !op->abuse_email.empty()) {
+                    collectEmail(op->abuse_email);
+                }
+            }
+        }
     }
 
     if (mx_domains.empty() || activeDns() == nullptr) {
@@ -2935,6 +3137,31 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         candidates.push_back(std::move(cand));
     }
 
+    // 3e. Scam drop-box SaasBackend candidates (e.g. 419 advance-fee scams directing replies to
+    //     a verified freemail account like Gmail/Yahoo/Proton/iCloud)
+    if (!ctx->is_bounce_ndr) {
+        for (const auto& db_email : ctx->parsed.dropbox_emails) {
+            const std::string db_dom = extractEmailDomain(db_email);
+            if (db_dom.empty() || !policy_engine_.isFreemailDomain(db_dom)) {
+                continue;
+            }
+            const auto* op = policy_engine_.findVerifiedOperator({}, db_dom, 0U);
+            if (op == nullptr || op->abuse_email.empty()) {
+                continue;
+            }
+            forensics::CandidateTargetInput cand;
+            cand.role = core::TargetRole::SaasBackend;
+            cand.attribution_source = forensics::AttributionSource::SaasResource;
+            cand.resource_value = db_email;
+            cand.operator_name = op->name + " (Drop-box: " + db_email + ")";
+            cand.fallback_contact = op->abuse_email;
+            cand.webform_url = op->webform_url;
+            cand.contact_mx = lookupMxForEmail(op->abuse_email);
+            cand.cooldown.suppressed_contacts_or_domains = suppressions;
+            candidates.push_back(std::move(cand));
+        }
+    }
+
     // 4. Evaluate all candidates through 10-point TargetPolicyEngine
     std::optional<core::ProfileRecord> active_smtp;
     {
@@ -3269,6 +3496,12 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                            secondary.target.record.role == core::TargetRole::HostingProvider) {
                     primary.target.record.operator_name = mergeHostingAndRegistrarLabel(
                         secondary.target.record.operator_name, primary.target.record.operator_name);
+                } else if (primary.target.record.role == secondary.target.record.role &&
+                           (primary.target.record.role == core::TargetRole::Registrar ||
+                            primary.target.record.role == core::TargetRole::HostingProvider ||
+                            primary.target.record.role == core::TargetRole::SaasBackend)) {
+                    primary.target.record.operator_name = mergeSameRoleOperatorLabel(
+                        primary.target.record.operator_name, secondary.target.record.operator_name);
                 } else if (primary.target.record.operator_name.empty() &&
                            !secondary.target.record.operator_name.empty()) {
                     primary.target.record.operator_name = secondary.target.record.operator_name;
@@ -3369,12 +3602,18 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                     deduped[i].target.record.eligibility_flags |= deduped[prev_idx].target.record.eligibility_flags;
                     deduped[i].target.record.confidence =
                         std::max(deduped[i].target.record.confidence, deduped[prev_idx].target.record.confidence);
+                    deduped[i].target.record.operator_name = mergeSameRoleOperatorLabel(
+                        deduped[i].target.record.operator_name,
+                        deduped[prev_idx].target.record.operator_name);
                     drop_idx[prev_idx] = true;
                     it->second = i;
                 } else {
                     deduped[prev_idx].target.record.eligibility_flags |= deduped[i].target.record.eligibility_flags;
                     deduped[prev_idx].target.record.confidence =
                         std::max(deduped[prev_idx].target.record.confidence, deduped[i].target.record.confidence);
+                    deduped[prev_idx].target.record.operator_name = mergeSameRoleOperatorLabel(
+                        deduped[prev_idx].target.record.operator_name,
+                        deduped[i].target.record.operator_name);
                     drop_idx[i] = true;
                 }
             } else {
@@ -3558,6 +3797,21 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         art.provenance_class = core::EvidenceClass::ClassB_CryptoOrAuthoritative;
         art.provenance_detail = sm.kind;
         artifacts.push_back(std::move(art));
+    }
+    if (!ctx->is_bounce_ndr) {
+        for (const auto& db_email : ctx->parsed.dropbox_emails) {
+            const std::string db_dom = extractEmailDomain(db_email);
+            if (!db_dom.empty() && policy_engine_.isFreemailDomain(db_dom) &&
+                policy_engine_.findVerifiedOperator({}, db_dom, 0U) != nullptr) {
+                core::ArtifactRecord art;
+                art.kind = core::ArtifactKind::SaasResource;
+                art.canonical_value = db_email;
+                art.raw_value = db_email;
+                art.provenance_class = core::EvidenceClass::ClassB_CryptoOrAuthoritative;
+                art.provenance_detail = "scam_dropbox_email";
+                artifacts.push_back(std::move(art));
+            }
+        }
     }
 
     // 6. Determine message state & persist atomically to Plane 3B Store

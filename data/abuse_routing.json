@@ -32,7 +32,7 @@
       "name": "Microsoft Corporation",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@messaging.microsoft.com",
-      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net"],
+      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net"],
       "asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "prefers_arf": true
@@ -378,6 +378,60 @@
       "asns": [],
       "webform_url": "https://linktr.ee/s/about/trust-center/",
       "prefers_arf": true
+    },
+    {
+      "name": "Yahoo / AOL Mail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@yahoo.com",
+      "domains": ["yahoo.com", "ymail.com", "rocketmail.com", "aol.com"],
+      "asns": [],
+      "webform_url": "https://senders.yahooinc.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Proton Mail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@proton.me",
+      "domains": ["proton.me", "protonmail.com", "pm.me"],
+      "asns": [],
+      "webform_url": "https://proton.me/support/report-abuse",
+      "prefers_arf": true
+    },
+    {
+      "name": "Apple iCloud",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@icloud.com",
+      "domains": ["icloud.com", "me.com", "mac.com"],
+      "asns": [],
+      "webform_url": "https://support.apple.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "GMX Mail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@gmx.net",
+      "domains": ["gmx.com", "gmx.net", "gmx.de"],
+      "asns": [],
+      "webform_url": "https://postmaster.gmx.net/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Zoho Mail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@zohocorp.com",
+      "domains": ["zoho.com", "zohomail.com"],
+      "asns": [],
+      "webform_url": "https://www.zoho.com/abuse/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Fastmail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@fastmail.com",
+      "domains": ["fastmail.com", "fastmail.fm"],
+      "asns": [],
+      "webform_url": "https://www.fastmail.com/",
+      "prefers_arf": true
     }
   ],
   "cdn_asns": [
@@ -395,6 +449,7 @@
     "googlemail.com",
     "yahoo.com",
     "ymail.com",
+    "rocketmail.com",
     "outlook.com",
     "hotmail.com",
     "live.com",
@@ -405,13 +460,17 @@
     "aol.com",
     "proton.me",
     "protonmail.com",
+    "pm.me",
     "zoho.com",
+    "zohomail.com",
     "yandex.com",
     "yandex.ru",
     "mail.ru",
     "gmx.com",
     "gmx.net",
-    "fastmail.com"
+    "gmx.de",
+    "fastmail.com",
+    "fastmail.fm"
   ],
   "privacy_proxy_patterns": [
     "domainsbyproxy.com",

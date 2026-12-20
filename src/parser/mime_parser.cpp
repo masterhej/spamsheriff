@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <ctime>
+#include <iconv.h>
 #include <memory_resource>
 #include <optional>
 #include <string>
@@ -1194,7 +1196,7 @@ struct MimeWalkContext {
                 }
                 active_url_out.has_inline_image = had_inline || active_url_out.has_inline_image;
             }
-            if (opts.compute_hashes && html_for_dom_and_simhash.size() < kMaxDomHtmlCollect) {
+            if ((opts.compute_hashes || opts.extract_urls) && html_for_dom_and_simhash.size() < kMaxDomHtmlCollect) {
                 const std::size_t rem = kMaxDomHtmlCollect - html_for_dom_and_simhash.size();
                 html_for_dom_and_simhash.append(utf8_text.data(), std::min(utf8_text.size(), rem));
                 html_for_dom_and_simhash.push_back('\n');
@@ -1203,7 +1205,7 @@ struct MimeWalkContext {
             if (opts.extract_urls) {
                 url_extractor.extractFromPlainText(utf8_text, "text/plain", url_opts, active_url_out);
             }
-            if (opts.compute_hashes && plain_text_for_simhash.size() < kMaxSimHashTextCollect) {
+            if ((opts.compute_hashes || opts.extract_urls) && plain_text_for_simhash.size() < kMaxSimHashTextCollect) {
                 const std::size_t rem = kMaxSimHashTextCollect - plain_text_for_simhash.size();
                 plain_text_for_simhash.append(utf8_text.data(), std::min(utf8_text.size(), rem));
                 plain_text_for_simhash.push_back('\n');
@@ -1249,6 +1251,71 @@ std::string decodeCharsetToUtf8(
             }
         }
         return out;
+    }
+
+    // General POSIX iconv transcoding for CJK/legacy charsets (Big5, GBK/GB2312/GB18030,
+    // Shift_JIS, EUC-KR, KOI8-R, Windows-125x, ISO-8859-2..15, etc.).
+    if (!bytes.empty()) {
+        std::string iconv_cs = cs;
+        if (cs == "big5" || cs == "big-5" || cs == "csbig5" || cs == "cn-big5") {
+            iconv_cs = "BIG5-HKSCS";
+        } else if (cs == "gb2312" || cs == "gbk" || cs == "gb_2312-80" || cs == "csgb2312") {
+            iconv_cs = "GB18030";
+        } else if (cs == "shift_jis" || cs == "shift-jis" || cs == "sjis" || cs == "x-sjis" || cs == "csshiftjis") {
+            iconv_cs = "CP932";
+        } else if (cs == "ks_c_5601-1987" || cs == "euc-kr" || cs == "cp949") {
+            iconv_cs = "CP949";
+        } else if (cs.rfind("win-", 0) == 0U && cs.size() > 4U) {
+            iconv_cs = "CP" + cs.substr(4U);
+        } else if (cs.rfind("windows-", 0) == 0U && cs.size() > 8U) {
+            iconv_cs = "CP" + cs.substr(8U);
+        }
+
+        auto tryIconv = [&](const char* from_enc) -> std::optional<std::string> {
+            iconv_t cd = ::iconv_open("UTF-8//IGNORE", from_enc);
+            if (cd == reinterpret_cast<iconv_t>(-1)) {
+                return std::nullopt;
+            }
+            const std::size_t max_out = std::min<std::size_t>(bytes.size() * 4U + 64U, 4U * 1024U * 1024U);
+            std::string out(max_out, '\0');
+            char* in_ptr = const_cast<char*>(reinterpret_cast<const char*>(bytes.data()));
+            std::size_t in_left = bytes.size();
+            char* out_ptr = out.data();
+            std::size_t out_left = out.size();
+
+            while (in_left > 0U && out_left > 0U) {
+                const std::size_t rc = ::iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+                if (rc != static_cast<std::size_t>(-1)) {
+                    break;
+                }
+                if (errno == EILSEQ || errno == EINVAL) {
+                    // Skip invalid byte sequence and emit replacement char so we never spin.
+                    ++in_ptr;
+                    --in_left;
+                    if (out_left >= 3U) {
+                        out_ptr[0] = static_cast<char>(0xEF);
+                        out_ptr[1] = static_cast<char>(0xBF);
+                        out_ptr[2] = static_cast<char>(0xBD);
+                        out_ptr += 3U;
+                        out_left -= 3U;
+                    }
+                    continue;
+                }
+                break; // E2BIG or unrecoverable error
+            }
+            (void)::iconv_close(cd);
+            out.resize(out.size() - out_left);
+            return core::sanitizeUtf8(out);
+        };
+
+        if (auto converted = tryIconv(iconv_cs.c_str()); converted.has_value()) {
+            return *converted;
+        }
+        if (iconv_cs != cs) {
+            if (auto converted = tryIconv(cs.c_str()); converted.has_value()) {
+                return *converted;
+            }
+        }
     }
 
     return core::sanitizeUtf8(
@@ -1586,7 +1653,8 @@ core::ParsedMessage MimeParser::parse(
         } else if (h.name_lower == "reply-to" && msg.reply_to_domain.empty()) {
             const auto mailboxes = splitMailboxList(h.value_utf8);
             if (!mailboxes.empty()) {
-                msg.reply_to_domain = domainFromAddress(extractAddrSpec(mailboxes.front()));
+                msg.reply_to_address = extractAddrSpec(mailboxes.front());
+                msg.reply_to_domain = domainFromAddress(msg.reply_to_address);
             }
         } else if (h.name_lower == "return-path") {
             has_return_path_header = true;
@@ -1794,6 +1862,207 @@ core::ParsedMessage MimeParser::parse(
         }
         if (!ctx.html_for_dom_and_simhash.empty()) {
             msg.dom_hash64 = computeDomHash64(ctx.html_for_dom_and_simhash);
+        }
+    }
+
+    // 5b. Extract scam drop-box email candidates (Reply-To + body mailto:/contact emails),
+    //     strictly excluding recipient addresses, user identities, From/Return-Path, and system accounts.
+    {
+        std::unordered_set<std::string> excluded_addrs;
+        auto addExcludedMailboxHeader = [&](std::string_view val) {
+            for (const auto& mb : splitMailboxList(val)) {
+                const std::string addr = extractAddrSpec(mb);
+                if (!addr.empty()) {
+                    excluded_addrs.insert(addr);
+                }
+            }
+        };
+        for (const auto& h : msg.headers) {
+            if (h.name_lower == "to" || h.name_lower == "cc" ||
+                h.name_lower == "delivered-to" || h.name_lower == "envelope-to" ||
+                h.name_lower == "x-original-to") {
+                addExcludedMailboxHeader(h.value_utf8);
+            }
+        }
+        if (!msg.from_address.empty()) {
+            excluded_addrs.insert(core::toLowerAscii(msg.from_address));
+        }
+        if (!msg.return_path_address.empty()) {
+            excluded_addrs.insert(core::toLowerAscii(msg.return_path_address));
+        }
+        for (const auto& uid : options.user_identities) {
+            const std::string low = core::toLowerAscii(trimAscii(uid));
+            if (!low.empty()) {
+                excluded_addrs.insert(low);
+            }
+        }
+
+        auto isSystemOrBounceLocal = [](std::string_view local) noexcept -> bool {
+            return local == "unsubscribe" || local == "unsub" || local == "bounce" ||
+                   local == "bounces" || local == "noreply" || local == "no-reply" ||
+                   local == "donotreply" || local == "do-not-reply" || local == "postmaster" ||
+                   local == "mailer-daemon" || local == "abuse" || local == "dmarc" ||
+                   local == "privacy" || local == "support" || local == "help" ||
+                   local == "remove" || local == "optout" || local == "opt-out";
+        };
+        auto isEmailLocalChar = [](unsigned char c) noexcept -> bool {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '%' ||
+                   c == '+' || c == '-';
+        };
+        auto isEmailHostChar = [](unsigned char c) noexcept -> bool {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '.' || c == '-';
+        };
+
+        std::unordered_set<std::string> seen_dropboxes;
+        auto considerDropbox = [&](std::string_view raw_candidate) {
+            if (msg.dropbox_emails.size() >= 8U) {
+                return;
+            }
+            std::string dec = core::toLowerAscii(percentDecodeBounded(raw_candidate, 1U));
+            // Strip common prefixes from mangled mailto: links (e.g. "mailto:email:foo@gmail.com")
+            for (int strip_pass = 0; strip_pass < 3; ++strip_pass) {
+                if (dec.rfind("mailto:", 0) == 0U) {
+                    dec.erase(0, 7U);
+                } else if (dec.rfind("email:", 0) == 0U) {
+                    dec.erase(0, 6U);
+                } else if (dec.rfind("e-mail:", 0) == 0U) {
+                    dec.erase(0, 7U);
+                } else if (dec.rfind("mail:", 0) == 0U) {
+                    dec.erase(0, 5U);
+                } else {
+                    break;
+                }
+            }
+            if (const std::size_t q = dec.find('?'); q != std::string::npos) {
+                dec.resize(q);
+            }
+            while (!dec.empty() && (dec.front() == '<' || dec.front() == '"' || dec.front() == '\'' || dec.front() == ' ')) {
+                dec.erase(dec.begin());
+            }
+            while (!dec.empty() && (dec.back() == '>' || dec.back() == '"' || dec.back() == '\'' ||
+                                    dec.back() == '.' || dec.back() == ',' || dec.back() == ';' ||
+                                    dec.back() == ')' || dec.back() == ' ')) {
+                dec.pop_back();
+            }
+            const std::size_t at = dec.find('@');
+            if (at == std::string::npos || at == 0U || at + 3U >= dec.size() ||
+                dec.find('@', at + 1U) != std::string::npos) {
+                return;
+            }
+            const std::string_view local = std::string_view(dec).substr(0, at);
+            const std::string_view host = std::string_view(dec).substr(at + 1U);
+            if (host.find('.') == std::string_view::npos || host.front() == '.' || host.back() == '.') {
+                return;
+            }
+            const std::size_t last_dot = host.rfind('.');
+            if (last_dot != std::string_view::npos) {
+                const std::string_view tld = host.substr(last_dot + 1U);
+                if (tld.size() < 2U ||
+                    tld == "png" || tld == "jpg" || tld == "jpeg" || tld == "gif" ||
+                    tld == "webp" || tld == "svg" || tld == "ico" || tld == "css" ||
+                    tld == "js" || tld == "woff" || tld == "woff2" || tld == "ttf" ||
+                    tld == "eot" || tld == "pdf") {
+                    return;
+                }
+            }
+            for (unsigned char c : local) {
+                if (!isEmailLocalChar(c)) return;
+            }
+            for (unsigned char c : host) {
+                if (!isEmailHostChar(c)) return;
+            }
+            if (isSystemOrBounceLocal(local) || excluded_addrs.count(dec) > 0U) {
+                return;
+            }
+            auto isSharedFreemailProvider = [](std::string_view dom) noexcept -> bool {
+                return dom == "gmail.com" || dom == "googlemail.com" ||
+                       dom == "outlook.com" || dom == "hotmail.com" ||
+                       dom == "live.com" || dom == "msn.com" ||
+                       dom == "yahoo.com" || dom == "ymail.com" ||
+                       dom == "rocketmail.com" || dom == "aol.com" ||
+                       dom == "icloud.com" || dom == "me.com" || dom == "mac.com" ||
+                       dom == "proton.me" || dom == "protonmail.com" || dom == "pm.me" ||
+                       dom == "zoho.com" || dom == "zohomail.com" ||
+                       dom == "gmx.com" || dom == "gmx.net" || dom == "gmx.de" ||
+                       dom == "fastmail.com" || dom == "fastmail.fm" ||
+                       dom == "yandex.com" || dom == "yandex.ru" || dom == "mail.ru";
+            };
+            if (!msg.recipient_domain.empty() &&
+                !isSharedFreemailProvider(msg.recipient_domain) &&
+                isExactOrSubdomainOf(host, msg.recipient_domain)) {
+                return;
+            }
+            if (seen_dropboxes.insert(dec).second) {
+                msg.dropbox_emails.push_back(std::move(dec));
+            }
+        };
+
+        if (!msg.reply_to_address.empty()) {
+            considerDropbox(msg.reply_to_address);
+        }
+
+        auto scanTextForDropboxes = [&](std::string_view text) {
+            // 1. Scan explicit mailto: URIs case-insensitively (handles %3A-encoded prefixes like mailto:Email%3Afoo@gmail.com)
+            std::size_t pos = 0;
+            while (pos + 7U < text.size() && msg.dropbox_emails.size() < 8U) {
+                std::size_t hit = std::string_view::npos;
+                for (std::size_t p = pos; p + 7U <= text.size(); ++p) {
+                    const char c0 = text[p];
+                    if ((c0 == 'm' || c0 == 'M') &&
+                        (text[p + 1U] == 'a' || text[p + 1U] == 'A') &&
+                        (text[p + 2U] == 'i' || text[p + 2U] == 'I') &&
+                        (text[p + 3U] == 'l' || text[p + 3U] == 'L') &&
+                        (text[p + 4U] == 't' || text[p + 4U] == 'T') &&
+                        (text[p + 5U] == 'o' || text[p + 5U] == 'O') &&
+                        text[p + 6U] == ':') {
+                        hit = p;
+                        break;
+                    }
+                }
+                if (hit == std::string_view::npos) {
+                    break;
+                }
+                std::size_t end = hit + 7U;
+                while (end < text.size()) {
+                    const unsigned char c = static_cast<unsigned char>(text[end]);
+                    if (c <= 0x20U || c == '"' || c == '\'' || c == '<' || c == '>' || c == ')' || c == ']') {
+                        break;
+                    }
+                    ++end;
+                }
+                considerDropbox(text.substr(hit, end - hit));
+                pos = end;
+            }
+            // 2. Scan plain email tokens around '@'
+            pos = 0;
+            while (pos < text.size() && msg.dropbox_emails.size() < 8U) {
+                const std::size_t at = text.find('@', pos);
+                if (at == std::string_view::npos) {
+                    break;
+                }
+                std::size_t start = at;
+                while (start > 0U && isEmailLocalChar(static_cast<unsigned char>(text[start - 1U]))) {
+                    --start;
+                }
+                std::size_t end = at + 1U;
+                while (end < text.size() && isEmailHostChar(static_cast<unsigned char>(text[end]))) {
+                    ++end;
+                }
+                if (start < at && end > at + 1U &&
+                    (start == 0U || text[start - 1U] != '/')) {
+                    considerDropbox(text.substr(start, end - start));
+                }
+                pos = end;
+            }
+        };
+
+        if (!ctx.plain_text_for_simhash.empty()) {
+            scanTextForDropboxes(ctx.plain_text_for_simhash);
+        }
+        if (!ctx.html_for_dom_and_simhash.empty()) {
+            scanTextForDropboxes(ctx.html_for_dom_and_simhash);
         }
     }
 

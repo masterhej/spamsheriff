@@ -1280,6 +1280,11 @@ void evaluateDmarcAsync(
         if (machine->walk_candidates.size() >= kDmarcMaxTreeWalkSteps) {
             break;
         }
+        // Never walk up onto a known public suffix itself (e.g. za.com, uk.com, github.io):
+        // applying a shared suffix's DMARC record misattributes third-party domains.
+        if (machine->input.psl != nullptr && machine->input.psl->isPublicSuffix(cand, true)) {
+            continue;
+        }
         if (machine->input.opsec_mode == core::OpSecMode::Passive &&
             cand.size() > etld1.size() && domainEqualsOrSubdomain(cand, etld1)) {
             const std::string_view sub_prefix =

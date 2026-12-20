@@ -474,6 +474,7 @@ struct ParsedMessage {
     std::string from_address;
     std::string from_domain;
     bool has_duplicate_or_multi_from = false;
+    std::string reply_to_address;
     std::string reply_to_domain;
     std::string return_path_address;
     std::string return_path_domain;
@@ -483,6 +484,7 @@ struct ParsedMessage {
     int64_t header_date_utc = 0;
     std::vector<ReceivedHop> received_hops;
     std::vector<ExtractedUrl> urls;
+    std::vector<std::string> dropbox_emails;
     std::vector<EspMatch> esp_matches;
     std::vector<SaasMatch> saas_matches;
     std::vector<std::string> parser_warnings;

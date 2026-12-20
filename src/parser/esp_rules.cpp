@@ -740,6 +740,17 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
                 }
             }
         }
+        // Microsoft 365 consumer Outlook.com shares the fixed consumer tenant GUID
+        // 84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa; identify the specific offending mailbox when present.
+        if (rule.id == "m365" &&
+            core::toLowerAscii(m.tenant_id) == "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa" &&
+            !msg.from_address.empty()) {
+            const std::string fdom = core::toLowerAscii(msg.from_domain);
+            if (fdom == "outlook.com" || fdom == "hotmail.com" ||
+                fdom == "live.com" || fdom == "msn.com") {
+                m.tenant_id = core::toLowerAscii(msg.from_address);
+            }
+        }
         // SendGrid embeds its numeric customer account ID in VERP Return-Path
         // ("bounces+<uid>-...") and base64-encoded in the "(SG)" HTTP pickup Received hop.
         if (rule.id == "sendgrid" && m.tenant_id.empty()) {
@@ -795,8 +806,14 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
             if (h.name_lower != marker.header) {
                 continue;
             }
+            std::string trimmed = std::string(trimAscii(h.value_utf8));
+            if (trimmed.empty()) {
+                // Empty X-Source / X-Source-Args / X-Source-Dir headers are emitted by standard
+                // Exim/cPanel servers on normal SMTP submissions and are NOT script-compromise evidence.
+                continue;
+            }
             if (!marker.substring.empty()) {
-                const std::string val_lower = core::toLowerAscii(h.value_utf8);
+                const std::string val_lower = core::toLowerAscii(trimmed);
                 if (val_lower.find(marker.substring) == std::string::npos) {
                     continue;
                 }
@@ -807,7 +824,6 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
             m.provider_name = marker.description.empty() ? marker.id : marker.description;
             m.is_compromised_host = true;
             m.evidence_header = h.name_lower;
-            std::string trimmed = std::string(trimAscii(h.value_utf8));
             if (trimmed.size() > 256U) {
                 trimmed.resize(256U);
             }

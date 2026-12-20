@@ -853,6 +853,35 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
                     }
                 }
             }
+            // Upgrade generic registry contacts (e.g. MYNIC's stale info@dynadot.com) to the
+            // verified registrar/operator's official abuse@ desk when available.
+            if (!resolved_contact.empty()) {
+                const std::size_t at_pos = resolved_contact.find('@');
+                const std::string_view local_part = (at_pos != std::string::npos)
+                    ? std::string_view(resolved_contact).substr(0, at_pos)
+                    : std::string_view{};
+                const std::string_view dom_part = (at_pos != std::string::npos && at_pos + 1U < resolved_contact.size())
+                    ? std::string_view(resolved_contact).substr(at_pos + 1U)
+                    : std::string_view{};
+                const bool has_abuse_keyword =
+                    local_part.find("abuse") != std::string_view::npos ||
+                    local_part.find("security") != std::string_view::npos ||
+                    local_part.find("fraud") != std::string_view::npos ||
+                    local_part.find("cert") != std::string_view::npos ||
+                    local_part.find("spam") != std::string_view::npos ||
+                    local_part.find("trust") != std::string_view::npos ||
+                    local_part.find("noc") != std::string_view::npos;
+                if (!has_abuse_keyword && !dom_part.empty()) {
+                    const VerifiedOperatorEntry* op = findVerifiedOperator({}, dom_part, 0U);
+                    if (op == nullptr && !candidate.whodis->registrar_name.empty()) {
+                        op = findVerifiedOperatorByOrgName(candidate.whodis->registrar_name);
+                    }
+                    if (op != nullptr && !op->abuse_email.empty() &&
+                        core::toLowerAscii(op->abuse_email) != resolved_contact) {
+                        (void)tryAcceptEmailCandidate(op->abuse_email, "curated_abuse_routing");
+                    }
+                }
+            }
         }
         if (resolved_contact.empty()) {
             const uint32_t eff_asn = (candidate.resource_asn != 0U)
@@ -966,8 +995,35 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
         : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
     bool msg_has_compromised_marker = candidate.is_compromised_host;
     if (!msg_has_compromised_marker && input.message != nullptr) {
+        auto isHardScriptCompromiseMarker = [](std::string_view pid) noexcept {
+            return pid == "php_originating_script" ||
+                   pid == "php_script" ||
+                   pid == "exim_source_args" ||
+                   pid == "exim_source_dir";
+        };
+        const std::string from_reg = !from_domain.empty() ? registrableOf(from_domain, input.psl) : std::string{};
+        const std::string helo_norm = normalizeDomain(input.received_chain.injection_helo);
+        const std::string rdns_norm = normalizeDomain(input.received_chain.injection_rdns);
+        const std::string server_reg = !rdns_norm.empty()
+            ? registrableOf(rdns_norm, input.psl)
+            : (!helo_norm.empty() ? registrableOf(helo_norm, input.psl) : std::string{});
+        const bool self_owned_dedicated_mta =
+            !from_reg.empty() && !server_reg.empty() && from_reg == server_reg &&
+            input.auth.spf_verdict == core::AuthVerdict::Pass &&
+            hasValidNonWeakDkimForDomain(input.auth, from_domain, input.psl);
+
         for (const auto& em : input.message->esp_matches) {
-            if (em.is_compromised_host) {
+            if (!em.is_compromised_host) {
+                continue;
+            }
+            if (isHardScriptCompromiseMarker(em.provider_id)) {
+                msg_has_compromised_marker = true;
+                break;
+            }
+            // Soft cPanel/Exim auth headers (X-AntiAbuse, X-Authenticated-Sender, esmtpsa)
+            // indicate a hijacked third-party account ONLY when the server does not belong to
+            // the spammer's own DKIM+SPF-authenticated domain.
+            if (!self_owned_dedicated_mta) {
                 msg_has_compromised_marker = true;
                 break;
             }

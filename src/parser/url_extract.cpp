@@ -1124,6 +1124,27 @@ std::optional<core::ExtractedUrl> UrlExtractor::normalizeUrl(
     if (decoded_path.empty() || decoded_path.front() != '/') {
         decoded_path.insert(decoded_path.begin(), '/');
     }
+    auto stripUnbalancedSuffix = [](std::string& s, std::size_t min_len) {
+        auto unbalanced = [&](char open_c, char close_c) {
+            return std::count(s.begin(), s.end(), close_c) > std::count(s.begin(), s.end(), open_c);
+        };
+        while (s.size() > min_len) {
+            const char b = s.back();
+            if ((b == ']' && unbalanced('[', ']')) ||
+                (b == ')' && unbalanced('(', ')')) ||
+                (b == '}' && unbalanced('{', '}')) ||
+                (b == '>' && unbalanced('<', '>'))) {
+                s.pop_back();
+                continue;
+            }
+            break;
+        }
+    };
+    if (parts.query.empty()) {
+        stripUnbalancedSuffix(decoded_path, 1U);
+    } else {
+        stripUnbalancedSuffix(parts.query, 0U);
+    }
 
     core::ExtractedUrl out;
     out.raw_url = core::sanitizeUtf8(raw_url);
