@@ -570,6 +570,8 @@ void LoopbackSmtpServer::handleClient(int client_fd) {
             rset_count_.fetch_add(1, std::memory_order_relaxed);
             cur_msg = LoopbackSmtpMessage{};
             if (!conn.writeAll("250 2.0.0 Reset OK\r\n")) return;
+        } else if (upper == "NOOP") {
+            if (!conn.writeAll("250 2.0.0 OK\r\n")) return;
         } else if (upper.rfind("MAIL FROM:", 0) == 0) {
             cur_msg = LoopbackSmtpMessage{};
             cur_msg.mail_from = line.substr(10U);

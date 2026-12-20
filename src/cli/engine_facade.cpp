@@ -4242,6 +4242,7 @@ bool EngineFacade::sendApprovedBatchSync(
             prepared_arfs[*outbox_id] = arf;
             targets_by_outbox[*outbox_id] = {t};
             (void)store_.updateTargetDecision(t.id, core::DecisionState::Queued);
+            updateRowSummaryForMessage(t.msg_id);
         } else {
             appendSkippedResult(t, "outbox enqueue failed: " + enq_err);
         }
@@ -4323,7 +4324,12 @@ bool EngineFacade::sendApprovedBatchSync(
         targets_by_outbox[*outbox_id] = group.targets;
         for (const auto& t : group.targets) {
             (void)store_.updateTargetDecision(t.id, core::DecisionState::Queued);
+            updateRowSummaryForMessage(t.msg_id);
         }
+    }
+
+    if (!targets_by_outbox.empty()) {
+        notifyRowsChanged();
     }
 
     // Drain every queued outbox row for this profile strictly under the held DispatchLock.
@@ -4356,6 +4362,12 @@ bool EngineFacade::sendApprovedBatchSync(
                     }
                     targets_by_outbox[claimed.id] = {target};
                 }
+
+                for (const auto& sending_target : targets_by_outbox[claimed.id]) {
+                    (void)store_.updateTargetDecision(sending_target.id, core::DecisionState::Sending);
+                    updateRowSummaryForMessage(sending_target.msg_id);
+                }
+                notifyRowsChanged();
 
                 dispatch::SmtpSendRequest sreq;
                 sreq.profile = *profile;
@@ -4414,6 +4426,9 @@ bool EngineFacade::sendApprovedBatchSync(
         for (const int64_t affected_msg_id : affected_msg_ids) {
             persistMessageStateAfterDispatch(affected_msg_id);
             updateRowSummaryForMessage(affected_msg_id);
+        }
+        if (!affected_msg_ids.empty()) {
+            notifyRowsChanged();
         }
 
         if (smtp_res.suppress_recipient && !contact.empty()) {
@@ -4861,6 +4876,82 @@ bool EngineFacade::sendCanaryChallenge(
     return outcome.ok;
 }
 
+void EngineFacade::testSmtpProfileAsync(
+    core::ProfileRecord profile,
+    std::optional<std::string_view> secret_plaintext,
+    std::function<void(bool ok, dispatch::SmtpSendResult result, std::string summary)> cb) {
+    if (!initialized_.load(std::memory_order_acquire) || !smtp_pool_) {
+        if (cb) {
+            cb(false, dispatch::SmtpSendResult{}, "Engine is not initialized");
+        }
+        return;
+    }
+    if (profile.kind != core::ProfileKind::Smtp) {
+        if (cb) {
+            cb(false, dispatch::SmtpSendResult{}, "Connection test is supported for SMTP profiles");
+        }
+        return;
+    }
+    if (profile.host.empty() || profile.port == 0U) {
+        if (cb) {
+            cb(false, dispatch::SmtpSendResult{}, "SMTP host and valid port are required");
+        }
+        return;
+    }
+
+    core::SecureString resolved_secret;
+    if (secret_plaintext.has_value() && !secret_plaintext->empty()) {
+        resolved_secret = core::SecureString(*secret_plaintext);
+    } else if (profile.id > 0) {
+        const auto saved = store_.getProfile(profile.id);
+        if (saved.has_value() && !saved->secret_ref.empty()) {
+            std::string dec_err;
+            auto dec = vault_.decrypt(saved->id, kVaultPasswordField, saved->secret_ref, &dec_err);
+            if (!dec.has_value()) {
+                if (cb) {
+                    cb(false, dispatch::SmtpSendResult{}, "Failed to decrypt stored SMTP password: " + dec_err);
+                }
+                return;
+            }
+            resolved_secret = std::move(*dec);
+        }
+    }
+
+    const std::string host = profile.host;
+    const uint16_t port = profile.port;
+    const bool has_auth = !profile.username.empty();
+
+    dispatch::SmtpSendRequest sreq;
+    sreq.profile = std::move(profile);
+    sreq.secret = std::string(resolved_secret.view());
+    sreq.verify_only = true;
+    sreq.tls_override = options_.smtp_tls_override;
+    sreq.on_transcript_line = [this](std::string_view line) {
+        emitTranscriptLine(std::string(line));
+    };
+
+    smtp_pool_->verifyConnection(
+        std::move(sreq),
+        [host, port, has_auth, cb = std::move(cb)](dispatch::SmtpSendResult res) mutable {
+            const bool ok = (res.final_state == core::DecisionState::Accepted);
+            std::string summary;
+            if (ok) {
+                summary = std::string("Connected") + (has_auth ? " & authenticated" : "") +
+                          " to " + host + ":" + std::to_string(port);
+                if (!res.tls_protocol_version.empty()) {
+                    summary += " (" + res.tls_protocol_version + ")";
+                }
+            } else {
+                summary = res.error_detail.empty()
+                    ? "SMTP connection test failed"
+                    : res.error_detail;
+            }
+            if (cb) {
+                cb(ok, std::move(res), std::move(summary));
+            }
+        });
+}
+
 void EngineFacade::sendCanaryChallengeAsync(
     int64_t smtp_profile_id,
     std::string sender_email,
@@ -5092,11 +5183,28 @@ void EngineFacade::hydrateStateFromStore() {
         row.state = msg.state;
         row.target_count = static_cast<uint32_t>(targets.size());
         for (const auto& t : targets) {
-            if (t.decision_state == core::DecisionState::Approved) {
-                ++row.approved_count;
-            } else if (t.decision_state == core::DecisionState::ReviewHold ||
-                       t.decision_state == core::DecisionState::Suppressed) {
-                ++row.held_count;
+            switch (t.decision_state) {
+                case core::DecisionState::Approved:
+                    ++row.approved_count;
+                    break;
+                case core::DecisionState::ReviewHold:
+                case core::DecisionState::Suppressed:
+                    ++row.held_count;
+                    break;
+                case core::DecisionState::Accepted:
+                    ++row.sent_count;
+                    break;
+                case core::DecisionState::Queued:
+                case core::DecisionState::Sending:
+                    ++row.sending_count;
+                    break;
+                case core::DecisionState::Deferred:
+                case core::DecisionState::Rejected:
+                case core::DecisionState::DeliveryUnknown:
+                    ++row.failed_count;
+                    break;
+                default:
+                    break;
             }
         }
         row.has_dkim_pass = (auth.dkim_verdict == core::AuthVerdict::Pass);
@@ -5122,15 +5230,39 @@ void EngineFacade::persistMessageStateAfterDispatch(int64_t msg_id) {
     const auto targets = store_.listTargetsForMessage(msg_id);
     bool any_accepted = false;
     bool any_approved = false;
+    bool any_sending = false;
+    bool any_failed = false;
     for (const auto& target : targets) {
-        if (target.decision_state == core::DecisionState::Accepted) {
-            any_accepted = true;
-        } else if (target.decision_state == core::DecisionState::Approved) {
-            any_approved = true;
+        switch (target.decision_state) {
+            case core::DecisionState::Accepted:
+                any_accepted = true;
+                break;
+            case core::DecisionState::Approved:
+                any_approved = true;
+                break;
+            case core::DecisionState::Queued:
+            case core::DecisionState::Sending:
+                any_sending = true;
+                break;
+            case core::DecisionState::Deferred:
+            case core::DecisionState::Rejected:
+            case core::DecisionState::DeliveryUnknown:
+                any_failed = true;
+                break;
+            default:
+                break;
         }
     }
-    if (any_accepted && !any_approved && msg->state != core::MessageState::Reported) {
-        msg->state = core::MessageState::Reported;
+    core::MessageState next_state = msg->state;
+    if (any_sending) {
+        next_state = core::MessageState::Sending;
+    } else if (any_accepted && !any_approved) {
+        next_state = core::MessageState::Reported;
+    } else if (any_failed && !any_accepted && !any_approved) {
+        next_state = core::MessageState::Failed;
+    }
+    if (next_state != msg->state) {
+        msg->state = next_state;
         (void)store_.updateMessageAnalysis(*msg);
     }
 }
@@ -5143,15 +5275,32 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     const auto targets = store_.listTargetsForMessage(msg_id);
     uint32_t approved_count = 0;
     uint32_t held_count = 0;
-    uint32_t accepted_count = 0;
+    uint32_t sent_count = 0;
+    uint32_t sending_count = 0;
+    uint32_t failed_count = 0;
     for (const auto& t : targets) {
-        if (t.decision_state == core::DecisionState::Approved) {
-            ++approved_count;
-        } else if (t.decision_state == core::DecisionState::ReviewHold ||
-                   t.decision_state == core::DecisionState::Suppressed) {
-            ++held_count;
-        } else if (t.decision_state == core::DecisionState::Accepted) {
-            ++accepted_count;
+        switch (t.decision_state) {
+            case core::DecisionState::Approved:
+                ++approved_count;
+                break;
+            case core::DecisionState::ReviewHold:
+            case core::DecisionState::Suppressed:
+                ++held_count;
+                break;
+            case core::DecisionState::Accepted:
+                ++sent_count;
+                break;
+            case core::DecisionState::Queued:
+            case core::DecisionState::Sending:
+                ++sending_count;
+                break;
+            case core::DecisionState::Deferred:
+            case core::DecisionState::Rejected:
+            case core::DecisionState::DeliveryUnknown:
+                ++failed_count;
+                break;
+            default:
+                break;
         }
     }
 
@@ -5165,8 +5314,15 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     row.target_count = static_cast<uint32_t>(targets.size());
     row.approved_count = approved_count;
     row.held_count = held_count;
-    if (accepted_count > 0U && approved_count == 0U) {
+    row.sent_count = sent_count;
+    row.sending_count = sending_count;
+    row.failed_count = failed_count;
+    if (sending_count > 0U) {
+        row.state = core::MessageState::Sending;
+    } else if (sent_count > 0U && approved_count == 0U) {
         row.state = core::MessageState::Reported;
+    } else if (failed_count > 0U && sent_count == 0U && approved_count == 0U) {
+        row.state = core::MessageState::Failed;
     } else if (approved_count > 0U) {
         row.state = core::MessageState::Approved;
     } else {

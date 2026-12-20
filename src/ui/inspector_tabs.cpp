@@ -22,19 +22,36 @@ std::string formatConfidence(double conf) {
 
 std::string shortDecisionTag(core::DecisionState st) {
     switch (st) {
-        case core::DecisionState::Approved: return "Ready";
-        case core::DecisionState::Accepted: return "Sent";
-        case core::DecisionState::Queued: return "Queued";
-        case core::DecisionState::Sending: return "Sending";
-        case core::DecisionState::Draft: return "Draft";
-        case core::DecisionState::ReviewHold: return "Held";
-        case core::DecisionState::Suppressed: return "Suppressed";
-        case core::DecisionState::Deferred: return "Retry";
-        case core::DecisionState::Rejected: return "Bounced";
-        case core::DecisionState::DeliveryUnknown: return "Unconfirmed";
-        case core::DecisionState::Skipped: return "Skipped";
+        case core::DecisionState::Approved: return "UNSENT";
+        case core::DecisionState::Accepted: return "SENT";
+        case core::DecisionState::Queued: return "QUEUED";
+        case core::DecisionState::Sending: return "SENDING";
+        case core::DecisionState::Draft: return "DRAFT";
+        case core::DecisionState::ReviewHold: return "HELD";
+        case core::DecisionState::Suppressed: return "SUPPRESSED";
+        case core::DecisionState::Deferred: return "RETRY";
+        case core::DecisionState::Rejected: return "FAILED";
+        case core::DecisionState::DeliveryUnknown: return "UNCONFIRMED";
+        case core::DecisionState::Skipped: return "SKIPPED";
     }
-    return "Held";
+    return "HELD";
+}
+
+nuski::ui::StatusPill::Tone decisionPillTone(core::DecisionState st) noexcept {
+    switch (st) {
+        case core::DecisionState::Accepted: return nuski::ui::StatusPill::Tone::Success;
+        case core::DecisionState::Queued:
+        case core::DecisionState::Sending: return nuski::ui::StatusPill::Tone::Info;
+        case core::DecisionState::ReviewHold:
+        case core::DecisionState::Deferred:
+        case core::DecisionState::DeliveryUnknown: return nuski::ui::StatusPill::Tone::Warning;
+        case core::DecisionState::Rejected:
+        case core::DecisionState::Suppressed: return nuski::ui::StatusPill::Tone::Danger;
+        case core::DecisionState::Approved:
+        case core::DecisionState::Draft:
+        case core::DecisionState::Skipped: return nuski::ui::StatusPill::Tone::Neutral;
+    }
+    return nuski::ui::StatusPill::Tone::Neutral;
 }
 
 std::string formatChecklistRowLabel(const core::TargetRecord& t) {
@@ -42,9 +59,8 @@ std::string formatChecklistRowLabel(const core::TargetRecord& t) {
         toSafeAsciiLine(t.abuse_contact.empty() ? "(no contact)" : t.abuse_contact, 48U);
     std::string label = contact;
     if (!t.operator_name.empty()) {
-        label += "  -  " + toSafeAsciiLine(t.operator_name, 80U);
+        label += " - " + toSafeAsciiLine(t.operator_name, 72U);
     }
-    label += "  [" + shortDecisionTag(t.decision_state) + "]";
     return label;
 }
 
@@ -158,11 +174,36 @@ InspectorTabs::InspectorTabs()
         none_btn.minSize = {52.f, 28.f};
         none_btn.flexShrink = 0.f;
 
+        auto& prog_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+        prog_row.semanticId = "inspector/targets/progress_row";
+        prog_row.align = nuski::ui::Align::Center;
+        prog_row.flexShrink = 0.f;
+
+        auto& prog_badge = prog_row.emplace<nuski::ui::StatusPill>(
+            "NO TARGETS", nuski::ui::StatusPill::Tone::Neutral);
+        prog_badge.semanticId = "inspector/targets/progress_badge";
+        prog_badge.flexShrink = 0.f;
+        progress_badge_ = &prog_badge;
+
+        auto& prog_bar = prog_row.emplace<nuski::ui::ProgressBar>(0.f);
+        prog_bar.semanticId = "inspector/targets/progress_bar";
+        prog_bar.accessibleName = "Report Send Progress";
+        prog_bar.flexGrow = 1.f;
+        prog_bar.preferred = {120.f, 12.f};
+        prog_bar.minSize = {64.f, 10.f};
+        progress_bar_ = &prog_bar;
+
+        auto& prog_txt = prog_row.emplace<nuski::ui::Label>("0/0 sent", 12.f, true);
+        prog_txt.semanticId = "inspector/targets/progress_text";
+        prog_txt.allowElide = true;
+        prog_txt.flexShrink = 0.f;
+        progress_text_ = &prog_txt;
+
         auto& scroll = page.emplace<nuski::ui::ScrollArea>();
         scroll.semanticId = "inspector/targets/checklist_scroll";
         scroll.accessibleName = "Abuse Report Recipients";
-        scroll.preferred = {320.f, 152.f};
-        scroll.minSize = {220.f, 112.f};
+        scroll.preferred = {320.f, 144.f};
+        scroll.minSize = {220.f, 104.f};
         scroll.flexShrink = 0.f;
         checklist_scroll_ = &scroll;
 
@@ -550,12 +591,42 @@ void InspectorTabs::rebuildChecklist() {
 
     const std::size_t approved = approvedTargetCount();
     const std::size_t total = detail_.has_value() ? detail_->targets.size() : 0U;
+    std::size_t sent_n = 0U;
+    std::size_t sending_n = 0U;
+    std::size_t failed_n = 0U;
+    if (detail_.has_value()) {
+        for (const auto& t : detail_->targets) {
+            switch (t.decision_state) {
+                case core::DecisionState::Accepted:
+                    ++sent_n;
+                    break;
+                case core::DecisionState::Queued:
+                case core::DecisionState::Sending:
+                    ++sending_n;
+                    break;
+                case core::DecisionState::Deferred:
+                case core::DecisionState::Rejected:
+                case core::DecisionState::DeliveryUnknown:
+                    ++failed_n;
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
 
     if (recipients_header_label_) {
         if (!detail_.has_value()) {
             recipients_header_label_->accessibleName = "Paste or drop spam to identify abuse desks:";
         } else if (total == 0U) {
             recipients_header_label_->accessibleName = "No abuse desks resolved for this email:";
+        } else if (sent_n == total) {
+            recipients_header_label_->accessibleName =
+                "All " + std::to_string(total) + " report(s) sent:";
+        } else if (sent_n > 0U) {
+            recipients_header_label_->accessibleName =
+                "Recipients (" + std::to_string(sent_n) + " sent, " +
+                std::to_string(approved) + " ready of " + std::to_string(total) + "):";
         } else {
             recipients_header_label_->accessibleName =
                 "Report recipients (" + std::to_string(approved) + " of " +
@@ -563,9 +634,53 @@ void InspectorTabs::rebuildChecklist() {
         }
     }
 
+    if (progress_badge_ && progress_bar_ && progress_text_) {
+        if (!detail_.has_value() || total == 0U) {
+            progress_badge_->accessibleName = "NO TARGETS";
+            progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
+            progress_bar_->setProgress(0.f);
+            progress_text_->accessibleName = "0/0 sent";
+        } else {
+            progress_bar_->setProgress(static_cast<float>(sent_n) / static_cast<float>(total));
+            if (sending_n > 0U) {
+                progress_badge_->accessibleName = "SENDING...";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
+            } else if (sent_n >= total) {
+                progress_badge_->accessibleName = "ALL SENT";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Success;
+            } else if (sent_n > 0U && failed_n > 0U) {
+                progress_badge_->accessibleName = "PARTIAL / FAIL";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
+            } else if (sent_n > 0U) {
+                progress_badge_->accessibleName = "PARTIAL";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
+            } else if (failed_n > 0U) {
+                progress_badge_->accessibleName = "FAILED";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Danger;
+            } else {
+                progress_badge_->accessibleName = "NOT SENT";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
+            }
+            std::string ptxt = std::to_string(sent_n) + "/" + std::to_string(total) + " sent";
+            if (sending_n > 0U) {
+                ptxt += " (" + std::to_string(sending_n) + " sending)";
+            } else if (failed_n > 0U) {
+                ptxt += " (" + std::to_string(failed_n) + " failed)";
+            }
+            progress_text_->accessibleName = std::move(ptxt);
+        }
+    }
+
     if (send_reports_btn_) {
-        send_reports_btn_->accessibleName =
-            approved > 0U ? ("Send Reports (" + std::to_string(approved) + ")") : "Send Reports";
+        if (sending_n > 0U) {
+            send_reports_btn_->accessibleName = "Sending...";
+        } else if (approved > 0U) {
+            send_reports_btn_->accessibleName = "Send Reports (" + std::to_string(approved) + ")";
+        } else if (total > 0U && sent_n >= total) {
+            send_reports_btn_->accessibleName = "All Reports Sent";
+        } else {
+            send_reports_btn_->accessibleName = "Send Reports";
+        }
     }
 
     if (detail_.has_value() && !detail_->targets.empty() &&
@@ -596,6 +711,10 @@ void InspectorTabs::rebuildChecklist() {
                 if (auto* btn = checklist_rows_[i].select_btn) {
                     btn->accessibleName = formatChecklistRowLabel(t);
                     btn->states.selected = (i == selected_target_index_);
+                }
+                if (auto* pill = checklist_rows_[i].status_pill) {
+                    pill->accessibleName = shortDecisionTag(t.decision_state);
+                    pill->tone = decisionPillTone(t.decision_state);
                 }
             }
             syncing_checklist_ = false;
@@ -675,10 +794,15 @@ void InspectorTabs::rebuildChecklist() {
         item_btn.centered = false;
         item_btn.allowElide = true;
         item_btn.flexGrow = 1.f;
-        item_btn.minSize = {140.f, 30.f};
+        item_btn.minSize = {100.f, 30.f};
         item_btn.states.selected = (i == selected_target_index_);
 
-        checklist_rows_.push_back(ChecklistRowWidgets{tid, &cb, &item_btn});
+        auto& pill = row.emplace<nuski::ui::StatusPill>(
+            shortDecisionTag(t.decision_state), decisionPillTone(t.decision_state));
+        pill.semanticId = "inspector/targets/pill_" + std::to_string(i);
+        pill.flexShrink = 0.f;
+
+        checklist_rows_.push_back(ChecklistRowWidgets{tid, &cb, &item_btn, &pill});
 
         item_btn.keep(item_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
                                                [i](InspectorTabs& self) {

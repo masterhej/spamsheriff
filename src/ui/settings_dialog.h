@@ -65,6 +65,9 @@ public:
     [[nodiscard]] nuski::ui::LineEdit& profilePortEdit() noexcept { return *prof_port_; }
     [[nodiscard]] nuski::ui::LineEdit& profileUsernameEdit() noexcept { return *prof_username_; }
     [[nodiscard]] nuski::ui::Button& saveProfileButton() noexcept { return *prof_save_btn_; }
+    [[nodiscard]] nuski::ui::Button& testProfileButton() noexcept { return *prof_test_btn_; }
+    [[nodiscard]] nuski::ui::StatusPill& profileTestBadge() noexcept { return *prof_test_badge_; }
+    [[nodiscard]] std::string profileStatusText() const;
     [[nodiscard]] nuski::ui::Button& closeButton() noexcept { return *close_btn_; }
 
     [[nodiscard]] std::string proxyUrl() const noexcept { return configured_proxy_url_; }
@@ -83,7 +86,9 @@ private:
     void rebuildProfileSelector();
     void loadProfileIntoForm(std::optional<int64_t> profile_id);
     void clearProfileForm();
+    void resetProfileTestIndicator();
     void onSaveProfile();
+    void onTestProfile();
     void onDeleteProfile();
 
     void onAddIdentity();
@@ -119,9 +124,12 @@ private:
     nuski::ui::LineEdit* prof_username_ = nullptr;
     SecretLineEdit* prof_password_ = nullptr;
     nuski::ui::Button* prof_save_btn_ = nullptr;
+    nuski::ui::Button* prof_test_btn_ = nullptr;
+    nuski::ui::StatusPill* prof_test_badge_ = nullptr;
     nuski::ui::Label* prof_status_ = nullptr;
     std::vector<core::ProfileRecord> cached_profiles_;
     std::optional<int64_t> editing_profile_id_;
+    uint64_t test_request_gen_ = 0;
 
     // Tab 1: Mailhosts & Identities
     nuski::ui::LineEdit* id_email_ = nullptr;

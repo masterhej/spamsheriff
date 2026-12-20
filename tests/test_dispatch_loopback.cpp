@@ -918,6 +918,72 @@ void testSmtpPoolLoopback() {
         pool.closeAll();
         store.close();
     }
+
+    // 4F: SmtpPool::verifyConnection (STARTTLS + AUTH + NOOP, bad password, closed port, never mutates policy/quota)
+    {
+        test::LoopbackSmtpConfig scfg;
+        scfg.cert = cert;
+        scfg.tls_mode = core::TlsMode::StartTls;
+        scfg.expected_username = "verify-user@test.local";
+        scfg.expected_password = "Verify-Secret-99!";
+        test::LoopbackSmtpServer server(scfg);
+
+        core::ProfileRecord prof;
+        prof.id = 77;
+        prof.label = "verify-relay";
+        prof.host = "127.0.0.1";
+        prof.port = server.port();
+        prof.tls_mode = core::TlsMode::StartTls;
+        prof.username = scfg.expected_username;
+
+        dispatch::SmtpPoolOptions opts;
+        opts.tls.ca_pem = cert.cert_pem;
+        opts.tls.verify_hostname = "mail.test.local";
+        opts.connect_timeout = std::chrono::milliseconds(1500);
+        opts.command_timeout = std::chrono::milliseconds(1500);
+        dispatch::SmtpPool pool(reactor, opts);
+
+        auto verifySync = [&](const core::ProfileRecord& p, std::string secret) {
+            auto prom = std::make_shared<std::promise<dispatch::SmtpSendResult>>();
+            auto fut = prom->get_future();
+            dispatch::SmtpSendRequest req;
+            req.profile = p;
+            req.secret = std::move(secret);
+            pool.verifyConnection(std::move(req), [prom](dispatch::SmtpSendResult r) {
+                prom->set_value(std::move(r));
+            });
+            return fut.get();
+        };
+
+        // 1. Valid credentials succeed via TLS + AUTH PLAIN + NOOP without sending any email.
+        const auto ok_res = verifySync(prof, scfg.expected_password);
+        CHECK(ok_res.final_state == core::DecisionState::Accepted);
+        CHECK(!ok_res.tls_protocol_version.empty());
+        CHECK(ok_res.redacted_transcript.find("C: NOOP") != std::string::npos);
+        CHECK(ok_res.redacted_transcript.find("C: AUTH PLAIN [REDACTED]") != std::string::npos);
+        CHECK(ok_res.redacted_transcript.find(scfg.expected_password) == std::string::npos);
+        CHECK(server.receivedMessages().empty());
+
+        // 2. Bad password fails cleanly with 535, never pauses profile, never leaks secret.
+        const auto bad_res = verifySync(prof, "Wrong-Secret-00!");
+        CHECK(bad_res.final_state == core::DecisionState::Rejected);
+        CHECK(bad_res.smtp_code == 535);
+        CHECK(bad_res.error_detail.find("authentication failed") != std::string::npos);
+        CHECK(!bad_res.profile_paused);
+        CHECK(!pool.isProfilePaused(prof.id));
+        CHECK(bad_res.redacted_transcript.find("Wrong-Secret-00!") == std::string::npos);
+        CHECK(server.receivedMessages().empty());
+
+        // 3. Closed port fails cleanly without pausing profile.
+        core::ProfileRecord closed_prof = prof;
+        closed_prof.port = allocateClosedLoopbackPort();
+        const auto closed_res = verifySync(closed_prof, scfg.expected_password);
+        CHECK(closed_res.final_state == core::DecisionState::Deferred);
+        CHECK(!closed_res.error_detail.empty());
+        CHECK(!pool.isProfilePaused(prof.id));
+
+        pool.closeAll();
+    }
 }
 
 // --- Test 5: Non-Blocking OpenSSL IMAP Client (STARTTLS, Cursors, Two-Phase Fetch, MOVE/UIDPLUS) ---

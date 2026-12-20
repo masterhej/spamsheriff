@@ -216,6 +216,12 @@ public:
     [[nodiscard]] std::vector<core::TargetRecord> listTargetsByState(core::DecisionState state) const;
     [[nodiscard]] std::vector<core::OutboxDispatchRecord> listRecentOutbox(int64_t limit = 200) const;
 
+    // SMTP Connectivity & Authentication Verification (no message sent, no policy/quota impact)
+    void testSmtpProfileAsync(
+        core::ProfileRecord profile,
+        std::optional<std::string_view> secret_plaintext,
+        std::function<void(bool ok, dispatch::SmtpSendResult result, std::string summary)> cb);
+
     // CanaryGate & Auto-Send helpers
     [[nodiscard]] bool sendCanaryChallenge(
         int64_t smtp_profile_id,

@@ -105,6 +105,9 @@ struct SmtpSendRequest {
     // Complete RFC 5322 message (dot-stuffed automatically by SmtpPool).
     std::string rfc5322_message;
     bool requires_8bitmime = false;
+    // When true, connects, negotiates TLS + AUTH (if username non-empty), issues NOOP, and closes
+    // without sending any message or affecting profile quota/pause policy.
+    bool verify_only = false;
     // Optional per-request TLS config override.
     std::optional<TlsClientConfig> tls_override;
     // Optional live redacted transcript observer.
@@ -143,6 +146,12 @@ public:
         SmtpSendRequest req,
         std::function<void(SmtpSendResult)> cb,
         store::Store* store = nullptr);
+
+    // Verifies TCP + TLS (STARTTLS or Implicit TLS) + SASL AUTH (if username set) + NOOP
+    // on an isolated non-pooled connection without sending any email or mutating profile policy/quota.
+    void verifyConnection(
+        SmtpSendRequest req,
+        std::function<void(SmtpSendResult)> cb);
 
     // Claims the next QUEUED outbox record via DispatchLock-guarded Store::claimNextOutbox(),
     // checks persistent smtp_quota, dispatches over pooled TLS SMTP, and transitions

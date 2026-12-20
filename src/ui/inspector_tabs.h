@@ -62,6 +62,8 @@ public:
     [[nodiscard]] nuski::ui::TreeView& hopsTree() noexcept { return *hops_tree_; }
     [[nodiscard]] nuski::ui::SegmentedControl& mungeControl() noexcept { return *munge_seg_; }
     [[nodiscard]] nuski::ui::Button& sendReportsButton() noexcept { return *send_reports_btn_; }
+    [[nodiscard]] nuski::ui::StatusPill& progressBadge() noexcept { return *progress_badge_; }
+    [[nodiscard]] nuski::ui::ProgressBar& progressBar() noexcept { return *progress_bar_; }
 
     nuski::Signal<int64_t> approveTargetRequested;
     nuski::Signal<int64_t> holdTargetRequested;
@@ -97,10 +99,14 @@ private:
         int64_t target_id = 0;
         nuski::ui::CheckBox* check = nullptr;
         nuski::ui::Button* select_btn = nullptr;
+        nuski::ui::StatusPill* status_pill = nullptr;
     };
 
     // Tab 0: Report (Checklist + 1-click Send + ARF preview)
     nuski::ui::Label* recipients_header_label_ = nullptr;
+    nuski::ui::StatusPill* progress_badge_ = nullptr;
+    nuski::ui::ProgressBar* progress_bar_ = nullptr;
+    nuski::ui::Label* progress_text_ = nullptr;
     nuski::ui::ScrollArea* checklist_scroll_ = nullptr;
     nuski::ui::FlexBox* checklist_items_ = nullptr;
     std::vector<ChecklistRowWidgets> checklist_rows_;

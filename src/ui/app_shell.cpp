@@ -660,6 +660,9 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
             last_inspected_summary_->target_count != sel->target_count ||
             last_inspected_summary_->approved_count != sel->approved_count ||
             last_inspected_summary_->held_count != sel->held_count ||
+            last_inspected_summary_->sent_count != sel->sent_count ||
+            last_inspected_summary_->sending_count != sel->sending_count ||
+            last_inspected_summary_->failed_count != sel->failed_count ||
             last_inspected_summary_->cluster_id != sel->cluster_id;
         if (summary_changed) {
             last_inspected_summary_ = *sel;
@@ -1028,21 +1031,20 @@ void AppShell::handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResul
     if (result.final_state == core::DecisionState::Accepted) {
         showToast(
             "Report Sent",
-            "Delivered ARF abuse report to " +
-                toSafeAsciiLine(contact.empty() ? std::string("abuse desk") : contact, 64U),
+            "Sent to " +
+                toSafeAsciiLine(contact.empty() ? std::string("abuse desk") : contact, 36U),
             nuski::ui::ToastSeverity::Success,
             3500);
     } else if (result.delivery_unknown) {
         showToast(
             "Delivery Unconfirmed",
-            "Connection dropped after DATA for " + toSafeAsciiLine(contact, 48U) +
-                " (not auto-retried).",
+            "Dropped after DATA for " + toSafeAsciiLine(contact, 28U),
             nuski::ui::ToastSeverity::Warning,
             4500);
     } else if (!result.error_detail.empty()) {
         showToast(
             "Report Delivery Issue",
-            toSafeAsciiLine(contact + ": " + result.error_detail, 120U),
+            toSafeAsciiLine(contact + ": " + result.error_detail, 90U),
             nuski::ui::ToastSeverity::Error,
             4500);
     }
@@ -1100,6 +1102,11 @@ void AppShell::showToast(
         toSafeAsciiLine(body, 140U),
         duration_ms,
         severity);
+    for (const auto& ch : toast_host_->children()) {
+        if (ch) {
+            ch->allowElide = true;
+        }
+    }
 }
 
 void AppShell::clearToasts() {
@@ -1218,16 +1225,18 @@ void AppShell::syncAutoSendToggle() {
 
 void AppShell::updateStatusBar() {
     std::size_t total = 0;
-    std::size_t ready = 0;
     std::size_t ready_targets_total = 0;
-    std::size_t held = 0;
+    std::size_t sent_targets_total = 0;
+    std::size_t sending_targets_total = 0;
+    std::size_t failed_targets_total = 0;
     if (triage_) {
         const auto& rows = triage_->allSummaries();
         total = rows.size();
         for (const auto& r : rows) {
-            if (r.state == core::MessageState::Approved || r.approved_count > 0U) ++ready;
             ready_targets_total += r.approved_count;
-            if (r.state == core::MessageState::Held || r.held_count > 0U) ++held;
+            sent_targets_total += r.sent_count;
+            sending_targets_total += r.sending_count;
+            failed_targets_total += r.failed_count;
         }
     }
 
@@ -1243,11 +1252,17 @@ void AppShell::updateStatusBar() {
     }
 
     const auto st = engine_.status();
-    status_bar_->setSegment(
-        "queue",
-        "Msgs: " + std::to_string(total) + " | Ready: " + std::to_string(ready) +
-            " | Held: " + std::to_string(held),
-        false);
+    std::string queue_seg =
+        "Msgs: " + std::to_string(total) +
+        " | Sent: " + std::to_string(sent_targets_total) +
+        " | Ready: " + std::to_string(ready_targets_total);
+    if (sending_targets_total > 0U) {
+        queue_seg += " | Sending: " + std::to_string(sending_targets_total);
+    }
+    if (failed_targets_total > 0U) {
+        queue_seg += " | Failed: " + std::to_string(failed_targets_total);
+    }
+    status_bar_->setSegment("queue", std::move(queue_seg), false);
     status_bar_->setSegment(
         "filter",
         "View: " + (triage_ ? triage_->activeFilterLabel() : std::string("All Messages")),

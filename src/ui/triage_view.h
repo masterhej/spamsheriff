@@ -34,6 +34,9 @@ public:
 
     [[nodiscard]] std::optional<core::RowSummary> selectedSummary() const;
     [[nodiscard]] std::optional<int64_t> selectedMessageId() const;
+    [[nodiscard]] std::string cellText(std::size_t row, std::size_t col) const {
+        return formatCell(row, col);
+    }
     void selectMessageId(int64_t msg_id);
 
     nuski::Signal<int64_t> messageSelected;

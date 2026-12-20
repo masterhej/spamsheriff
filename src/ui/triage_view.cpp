@@ -66,11 +66,75 @@ std::string toSafeAsciiMultiline(std::string_view input, std::size_t max_chars) 
 namespace {
 
 bool isReadyRow(const core::RowSummary& r) noexcept {
-    return r.state == core::MessageState::Approved || r.approved_count > 0U;
+    return r.approved_count > 0U ||
+           (r.state == core::MessageState::Approved && r.sent_count == 0U);
 }
 
 bool isHoldRow(const core::RowSummary& r) noexcept {
     return r.state == core::MessageState::Held || r.held_count > 0U;
+}
+
+bool isReportedRow(const core::RowSummary& r) noexcept {
+    return r.state == core::MessageState::Reported || r.sent_count > 0U;
+}
+
+bool isFailedRow(const core::RowSummary& r) noexcept {
+    return r.state == core::MessageState::Failed || r.failed_count > 0U;
+}
+
+int progressSortRank(const core::RowSummary& r) noexcept {
+    if (r.sending_count > 0U || r.state == core::MessageState::Sending || r.state == core::MessageState::Queued) return 0;
+    if (r.failed_count > 0U && r.sent_count == 0U) return 1;
+    if (r.sent_count > 0U && r.failed_count > 0U) return 2;
+    if (r.sent_count > 0U && r.sent_count < r.target_count) return 3;
+    if (r.approved_count > 0U) return 4;
+    if (r.held_count > 0U || r.state == core::MessageState::Held) return 5;
+    if (r.sent_count > 0U || r.state == core::MessageState::Reported) return 6;
+    if (r.state == core::MessageState::Failed) return 1;
+    return 7;
+}
+
+std::string formatSendProgressCell(const core::RowSummary& r) {
+    if (r.sending_count > 0U || r.state == core::MessageState::Sending || r.state == core::MessageState::Queued) {
+        if (r.target_count > 0U) {
+            return "SENDING " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
+        }
+        return "SENDING...";
+    }
+    if (r.target_count > 0U && r.sent_count >= r.target_count) {
+        return "SENT " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
+    }
+    if (r.sent_count > 0U && r.failed_count > 0U) {
+        return "SENT " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count) +
+               " (" + std::to_string(r.failed_count) + "!)";
+    }
+    if (r.sent_count > 0U) {
+        return "PARTIAL " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
+    }
+    if (r.failed_count > 0U) {
+        return "FAILED " + std::to_string(r.failed_count) + "/" + std::to_string(r.target_count);
+    }
+    if (r.state == core::MessageState::Reported) {
+        return "SENT";
+    }
+    if (r.state == core::MessageState::Failed) {
+        return "FAILED";
+    }
+    if (r.approved_count > 0U) {
+        return "UNSENT 0/" + std::to_string(r.target_count);
+    }
+    if (r.held_count > 0U || r.state == core::MessageState::Held) {
+        if (r.target_count > 0U) {
+            return "HELD 0/" + std::to_string(r.target_count);
+        }
+        return "HELD";
+    }
+    if (r.state == core::MessageState::Ingested ||
+        r.state == core::MessageState::Parsing ||
+        r.state == core::MessageState::Enriching) {
+        return "SCANNING...";
+    }
+    return "UNSENT";
 }
 
 } // namespace
@@ -84,12 +148,12 @@ QueueTableView::QueueTableView() {
     minSize = {240.f, 160.f};
 
     setColumns({
-        {"id", "ID", 64.f, 48.f, true, true},
-        {"state", "State", 92.f, 68.f, true, true},
-        {"subject", "Subject", 200.f, 100.f, true, true},
+        {"id", "ID", 54.f, 44.f, true, true},
+        {"state", "Sent", 116.f, 88.f, true, true},
+        {"subject", "Subject", 196.f, 100.f, true, true},
         {"from", "From", 136.f, 80.f, true, true},
         {"ip", "Injection IP", 120.f, 80.f, true, true},
-        {"targets", "Targets", 86.f, 60.f, true, true},
+        {"targets", "Targets", 104.f, 68.f, true, true},
         {"auth", "Auth", 104.f, 68.f, true, true},
     });
 
@@ -122,7 +186,15 @@ void QueueTableView::setSummaries(std::vector<core::RowSummary> rows) {
             int cmp = 0;
             switch (col) {
                 case 0: cmp = (a.msg_id < b.msg_id) ? -1 : (a.msg_id > b.msg_id ? 1 : 0); break;
-                case 1: cmp = core::toString(a.state).compare(core::toString(b.state)); break;
+                case 1: {
+                    const int ra = progressSortRank(a);
+                    const int rb = progressSortRank(b);
+                    cmp = (ra < rb) ? -1 : (ra > rb ? 1 : 0);
+                    if (cmp == 0) {
+                        cmp = (a.sent_count < b.sent_count) ? -1 : (a.sent_count > b.sent_count ? 1 : 0);
+                    }
+                    break;
+                }
                 case 2: cmp = a.subject_utf8.compare(b.subject_utf8); break;
                 case 3: cmp = a.from_domain.compare(b.from_domain); break;
                 case 4: cmp = a.injection_ip.compare(b.injection_ip); break;
@@ -192,7 +264,7 @@ std::string QueueTableView::formatCell(std::size_t row, std::size_t col) const {
         case 0:
             return std::to_string(r.msg_id);
         case 1:
-            return std::string(core::toString(r.state));
+            return formatSendProgressCell(r);
         case 2: {
             std::string subj = toSafeAsciiLine(r.subject_utf8, 120U);
             return subj.empty() ? std::string("(no subject)") : subj;
@@ -206,8 +278,13 @@ std::string QueueTableView::formatCell(std::size_t row, std::size_t col) const {
             return ip.empty() ? std::string("-") : ip;
         }
         case 5: {
-            std::string t = std::to_string(r.approved_count) + "/" + std::to_string(r.target_count);
-            if (r.held_count > 0U) {
+            std::string t = "S:" + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
+            if (r.approved_count > 0U) {
+                t += " R:" + std::to_string(r.approved_count);
+            }
+            if (r.failed_count > 0U) {
+                t += " F:" + std::to_string(r.failed_count);
+            } else if (r.held_count > 0U) {
                 t += " H:" + std::to_string(r.held_count);
             }
             return t;
@@ -313,7 +390,7 @@ TriageView::TriageView()
     q_hdr.flexGrow = 1.f;
     queue_header_label_ = &q_hdr;
 
-    auto& hint = center_hdr_row.emplace<nuski::ui::Label>("A:Approve H:Hold S:Suppress Space:Toggle", 12.f, true);
+    auto& hint = center_hdr_row.emplace<nuski::ui::Label>("A:Approve H:Hold S:Suppress", 12.f, true);
     hint.semanticId = "triage/shortcut_hint";
     hint.allowElide = true;
     hint.flexShrink = 1.f;
@@ -385,7 +462,7 @@ std::string TriageView::activeFilterLabel() const {
     if (active_filter_ == kFilterAll) return "All Messages";
     if (active_filter_ == kFilterReady) return "Ready / Approved";
     if (active_filter_ == kFilterHold) return "Review Hold";
-    if (active_filter_ == kFilterReported) return "Reported";
+    if (active_filter_ == kFilterReported) return "Sent / Reported";
     if (active_filter_ == kFilterFailed) return "Failed";
     if (active_filter_.rfind("campaign:", 0) == 0U) {
         return "Campaign " + toSafeAsciiLine(active_filter_.substr(9U), 48U);
@@ -404,15 +481,15 @@ void TriageView::rebuildFilterTree() {
     for (const auto& r : all_rows_) {
         if (isReadyRow(r)) ++ready_n;
         if (isHoldRow(r)) ++hold_n;
-        if (r.state == core::MessageState::Reported) ++reported_n;
-        if (r.state == core::MessageState::Failed) ++failed_n;
+        if (isReportedRow(r)) ++reported_n;
+        if (isFailedRow(r)) ++failed_n;
     }
 
     std::vector<nuski::ui::TreeView::Node> roots;
     roots.push_back({std::string(kFilterAll), "All Messages", std::to_string(all_rows_.size()), {}, false});
     roots.push_back({std::string(kFilterReady), "Ready / Approved", std::to_string(ready_n), {}, false});
     roots.push_back({std::string(kFilterHold), "Review Hold", std::to_string(hold_n), {}, false});
-    roots.push_back({std::string(kFilterReported), "Reported", std::to_string(reported_n), {}, false});
+    roots.push_back({std::string(kFilterReported), "Sent / Reported", std::to_string(reported_n), {}, false});
     roots.push_back({std::string(kFilterFailed), "Failed", std::to_string(failed_n), {}, false});
 
     nuski::ui::TreeView::Node camp_root;
@@ -460,11 +537,11 @@ void TriageView::applyFilter() {
         }
     } else if (active_filter_ == kFilterReported) {
         for (const auto& r : all_rows_) {
-            if (r.state == core::MessageState::Reported) filtered.push_back(r);
+            if (isReportedRow(r)) filtered.push_back(r);
         }
     } else if (active_filter_ == kFilterFailed) {
         for (const auto& r : all_rows_) {
-            if (r.state == core::MessageState::Failed) filtered.push_back(r);
+            if (isFailedRow(r)) filtered.push_back(r);
         }
     } else if (active_filter_.rfind("campaign:", 0) == 0U) {
         const std::string_view wanted = std::string_view(active_filter_).substr(9U);
@@ -476,8 +553,18 @@ void TriageView::applyFilter() {
     }
 
     if (queue_header_label_) {
-        queue_header_label_->accessibleName =
-            activeFilterLabel() + " (" + std::to_string(filtered.size()) + ")";
+        std::size_t sent_msgs = 0U;
+        for (const auto& r : filtered) {
+            if (isReportedRow(r)) {
+                ++sent_msgs;
+            }
+        }
+        std::string hdr = activeFilterLabel() + " (" + std::to_string(filtered.size()) + ")";
+        if (!filtered.empty()) {
+            hdr += " | " + std::to_string(sent_msgs) + "/" +
+                   std::to_string(filtered.size()) + " sent";
+        }
+        queue_header_label_->accessibleName = std::move(hdr);
     }
 
     if (queue_table_) {

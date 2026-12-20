@@ -680,6 +680,9 @@ struct RowSummary {
     uint32_t target_count = 0;
     uint32_t approved_count = 0;
     uint32_t held_count = 0;
+    uint32_t sent_count = 0;
+    uint32_t sending_count = 0;
+    uint32_t failed_count = 0;
     bool has_dkim_pass = false;
     bool has_spf_pass = false;
 };

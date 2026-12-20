@@ -2,6 +2,7 @@
 #include "core/interfaces.h"
 #include "core/types.h"
 #include "dispatch/arf_builder.h"
+#include "mocks/loopback_servers.h"
 #include "mocks/mock_dns.h"
 #include "ui/app_shell.h"
 #include "ui/inspector_tabs.h"
@@ -32,6 +33,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -222,7 +224,10 @@ struct TestHarness {
     std::unique_ptr<nuski::ui::UiContext> ctx;
     std::unique_ptr<ui::AppShell> shell;
 
-    explicit TestHarness(const std::string& tag, const nuski::gfx::FontFace& font)
+    explicit TestHarness(
+        const std::string& tag,
+        const nuski::gfx::FontFace& font,
+        std::optional<dispatch::TlsClientConfig> smtp_tls_override = std::nullopt)
         : dir(tag) {
         dns.addMx("origin-isp.example", "mx.origin-isp.example");
         dns.addA("mx.origin-isp.example", "192.0.2.10");
@@ -237,6 +242,7 @@ struct TestHarness {
         opts.enable_whodis_cli_fallback = false;
         opts.dns_override = &dns;
         opts.whodis_override = &whodis;
+        opts.smtp_tls_override = std::move(smtp_tls_override);
         opts.evaluation_time_override = kTestBaseUtc + 60;
 
         engine = std::make_unique<cli::EngineFacade>(std::move(opts));
@@ -927,6 +933,225 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     }
 }
 
+void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
+    const auto cert = test::generateSelfSignedCert(
+        "mail.test.local", "DNS:localhost,DNS:mail.test.local,IP:127.0.0.1", 401);
+    test::LoopbackSmtpConfig scfg;
+    scfg.cert = cert;
+    scfg.tls_mode = core::TlsMode::StartTls;
+    scfg.expected_username = "reporter@mycorp.example";
+    scfg.expected_password = "V3rify!Pass#42";
+    test::LoopbackSmtpServer server(scfg);
+
+    dispatch::TlsClientConfig tls_cfg;
+    tls_cfg.ca_pem = cert.cert_pem;
+    tls_cfg.use_default_verify_paths = false;
+    tls_cfg.verify_hostname = "mail.test.local";
+
+    TestHarness h("smtp_test_and_progress", font, tls_cfg);
+
+    auto waitUntil = [&](auto pred, int max_ms = 5000) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            pumpHeadless(h.loop, 20);
+            if (pred()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        pumpHeadless(h.loop, 40);
+        return pred();
+    };
+
+    // 1. SettingsDialog Test Connection button: bad password -> SMTP Failed; good password -> SMTP OK;
+    //    saved profile without re-typing password -> SMTP OK via SecretVault fallback.
+    auto* dlg = h.shell->openSettingsDialog("profiles");
+    CHECK(dlg != nullptr);
+    if (dlg != nullptr) {
+        nuski::gfx::DrawList dl;
+        h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
+
+        CHECK(dlg->profileTestBadge().accessibleName == "Untested");
+        CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Neutral);
+
+        dlg->profileLabelEdit().setText("Loopback Test Relay");
+        dlg->profileHostEdit().setText("127.0.0.1");
+        dlg->profilePortEdit().setText(std::to_string(server.port()));
+        dlg->profileUsernameEdit().setText(scfg.expected_username);
+
+        const std::string bad_secret = "Wr0ng!Pass#00";
+        h.ctx->focus(&dlg->passwordEdit());
+        sendText(*h.ctx, *h.shell, bad_secret);
+
+        clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
+        CHECK(waitUntil([&]() {
+            return dlg->testProfileButton().states.enabled &&
+                   dlg->profileTestBadge().accessibleName != "Testing...";
+        }));
+        CHECK(dlg->profileTestBadge().accessibleName == "SMTP Failed");
+        CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Danger);
+        CHECK(dlg->profileStatusText().find("authentication failed") != std::string::npos);
+        CHECK(dlg->profileStatusText().find(bad_secret) == std::string::npos);
+        CHECK(server.receivedMessages().empty());
+
+        // Zero secret bytes in AgentBridge::tree.query even with redactValues=false
+        nuski::agent::AgentBridge bridge(*h.shell, *h.ctx, 1280, 800, /*redactValues=*/false);
+        const JsonValue qresp = bridge.handleRequest(JsonValue::Object{
+            {"jsonrpc", "2.0"},
+            {"id", int64_t{99}},
+            {"method", "tree.query"},
+            {"params", JsonValue::Object{}},
+        });
+        const std::string qser = qresp.serialize();
+        CHECK(qser.find("settings/profiles/test_badge") != std::string::npos);
+        CHECK(qser.find(bad_secret) == std::string::npos);
+
+        // Replacing password resets test badge immediately to Untested
+        dlg->passwordEdit().clearSecret();
+        h.ctx->focus(&dlg->passwordEdit());
+        sendText(*h.ctx, *h.shell, scfg.expected_password);
+        CHECK(dlg->profileTestBadge().accessibleName == "Untested");
+
+        // Re-test with valid password -> SMTP OK without sending any email
+        clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
+        CHECK(waitUntil([&]() {
+            return dlg->testProfileButton().states.enabled &&
+                   dlg->profileTestBadge().accessibleName != "Testing...";
+        }));
+        CHECK(dlg->profileTestBadge().accessibleName == "SMTP OK");
+        CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Success);
+        CHECK(dlg->profileStatusText().find("Connected & authenticated") != std::string::npos);
+        CHECK(dlg->profileStatusText().find(scfg.expected_password) == std::string::npos);
+        CHECK(server.receivedMessages().empty());
+
+        // Audit SettingsDialog with live "SMTP OK" badge visible
+        assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "settings/profiles_smtp_ok");
+
+        // Save profile (clears SecretLineEdit) and test again using encrypted SecretVault fallback
+        clickWidget(*h.ctx, *h.shell, dlg->saveProfileButton());
+        CHECK(dlg->passwordEdit().secretEmpty());
+
+        clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
+        CHECK(waitUntil([&]() {
+            return dlg->testProfileButton().states.enabled &&
+                   dlg->profileTestBadge().accessibleName != "Testing...";
+        }));
+        CHECK(dlg->profileTestBadge().accessibleName == "SMTP OK");
+        CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Success);
+        CHECK(server.receivedMessages().empty());
+
+        dlg->accept();
+        h.ctx->flushDeferred();
+    }
+
+    // 2. Visual send-status progress on QueueTableView row AND InspectorTabs recipient pills + progress bar!
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(90, "SendProgress"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+
+    auto& table = h.shell->triageView().queueTable();
+    auto& insp = h.shell->inspectorTabs();
+    CHECK(table.rowCount() == 1U);
+    CHECK(table.cellText(0, 1).rfind("UNSENT 0/", 0) == 0U);
+    CHECK(insp.progressBadge().accessibleName == "NOT SENT");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Neutral);
+    CHECK(insp.progressBar().progress() == 0.f);
+    if (auto* pill0 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_0"))) {
+        CHECK(pill0->accessibleName == "UNSENT");
+        CHECK(pill0->tone == nuski::ui::StatusPill::Tone::Neutral);
+    } else {
+        CHECK(false);
+    }
+
+    // Dispatch over real loopback SMTP and verify immediate visual transition to SENT!
+    h.shell->setDryRunDispatch(false);
+    clickWidget(*h.ctx, *h.shell, insp.sendReportsButton());
+    CHECK(waitUntil([&]() {
+        return !server.receivedMessages().empty() &&
+               insp.progressBadge().accessibleName == "ALL SENT";
+    }));
+
+    CHECK(table.cellText(0, 1).rfind("SENT ", 0) == 0U);
+    CHECK(table.selectedSummary().has_value() && table.selectedSummary()->sent_count >= 1U);
+    CHECK(insp.progressBadge().accessibleName == "ALL SENT");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Success);
+    CHECK(insp.progressBar().progress() >= 0.99f);
+    if (auto* pill0 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_0"))) {
+        CHECK(pill0->accessibleName == "SENT");
+        CHECK(pill0->tone == nuski::ui::StatusPill::Tone::Success);
+    } else {
+        CHECK(false);
+    }
+    assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/all_sent_progress");
+
+    // 3. Verify mixed Partial / Failed / Sending row formatting & multi-pill inspector audits
+    core::RowSummary r_sending;
+    r_sending.msg_id = 101;
+    r_sending.state = core::MessageState::Sending;
+    r_sending.target_count = 4;
+    r_sending.sent_count = 1;
+    r_sending.sending_count = 1;
+    r_sending.approved_count = 2;
+
+    core::RowSummary r_partial_fail;
+    r_partial_fail.msg_id = 102;
+    r_partial_fail.state = core::MessageState::Reported;
+    r_partial_fail.target_count = 3;
+    r_partial_fail.sent_count = 2;
+    r_partial_fail.failed_count = 1;
+
+    core::RowSummary r_failed;
+    r_failed.msg_id = 103;
+    r_failed.state = core::MessageState::Failed;
+    r_failed.target_count = 2;
+    r_failed.failed_count = 2;
+
+    table.setSummaries({r_sending, r_partial_fail, r_failed});
+    CHECK(table.cellText(0, 1) == "SENDING 1/4");
+    CHECK(table.cellText(1, 1) == "SENT 2/3 (1!)");
+    CHECK(table.cellText(2, 1) == "FAILED 2/2");
+
+    core::MessageDetail mixed;
+    mixed.message.id = 102;
+    mixed.message.subject_utf8 = "Mixed Delivery Status";
+    mixed.message.injection_ip = "198.51.100.42";
+    core::TargetRecord t1;
+    t1.id = 501;
+    t1.msg_id = 102;
+    t1.abuse_contact = "abuse@isp-one.example";
+    t1.operator_name = "ISP One";
+    t1.decision_state = core::DecisionState::Accepted;
+    core::TargetRecord t2;
+    t2.id = 502;
+    t2.msg_id = 102;
+    t2.abuse_contact = "abuse@isp-two.example";
+    t2.operator_name = "ISP Two";
+    t2.decision_state = core::DecisionState::Rejected;
+    core::TargetRecord t3;
+    t3.id = 503;
+    t3.msg_id = 102;
+    t3.abuse_contact = "abuse@registrar.example";
+    t3.operator_name = "Registrar";
+    t3.decision_state = core::DecisionState::Approved;
+    mixed.targets = {t1, t2, t3};
+    insp.setMessageDetail(mixed);
+
+    CHECK(insp.progressBadge().accessibleName == "PARTIAL / FAIL");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Warning);
+    CHECK(insp.progressBar().progress() > 0.30f && insp.progressBar().progress() < 0.36f);
+    if (auto* p0 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_0"))) {
+        CHECK(p0->accessibleName == "SENT" && p0->tone == nuski::ui::StatusPill::Tone::Success);
+    }
+    if (auto* p1 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_1"))) {
+        CHECK(p1->accessibleName == "FAILED" && p1->tone == nuski::ui::StatusPill::Tone::Danger);
+    }
+    if (auto* p2 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_2"))) {
+        CHECK(p2->accessibleName == "UNSENT" && p2->tone == nuski::ui::StatusPill::Tone::Neutral);
+    }
+    assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/mixed_progress_1280");
+    assertAuditsPass(*h.shell, *h.ctx, 1920U, 1080U, "cockpit/mixed_progress_1920");
+}
+
 } // namespace
 
 int main() {
@@ -942,6 +1167,7 @@ int main() {
     testInspectorTabsAndPortals(*font);
     testSettingsSecretIsolationAndCrud(*font);
     testUiEngineIntegrationFixes(*font);
+    testSmtpTestButtonAndSendProgress(*font);
     testNuskiAgentAudits(*font);
 
     if (g_failures != 0) {

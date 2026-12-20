@@ -1,5 +1,6 @@
 add_executable(test_ui_agent
   "${CMAKE_CURRENT_LIST_DIR}/test_ui_agent.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/mocks/loopback_servers.cpp"
   ${SPAMKILLER_UI_SOURCES}
 )
 target_include_directories(test_ui_agent PRIVATE

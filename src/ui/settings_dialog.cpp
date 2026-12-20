@@ -496,7 +496,7 @@ void SettingsDialog::buildProfilesTab(nuski::ui::FlexBox& page) {
         prof_password_ = &pwd;
     }
 
-    // Row 8: Save / Delete
+    // Row 8: Save / Test / Delete
     {
         auto& row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
         row.align = nuski::ui::Align::Center;
@@ -508,6 +508,12 @@ void SettingsDialog::buildProfilesTab(nuski::ui::FlexBox& page) {
         save_btn.flexShrink = 0.f;
         prof_save_btn_ = &save_btn;
 
+        auto& test_btn = row.emplace<nuski::ui::Button>("Test Connection", nuski::ui::ButtonVariant::Tonal);
+        test_btn.semanticId = "settings/profiles/test";
+        test_btn.minSize = {132.f, 32.f};
+        test_btn.flexShrink = 0.f;
+        prof_test_btn_ = &test_btn;
+
         auto& del_btn = row.emplace<nuski::ui::Button>("Delete Profile", nuski::ui::ButtonVariant::Danger);
         del_btn.semanticId = "settings/profiles/delete";
         del_btn.minSize = {120.f, 32.f};
@@ -515,15 +521,57 @@ void SettingsDialog::buildProfilesTab(nuski::ui::FlexBox& page) {
 
         keep(save_btn.clicked.connect(nuski::WeakRef<SettingsDialog>(*this),
                                       [](SettingsDialog& self) { self.onSaveProfile(); }));
+        keep(test_btn.clicked.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                      [](SettingsDialog& self) { self.onTestProfile(); }));
         keep(del_btn.clicked.connect(nuski::WeakRef<SettingsDialog>(*this),
                                      [](SettingsDialog& self) { self.onDeleteProfile(); }));
     }
 
-    auto& status = page.emplace<nuski::ui::Label>("Ready.", 12.f, true);
-    status.semanticId = "settings/profiles/status";
-    status.allowElide = true;
-    status.flexShrink = 0.f;
-    prof_status_ = &status;
+    // Row 9: Connection test badge + live status text
+    {
+        auto& status_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+        status_row.semanticId = "settings/profiles/status_row";
+        status_row.align = nuski::ui::Align::Center;
+        status_row.flexShrink = 0.f;
+
+        auto& badge = status_row.emplace<nuski::ui::StatusPill>(
+            "Untested", nuski::ui::StatusPill::Tone::Neutral);
+        badge.semanticId = "settings/profiles/test_badge";
+        badge.flexShrink = 0.f;
+        prof_test_badge_ = &badge;
+
+        auto& status = status_row.emplace<nuski::ui::Label>("Ready.", 12.f, true);
+        status.semanticId = "settings/profiles/status";
+        status.allowElide = true;
+        status.flexGrow = 1.f;
+        prof_status_ = &status;
+    }
+
+    // Reset connection test badge whenever SMTP parameters are edited.
+    auto resetOnChange = [](SettingsDialog& self) { self.resetProfileTestIndicator(); };
+    if (prof_kind_) {
+        keep(prof_kind_->changed.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                         [resetOnChange](SettingsDialog& self, std::size_t) { resetOnChange(self); }));
+    }
+    if (prof_host_) {
+        keep(prof_host_->changed.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                         [resetOnChange](SettingsDialog& self, const std::string&) { resetOnChange(self); }));
+    }
+    if (prof_port_) {
+        keep(prof_port_->changed.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                         [resetOnChange](SettingsDialog& self, const std::string&) { resetOnChange(self); }));
+    }
+    if (prof_tls_) {
+        keep(prof_tls_->changed.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                        [resetOnChange](SettingsDialog& self, std::size_t) { resetOnChange(self); }));
+    }
+    if (prof_username_) {
+        keep(prof_username_->changed.connect(nuski::WeakRef<SettingsDialog>(*this),
+                                             [resetOnChange](SettingsDialog& self, const std::string&) { resetOnChange(self); }));
+    }
+    if (prof_password_) {
+        keep(prof_password_->secretChanged.connect(nuski::WeakRef<SettingsDialog>(*this), resetOnChange));
+    }
 }
 
 void SettingsDialog::buildMailhostsTab(nuski::ui::FlexBox& page) {
@@ -890,6 +938,10 @@ std::string SettingsDialog::canaryStatusText() const {
     return canary_status_ ? canary_status_->accessibleName : std::string{};
 }
 
+std::string SettingsDialog::profileStatusText() const {
+    return prof_status_ ? prof_status_->accessibleName : std::string{};
+}
+
 void SettingsDialog::refreshFromEngine() {
     if (engine_) {
         cached_profiles_ = engine_->listProfiles();
@@ -960,6 +1012,7 @@ void SettingsDialog::loadProfileIntoForm(std::optional<int64_t> profile_id) {
         if (prof_tls_) prof_tls_->select(p.tls_mode == core::TlsMode::StartTls ? 0U : 1U);
         if (prof_username_) prof_username_->setText(p.username);
         if (prof_password_) prof_password_->clearSecret();
+        resetProfileTestIndicator();
         if (prof_status_) {
             prof_status_->accessibleName = "Loaded profile #" + std::to_string(p.id) +
                                            " (leave password blank to keep stored secret).";
@@ -978,7 +1031,133 @@ void SettingsDialog::clearProfileForm() {
     if (prof_tls_) prof_tls_->select(0U);
     if (prof_username_) prof_username_->setText("");
     if (prof_password_) prof_password_->clearSecret();
+    resetProfileTestIndicator();
     if (prof_status_) prof_status_->accessibleName = "Creating new profile.";
+}
+
+void SettingsDialog::resetProfileTestIndicator() {
+    ++test_request_gen_;
+    if (prof_test_btn_) {
+        prof_test_btn_->states.enabled = true;
+    }
+    if (prof_test_badge_) {
+        prof_test_badge_->accessibleName = "Untested";
+        prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
+    }
+}
+
+void SettingsDialog::onTestProfile() {
+    if (!engine_) {
+        return;
+    }
+    if (prof_kind_ && prof_kind_->currentIndex() == 1U) {
+        if (prof_test_badge_) {
+            prof_test_badge_->accessibleName = "IMAP N/A";
+            prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
+        }
+        if (prof_status_) {
+            prof_status_->accessibleName = "Connection test is for SMTP profiles.";
+        }
+        return;
+    }
+
+    const std::string host = trimAscii(prof_host_ ? prof_host_->text() : std::string{});
+    if (host.empty()) {
+        if (prof_test_badge_) {
+            prof_test_badge_->accessibleName = "Invalid";
+            prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
+        }
+        if (prof_status_) prof_status_->accessibleName = "Host is required to test SMTP connection.";
+        return;
+    }
+
+    const std::string port_str = trimAscii(prof_port_ ? prof_port_->text() : std::string{"587"});
+    char* endp = nullptr;
+    const long port_val = std::strtol(port_str.c_str(), &endp, 10);
+    if (endp == port_str.c_str() || port_val <= 0 || port_val > 65535) {
+        if (prof_test_badge_) {
+            prof_test_badge_->accessibleName = "Invalid";
+            prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
+        }
+        if (prof_status_) prof_status_->accessibleName = "Port must be between 1 and 65535.";
+        return;
+    }
+
+    core::ProfileRecord rec;
+    rec.id = editing_profile_id_.value_or(0);
+    rec.kind = core::ProfileKind::Smtp;
+    rec.label = trimAscii(prof_label_ ? prof_label_->text() : std::string{});
+    if (rec.label.empty()) {
+        rec.label = host;
+    }
+    rec.host = host;
+    rec.port = static_cast<uint16_t>(port_val);
+    rec.tls_mode = (prof_tls_ && prof_tls_->currentIndex() == 1U)
+        ? core::TlsMode::ImplicitTls
+        : core::TlsMode::StartTls;
+    rec.username = trimAscii(prof_username_ ? prof_username_->text() : std::string{});
+    rec.rate_preset = (prof_rate_ && prof_rate_->currentIndex() == 1U) ? "dedicated" : "consumer";
+
+    std::optional<std::string_view> secret_opt;
+    if (prof_password_ && !prof_password_->secretEmpty()) {
+        secret_opt = prof_password_->secretView();
+    }
+
+    const uint64_t req_gen = ++test_request_gen_;
+    if (prof_test_btn_) {
+        prof_test_btn_->states.enabled = false;
+    }
+    if (prof_test_badge_) {
+        prof_test_badge_->accessibleName = "Testing...";
+        prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Info;
+    }
+    if (prof_status_) {
+        prof_status_->accessibleName =
+            "Testing SMTP connection to " + toSafeAsciiLine(host, 48U) + ":" +
+            std::to_string(rec.port) + "...";
+    }
+
+    nuski::WeakRef<SettingsDialog> weak_self(*this);
+    std::optional<nuski::EventLoop::Poster> poster;
+    if (loop_ != nullptr) {
+        poster.emplace(loop_->poster());
+    }
+
+    engine_->testSmtpProfileAsync(
+        std::move(rec),
+        secret_opt,
+        [weak_self, poster, req_gen](bool ok, dispatch::SmtpSendResult /*res*/, std::string summary) mutable {
+            auto apply = [weak_self, req_gen, ok, summary = std::move(summary)]() {
+                weak_self.invoke([req_gen, ok, &summary](SettingsDialog& self) {
+                    if (self.test_request_gen_ != req_gen) {
+                        return;
+                    }
+                    if (self.prof_test_btn_) {
+                        self.prof_test_btn_->states.enabled = true;
+                    }
+                    if (self.prof_test_badge_) {
+                        self.prof_test_badge_->accessibleName = ok ? "SMTP OK" : "SMTP Failed";
+                        self.prof_test_badge_->tone = ok
+                            ? nuski::ui::StatusPill::Tone::Success
+                            : nuski::ui::StatusPill::Tone::Danger;
+                    }
+                    if (self.prof_status_) {
+                        self.prof_status_->accessibleName =
+                            (ok ? "OK: " : "FAILED: ") + toSafeAsciiLine(summary, 110U);
+                    }
+                    self.statusMessage.emit(
+                        ok ? "SMTP connection test succeeded." : "SMTP connection test failed.");
+                    if (auto* c = self.contextPtr(); c && c->window) {
+                        c->window->requestFrame();
+                    }
+                });
+            };
+            if (poster.has_value()) {
+                (void)poster->post(std::move(apply));
+            } else {
+                apply();
+            }
+        });
 }
 
 void SettingsDialog::onSaveProfile() {

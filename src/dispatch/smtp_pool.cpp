@@ -452,6 +452,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         WaitAuthLoginInit,
         WaitAuthLoginUser,
         WaitAuthLoginPass,
+        WaitVerifyNoop,
         Idle,
         WaitRset,
         WaitMailFrom,
@@ -463,6 +464,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
     struct ProfileConnection {
         int64_t profile_id = 0;
+        bool ephemeral = false;
         std::string host;
         uint16_t port = 587;
         core::TlsMode tls_mode = core::TlsMode::StartTls;
@@ -508,6 +510,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
     // Owned strictly by the reactor thread.
     std::unordered_map<int64_t, std::shared_ptr<ProfileConnection>> connections;
+    int64_t next_verify_key = 0;
     bool shutdown_requested = false;
 
     SmtpAuthPlain auth_plain;
@@ -654,7 +657,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         conn->data_terminator_sent = false;
         core::cleanseString(job.req.secret);
 
-        if (keep_pooled && conn->messages_sent < options.max_messages_per_connection && conn->fd >= 0) {
+        const bool ephemeral = conn->ephemeral;
+        if (!ephemeral && keep_pooled && conn->messages_sent < options.max_messages_per_connection && conn->fd >= 0) {
             conn->state = ConnState::Idle;
             if (conn->watch_id != 0) {
                 reactor.updateWatch(conn->watch_id, net::NetReactor::kEventRead);
@@ -666,6 +670,11 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
         if (job.cb) {
             job.cb(std::move(res));
+        }
+
+        if (ephemeral && conn->queue.empty()) {
+            connections.erase(conn->profile_id);
+            return;
         }
 
         pumpNext(conn);
@@ -884,6 +893,12 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
     void startMailTransaction(const std::shared_ptr<ProfileConnection>& conn) {
         const auto& req = conn->active->req;
+        if (req.verify_only) {
+            conn->state = ConnState::WaitVerifyNoop;
+            armConnTimer(conn, options.command_timeout, "SMTP NOOP timeout");
+            queueWrite(conn, "NOOP\r\n", "C: NOOP");
+            return;
+        }
         const std::string from_addr = sanitizeAddress(req.mail_from);
         std::string cmd = "MAIL FROM:<" + from_addr + ">";
         if (req.requires_8bitmime || inspectWireSafety(req.rfc5322_message).has_8bit_octets) {
@@ -943,7 +958,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         res.discarded_pre_tls_bytes = conn.discarded_pre_tls_bytes;
         res.data_terminator_sent = conn.data_terminator_sent;
 
-        if (reply.code >= 200 && reply.code < 300 && conn.state == ConnState::WaitDataReply) {
+        if (reply.code >= 200 && reply.code < 300 &&
+            (conn.state == ConnState::WaitDataReply || conn.state == ConnState::WaitVerifyNoop)) {
             res.final_state = core::DecisionState::Accepted;
             return;
         }
@@ -951,8 +967,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         if (reply.code == 421 || reply.code == 451 ||
             (reply.code >= 400 && reply.code < 500 && isEnhancedPrefix(reply.enhanced_code, "4.7."))) {
             res.final_state = core::DecisionState::Deferred;
-            res.rate_halved = true;
-            {
+            if (!conn.ephemeral) {
+                res.rate_halved = true;
                 std::lock_guard<std::mutex> lock(policy_mu);
                 policy_states[conn.profile_id].rate_halvings += 1;
             }
@@ -968,12 +984,24 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
         // 5xx permanent rejection classification
         res.final_state = core::DecisionState::Rejected;
+        const bool in_auth_state =
+            conn.state == ConnState::WaitAuthPlain ||
+            conn.state == ConnState::WaitAuthLoginInit ||
+            conn.state == ConnState::WaitAuthLoginUser ||
+            conn.state == ConnState::WaitAuthLoginPass;
+        if (in_auth_state) {
+            res.profile_paused = false;
+            res.suggest_headers_only_fallback = false;
+            res.error_detail = "SMTP authentication failed (" + std::to_string(reply.code) +
+                               (reply.enhanced_code.empty() ? "" : " " + reply.enhanced_code) + ")";
+            return;
+        }
         if (isEnhancedPrefix(reply.enhanced_code, "5.1.")) {
             // 5.1.x hard recipient bounce: suppress recipient, keep SMTP profile active!
             res.suppress_recipient = true;
             res.profile_paused = false;
             res.error_detail = "SMTP 5.1.x recipient bounce (" + reply.enhanced_code + ")";
-            if (conn.active.has_value() && conn.active->store != nullptr && conn.active->store->isOpen()) {
+            if (!conn.ephemeral && conn.active.has_value() && conn.active->store != nullptr && conn.active->store->isOpen()) {
                 const std::string rcpt = core::toLowerAscii(sanitizeAddress(conn.active->req.rcpt_to));
                 if (!rcpt.empty()) {
                     (void)conn.active->store->addSuppression(
@@ -982,11 +1010,11 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             }
         } else if (looksLikeContentOrPolicyRejection(reply.code, reply.enhanced_code, reply.lines)) {
             // 5.7.x / 550 content rejected: immediately pause profile & offer text/rfc822-headers fallback!
-            res.profile_paused = true;
-            res.suggest_headers_only_fallback = true;
             res.error_detail = "SMTP policy/content rejection (" + std::to_string(reply.code) +
                                (reply.enhanced_code.empty() ? "" : " " + reply.enhanced_code) + ")";
-            {
+            if (!conn.ephemeral) {
+                res.profile_paused = true;
+                res.suggest_headers_only_fallback = true;
                 std::lock_guard<std::mutex> lock(policy_mu);
                 policy_states[conn.profile_id].paused = true;
             }
@@ -1116,6 +1144,12 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                     return;
                 }
                 startMailTransaction(conn);
+                return;
+            }
+            case ConnState::WaitVerifyNoop: {
+                SmtpSendResult res = std::move(conn->current_result);
+                applyReplyClassification(*conn, reply, res);
+                finishActiveJob(conn, std::move(res), false);
                 return;
             }
             case ConnState::WaitRset: {
@@ -1401,31 +1435,33 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         PendingJob job = std::move(conn->queue.front());
         conn->queue.pop_front();
 
-        bool paused;
-        {
-            std::lock_guard<std::mutex> lock(policy_mu);
-            paused = policy_states[conn->profile_id].paused;
-        }
-        if (paused) {
-            SmtpSendResult res;
-            res.profile_paused = true;
-            res.error_detail = "SMTP profile is paused due to prior policy/content rejection";
-            core::cleanseString(job.req.secret);
-            if (job.cb) job.cb(std::move(res));
-            pumpNext(conn);
-            return;
-        }
+        if (!conn->ephemeral) {
+            bool paused;
+            {
+                std::lock_guard<std::mutex> lock(policy_mu);
+                paused = policy_states[conn->profile_id].paused;
+            }
+            if (paused) {
+                SmtpSendResult res;
+                res.profile_paused = true;
+                res.error_detail = "SMTP profile is paused due to prior policy/content rejection";
+                core::cleanseString(job.req.secret);
+                if (job.cb) job.cb(std::move(res));
+                pumpNext(conn);
+                return;
+            }
 
-        // Check persistent smtp_quota token bucket if Store* is attached.
-        std::string quota_err;
-        if (!checkAndConsumeQuota(job.store, job.req.profile, &quota_err)) {
-            SmtpSendResult res;
-            res.final_state = core::DecisionState::Deferred;
-            res.error_detail = std::move(quota_err);
-            core::cleanseString(job.req.secret);
-            if (job.cb) job.cb(std::move(res));
-            pumpNext(conn);
-            return;
+            // Check persistent smtp_quota token bucket if Store* is attached.
+            std::string quota_err;
+            if (!checkAndConsumeQuota(job.store, job.req.profile, &quota_err)) {
+                SmtpSendResult res;
+                res.final_state = core::DecisionState::Deferred;
+                res.error_detail = std::move(quota_err);
+                core::cleanseString(job.req.secret);
+                if (job.cb) job.cb(std::move(res));
+                pumpNext(conn);
+                return;
+            }
         }
 
         const bool conn_matches =
@@ -1489,8 +1525,37 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         });
     }
 
+    void enqueueVerify(SmtpSendRequest req, std::function<void(SmtpSendResult)> cb) {
+        req.verify_only = true;
+        auto self = shared_from_this();
+        reactor.post([self, req = std::move(req), cb = std::move(cb)]() mutable {
+            if (self->shutdown_requested) {
+                SmtpSendResult res;
+                res.final_state = core::DecisionState::Deferred;
+                res.error_detail = "SmtpPool is shutting down";
+                core::cleanseString(req.secret);
+                if (cb) cb(std::move(res));
+                return;
+            }
+            const int64_t key = -(++self->next_verify_key);
+            auto conn = std::make_shared<ProfileConnection>();
+            conn->profile_id = key;
+            conn->ephemeral = true;
+            self->connections[key] = conn;
+            PendingJob job;
+            job.req = std::move(req);
+            job.cb = std::move(cb);
+            job.store = nullptr;
+            conn->queue.push_back(std::move(job));
+            self->pumpNext(conn);
+        });
+    }
+
     void closeAllOnReactor() {
-        for (auto& [pid, conn] : connections) {
+        auto conns = std::move(connections);
+        connections.clear();
+        for (auto& [pid, conn] : conns) {
+            (void)pid;
             if (!conn) continue;
             if (conn->active.has_value()) {
                 failActiveAndReset(*conn, "SmtpPool closed", false);
@@ -1507,7 +1572,6 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                 if (job.cb) job.cb(std::move(res));
             }
         }
-        connections.clear();
     }
 };
 
@@ -1523,6 +1587,12 @@ void SmtpPool::sendMessage(
     std::function<void(SmtpSendResult)> cb,
     store::Store* store) {
     impl_->enqueueSend(std::move(req), std::move(cb), store);
+}
+
+void SmtpPool::verifyConnection(
+    SmtpSendRequest req,
+    std::function<void(SmtpSendResult)> cb) {
+    impl_->enqueueVerify(std::move(req), std::move(cb));
 }
 
 void SmtpPool::dispatchNextOutbox(
