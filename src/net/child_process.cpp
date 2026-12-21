@@ -484,8 +484,8 @@ struct ChildProcess::Impl {
 #ifndef _WIN32
         // A broken stdin should only affect this dedicated writer.
         sigset_t signals;
-        ::sigemptyset(&signals);
-        ::sigaddset(&signals, SIGPIPE);
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGPIPE);
         if (::pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
             return false;
         }
