@@ -1,7 +1,9 @@
 # Build outputs
 build/
+dist/
 out/
 .cache/
+.agy-router/
 compile_commands.json
 CMakeUserPresets.json
 
