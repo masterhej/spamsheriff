@@ -1,0 +1,89 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidatePattern('^v?\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$')]
+    [string]$Version,
+    [ValidateSet('amd64', 'arm64')][string]$Arch = 'amd64',
+    [string]$OutputDir = 'release-assets',
+    [string]$VcpkgToolchain,
+    [string]$NuskiDir = $env:NUSKI_DIR,
+    [string]$WhodisDir = $env:WHODIS_DIR,
+    [string]$PrebuiltWhodisEngine = $env:SPAMSHERIFF_PREBUILT_WHODIS_ENGINE,
+    [string]$Makensis,
+    [switch]$TestInstaller,
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Split-Path $PSScriptRoot
+$Version = $Version -replace '^v', ''
+$target = if ($Arch -eq 'amd64') { 'x64' } else { 'arm64' }
+if (!$VcpkgToolchain) {
+    $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { $env:VCPKG_INSTALLATION_ROOT }
+    if (!$vcpkg) { throw 'Pass -VcpkgToolchain or set VCPKG_ROOT.' }
+    $VcpkgToolchain = Join-Path $vcpkg 'scripts\buildsystems\vcpkg.cmake'
+}
+$VcpkgToolchain = (Get-Item -LiteralPath $VcpkgToolchain).FullName
+if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or
+    ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne $target)) {
+    throw "Run in an MSVC developer shell targeting $target."
+}
+
+function Invoke-CheckedTool([string]$Tool, [string[]]$Arguments) {
+    & $Tool @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Tool failed ($LASTEXITCODE)" }
+}
+
+$work = Join-Path ([IO.Path]::GetTempPath()) "spamsheriff-$([guid]::NewGuid())"
+$build = Join-Path $work 'build'
+$stage = Join-Path $work 'stage'
+$manifest = Join-Path $work 'uninstall.nsh'
+$baseName = "spamsheriff-$Version-windows-$Arch"
+$setup = Join-Path $work "$baseName-setup.exe"
+$zip = Join-Path $work "$baseName-portable.zip"
+$testing = if ($SkipTests) { 'OFF' } else { 'ON' }
+try {
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    $configure = @('-S', $root, '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl', "-DCMAKE_TOOLCHAIN_FILE=$VcpkgToolchain",
+        "-DVCPKG_TARGET_TRIPLET=$target-windows", '-DVCPKG_APPLOCAL_DEPS=ON',
+        "-DSPAMSHERIFF_VERSION=$Version", '-DSPAMSHERIFF_DEV_PATHS=OFF', "-DBUILD_TESTING=$testing",
+        '-DSPAMSHERIFF_REQUIRE_PINNED_NUSKI=ON', '-DSPAMSHERIFF_REQUIRE_PINNED_WHODIS=ON')
+    if ($NuskiDir) { $configure += "-DNUSKI_DIR=$NuskiDir" }
+    if ($WhodisDir) { $configure += "-DWHODIS_DIR=$WhodisDir" }
+    if ($PrebuiltWhodisEngine) { $configure += "-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=$PrebuiltWhodisEngine" }
+    Invoke-CheckedTool cmake $configure
+    Invoke-CheckedTool cmake @('--build', $build, '--parallel')
+    if (!$SkipTests) { Invoke-CheckedTool ctest @('--test-dir', $build, '--output-on-failure') }
+
+    foreach ($file in 'spamsheriff.exe', 'spamsheriff-cli.exe', 'whodis-gui-engine.exe') {
+        Copy-Item -LiteralPath "$build\bin\$file" -Destination $stage
+    }
+    $dlls = @(Get-ChildItem -LiteralPath "$build\bin" -File -Filter '*.dll')
+    if (!$dlls.Count) { throw 'Missing vcpkg runtime DLLs in build\bin.' }
+    $dlls | Copy-Item -Destination $stage
+    if ($env:VCToolsRedistDir) {
+        Get-ChildItem -Path "$env:VCToolsRedistDir\$target\Microsoft.VC*.CRT\*.dll" -File |
+            Copy-Item -Destination $stage -Force
+    }
+    Copy-Item -LiteralPath "$root\data" -Recurse -Destination $stage
+    Copy-Item -LiteralPath "$root\LICENSE", "$root\README.md", "$root\packaging\THIRD_PARTY_NOTICES.md" -Destination $stage
+    $reported = Invoke-CheckedTool "$stage\spamsheriff-cli.exe" @('--version')
+    if ($reported -ne "SpamSheriff $Version") { throw 'Staged CLI version mismatch.' }
+
+    Invoke-CheckedTool python.exe @("$PSScriptRoot\nsis-manifest.py", $stage, $manifest)
+    if (!$Makensis) { $Makensis = & "$PSScriptRoot\install-nsis.ps1" -Destination "$work\nsis" }
+    Invoke-CheckedTool $Makensis @('/WX', "/DAPP_SOURCE=$stage", "/DUNINSTALL_MANIFEST=$manifest",
+        "/DAPP_ICON=$root\packaging\resources\spamsheriff.ico", "/DVERSION=$Version",
+        "/DOUTPUT_FILE=$setup", "$root\packaging\windows\installer.nsi")
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
+    if ($TestInstaller) {
+        & "$PSScriptRoot\test-windows-installer.ps1" -SetupExe $setup -StageDir $stage -Version $Version
+    }
+    $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+    [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
+    Move-Item -LiteralPath $setup, $zip -Destination $OutputDir -Force
+} finally {
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+}

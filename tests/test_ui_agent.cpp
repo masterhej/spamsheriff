@@ -1,9 +1,11 @@
+#include "cli/cli_runner.h"
 #include "cli/engine_facade.h"
 #include "core/interfaces.h"
 #include "core/types.h"
 #include "dispatch/arf_builder.h"
 #include "mocks/loopback_servers.h"
 #include "mocks/mock_dns.h"
+#include "test_platform.h"
 #include "ui/app_shell.h"
 #include "ui/inspector_tabs.h"
 #include "ui/paste_drawer.h"
@@ -21,8 +23,6 @@
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/input.h>
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -33,6 +33,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -63,7 +64,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamsheriff_ui_agent_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_ui_agent_" + tag + "_" + std::to_string(test::currentPid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -248,18 +249,13 @@ struct TestHarness {
 
         engine = std::make_unique<cli::EngineFacade>(std::move(opts));
         std::string err;
-        const char* data_dir = std::getenv("SPAMSHERIFF_DATA_DIR");
-        const std::string saved_dir = data_dir ? data_dir : "";
-        const bool had_dir = data_dir != nullptr;
+        std::optional<test::ScopedEnvVar> data_override;
         if (synthetic_freemail) {
             writeFile(dir.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
-            CHECK(::setenv("SPAMSHERIFF_DATA_DIR", dir.path.c_str(), 1) == 0);
+            data_override.emplace("SPAMSHERIFF_DATA_DIR", test::utf8PathToString(dir.path));
         }
         const bool ok = engine->initialize(&err);
-        if (synthetic_freemail) {
-            if (had_dir) CHECK(::setenv("SPAMSHERIFF_DATA_DIR", saved_dir.c_str(), 1) == 0);
-            else CHECK(::unsetenv("SPAMSHERIFF_DATA_DIR") == 0);
-        }
+        data_override.reset();
         if (!ok) {
             std::cerr << "Engine initialize failed: " << err << "\n";
         }
@@ -288,18 +284,34 @@ struct TestHarness {
     }
 };
 
+void testCliPaths() {
+    const std::string name = "邮件 folder/é.eml";
+    const auto path = test::stringToUtf8Path(name);
+    const auto opts = cli::parseCliArgs({"bin/spamsheriff-cli.EXE", "--watch", "--watch-dir", name,
+        "--data-dir", name, "--analyze", name, "--arf-out", name, "--smtp-ca-file", name,
+        "--calibrate-mailhosts", name, name});
+    CHECK(opts.ok() && opts.program_name == "spamsheriff-cli");
+    CHECK(opts.watch_dir == path && opts.data_dir == path && opts.analyze_path == path);
+    CHECK(opts.arf_out_dir == path && opts.smtp_ca_file == path && opts.calibrate_mailhosts_dir == path);
+    CHECK(opts.positional_paths.size() == 1 && opts.positional_paths.front() == path);
+    CHECK(!cli::parseCliArgs({"test", std::string("a\0b", 3)}).ok());
+    CHECK(!cli::parseCliArgs({"test", "--data-dir", "\xFF"}).ok());
+}
+
 void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     TestHarness h("drop_paste", font);
     CHECK(h.shell->accessibleName == "SpamSheriff Forensic Cockpit");
 
     // (a) Synthetic FileDropEvent ingests .eml file into QueueTableView
-    const auto eml_path = h.dir.path / "dropped.eml";
+    const auto eml_path = h.dir.path / test::stringToUtf8Path("dropped 邮件.eml");
     writeFile(eml_path, buildSyntheticSpamEmail(1, "Dropped"));
 
     nuski::window::FileDropEvent drop;
     drop.x = 400.f;
     drop.y = 400.f;
-    drop.paths = {eml_path.string()};
+    drop.paths = {"", std::string("bad\0name", 8), "\xFF"};
+    CHECK(!h.shell->onFileDrop(drop, *h.ctx));
+    drop.paths = {test::utf8PathToString(eml_path)};
     CHECK(h.ctx->dispatch(*h.shell, nuski::window::PlatformEvent{drop}));
 
     CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
@@ -308,12 +320,17 @@ void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     CHECK(h.shell->triageView().queueTable().rowCount() == 1U);
     CHECK(h.shell->triageView().queueTable().selectedMessageId().has_value());
 
-    // (b) Ctrl+Shift+V opens PasteDrawer; pasting raw email and clicking Ingest adds rows
+    // (b) The platform paste shortcut opens PasteDrawer.
+#ifdef __APPLE__
+    constexpr auto modifier = nuski::window::ModSuper;
+#else
+    constexpr auto modifier = nuski::window::ModCtrl;
+#endif
     sendKey(
         *h.ctx,
         *h.shell,
         nuski::window::Key::V,
-        static_cast<std::uint8_t>(nuski::window::ModCtrl | nuski::window::ModShift));
+        static_cast<std::uint8_t>(modifier | nuski::window::ModShift));
 
     auto* drawer_widget = h.shell->find("paste_drawer");
     CHECK(drawer_widget != nullptr);
@@ -1056,7 +1073,7 @@ void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
     CHECK(h.engine->listMailhosts().size() >= 2U);
 
     // Auto-Calibrate with 5 good sample emails
-    const auto cal_dir = h.dir.path / "good_samples";
+    const auto cal_dir = h.dir.path / test::stringToUtf8Path("good 样本");
     for (int i = 0; i < 5; ++i) {
         const std::string date_str = dispatch::formatRfc5322UtcDate(kTestBaseUtc + i);
         std::string good;
@@ -1068,7 +1085,7 @@ void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
         writeFile(cal_dir / ("good_" + std::to_string(i) + ".eml"), good);
     }
     if (auto* cal_edit = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/mailhosts/calibrate_dir"))) {
-        cal_edit->setText(cal_dir.string());
+        cal_edit->setText(test::utf8PathToString(cal_dir));
     }
     if (auto* cal_btn = h.shell->find("settings/mailhosts/calibrate_btn")) {
         clickWidget(*h.ctx, *h.shell, *cal_btn);
@@ -1080,10 +1097,10 @@ void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
     h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
     CHECK(dlg->canaryStatusText().find("Locked") != std::string::npos);
 
-    const auto watch_dir = h.dir.path / "watch";
+    const auto watch_dir = h.dir.path / test::stringToUtf8Path("watch 收件箱");
     std::filesystem::create_directories(watch_dir);
     if (auto* w_edit = dynamic_cast<nuski::ui::LineEdit*>(h.shell->find("settings/automation/watch_dir"))) {
-        w_edit->setText(watch_dir.string());
+        w_edit->setText(test::utf8PathToString(watch_dir));
     }
     if (auto* w_start = h.shell->find("settings/automation/watch_start")) {
         clickWidget(*h.ctx, *h.shell, *w_start);
@@ -1628,12 +1645,14 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
 } // namespace
 
 int main() {
-    const auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    core::initProcessRuntime();
+    const auto font = nuski::gfx::FontFace::loadFile(test::stringToUtf8Path(NUSKI_TEST_FONT));
     if (!font.has_value()) {
         std::cerr << "[FATAL] Failed to load NUSKI_TEST_FONT: " << NUSKI_TEST_FONT << "\n";
         return 1;
     }
 
+    testCliPaths();
     testFileDropAndPasteIngest(*font);
     testForensicEditorReflow(*font);
     testCoalescing500And5000Rows(*font);

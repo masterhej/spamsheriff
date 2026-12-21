@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build (for example 0.2.0)
+        type: string
+        required: true
+      publish:
+        description: Publish from a matching version tag after all packages pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  GO_VERSION: '1.26.x'
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check release version and scripts
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/v$VERSION" ]]
+          fi
+          for script in scripts/package-*.sh; do
+            sh -n "$script"
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/check-appimage-update.py scripts/nsis-manifest.py
+          python3 scripts/test-packaging.py
+
+  linux:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Install build and package dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libsqlite3-dev libc-ares-dev \
+            libcurl4-openssl-dev libssl-dev libidn2-dev zlib1g-dev desktop-file-utils appstream \
+            libfuse2t64 zsync libarchive-tools zstd fonts-dejavu-core
+          curl -fLsS --retry 3 -o linuxdeploy \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${{ matrix.arch }}.AppImage"
+          echo "${{ matrix.sha256 }}  linuxdeploy" | sha256sum --check --strict
+          chmod +x linuxdeploy
+      - name: Build and verify Linux packages
+        env:
+          RUN_TESTS: '1'
+          LINUXDEPLOY: ${{ github.workspace }}/linuxdeploy
+        run: |
+          scripts/package-linux.sh "$VERSION" build/linux release-assets
+          scripts/package-arch.sh --from-build "$VERSION" build/linux release-assets
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  macos:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Build, test and sign app bundle
+        run: |
+          brew install ninja pkgconf openssl@3 libidn2 c-ares curl sqlite
+          export CMAKE_PREFIX_PATH="$(brew --prefix openssl@3):$(brew --prefix curl):$(brew --prefix sqlite):$(brew --prefix)"
+          scripts/package-macos.sh "$VERSION" build/macos release-assets
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: packages-${{ matrix.runner }}
+          path: release-assets/*.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Build and test portable ZIP and per-user installer
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Version $env:VERSION -TestInstaller
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: packages-windows-amd64
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify completeness and create checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            for name in "spamsheriff-$VERSION-$arch.AppImage" "spamsheriff-$VERSION-$arch.AppImage.zsync" \
+              "spamsheriff-$VERSION-linux-$arch.tar.gz" "spamsheriff-${VERSION//-/.}-1-$arch.pkg.tar.zst"; do
+              test -s "$name"
+            done
+          done
+          test -s "spamsheriff-$VERSION-macos-arm64.dmg"
+          test -s "spamsheriff-$VERSION-macos-x86_64.dmg"
+          test -s "spamsheriff-$VERSION-windows-amd64-setup.exe"
+          test -s "spamsheriff-$VERSION-windows-amd64-portable.zip"
+          sha256sum spamsheriff-* > SHA256SUMS.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: checksums
+          path: release-assets/SHA256SUMS.txt
+      - name: Publish verified packages
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "SpamSheriff $VERSION" "${flags[@]}" release-assets/*

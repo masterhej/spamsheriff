@@ -1,4 +1,4 @@
-#include "core/paths.h"
+#include "test_platform.h"
 #include "core/psl.h"
 #include "core/sanitize.h"
 #include "core/types.h"
@@ -38,7 +38,8 @@ void checkImpl(bool cond, const char* expr, int line) {
 #define CHECK(expr) checkImpl(static_cast<bool>(expr), #expr, __LINE__)
 
 std::filesystem::path fixturePath(std::string_view rel) {
-    return std::filesystem::path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "adversarial" / rel;
+    using spamsheriff::test::stringToUtf8Path;
+    return stringToUtf8Path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "adversarial" / stringToUtf8Path(rel);
 }
 
 std::string readWholeFile(const std::filesystem::path& p) {
@@ -342,6 +343,15 @@ void testMimeParserAndHardCaps(
         CHECK(decodeCharsetToUtf8(cp_bytes, "cp1252") == "\xE2\x82\xAC""99");
         const std::vector<uint8_t> l1_bytes = {'c', 'a', 'f', 0xE9};
         CHECK(decodeCharsetToUtf8(l1_bytes, "iso-8859-1") == "caf\xC3\xA9");
+        const std::vector<uint8_t> malformed = {'A', 0, 0x00, 0xDC, 'B', 0, 0x41};
+        const auto recovered = decodeCharsetToUtf8(malformed, "UTF-16LE");
+        CHECK(recovered.starts_with("A") && spamsheriff::core::isValidUtf8(recovered));
+        CHECK(recovered.size() <= malformed.size() * 4U);
+        CHECK(decodeCharsetToUtf8({}, "UTF-16LE").empty());
+        const std::vector<uint8_t> invalid = {'x', 0xFF, 'y'};
+        const auto skipped = decodeCharsetToUtf8(invalid, "SHIFT_JIS");
+        CHECK(skipped.starts_with("x") && skipped.ends_with("y"));
+        CHECK(spamsheriff::core::isValidUtf8(skipped));
     }
 
     // 4. Forwarder markers (SRS0=, SRS1=, X-Forwarded-To, Resent-*, List-Id)

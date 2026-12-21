@@ -54,7 +54,8 @@ struct CliOptions {
 
 void printCliUsage(std::ostream& out, std::string_view program_name);
 
-[[nodiscard]] CliOptions parseCliArgs(int argc, const char* const* argv);
+// Includes the program name at args[0]. All arguments are UTF-8.
+[[nodiscard]] CliOptions parseCliArgs(const std::vector<std::string>& args);
 
 // Executes headless CLI operations with zero GUI/window/GPU dependencies.
 [[nodiscard]] int runCli(

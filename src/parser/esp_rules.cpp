@@ -24,7 +24,7 @@ bool readFileToString(const std::filesystem::path& path, std::string& out, std::
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
         if (error != nullptr) {
-            *error = "failed to open file: " + path.string();
+            *error = "failed to open file: " + core::pathToUtf8(path);
         }
         return false;
     }

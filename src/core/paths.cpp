@@ -1,6 +1,7 @@
 #include "core/paths.h"
 
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <system_error>
