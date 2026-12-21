@@ -3,8 +3,6 @@
 #include "core/paths.h"
 #include "core/sanitize.h"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -12,17 +10,18 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+
+#ifndef _WIN32
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <unistd.h>
+#endif
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -35,44 +34,83 @@ namespace spamsheriff::test {
 
 namespace {
 
-int createLoopbackListenSocket(uint16_t& out_port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        throw std::runtime_error("socket() failed: " + std::string(std::strerror(errno)));
+net::NativeSocket bindLoopbackSocket(uint16_t& out_port) {
+    std::string error;
+    auto fd = net::createNonBlockingTcpSocket(AF_INET, &error);
+    if (!net::isValidSocket(fd)) {
+        throw std::runtime_error("socket() failed: " + error);
     }
-    int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error("bind() failed: " + std::string(std::strerror(err)));
-    }
+#ifdef _WIN32
+    int len = sizeof(addr);
+#else
     socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error("getsockname() failed: " + std::string(std::strerror(err)));
-    }
-    if (::listen(fd, 32) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error("listen() failed: " + std::string(std::strerror(err)));
+#endif
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        const int code = net::lastSocketError();
+        net::closeSocket(fd);
+        throw std::runtime_error("Loopback bind failed: " + net::socketErrorMessage(code));
     }
     out_port = ntohs(addr.sin_port);
     return fd;
 }
 
-void setSocketTimeoutMs(int fd, int timeout_ms) {
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+net::NativeSocket createLoopbackListenSocket(uint16_t& out_port) {
+    auto fd = bindLoopbackSocket(out_port);
+    if (::listen(fd, 32) != 0) {
+        const int code = net::lastSocketError();
+        net::closeSocket(fd);
+        throw std::runtime_error("listen() failed: " + net::socketErrorMessage(code));
+    }
+    return fd;
+}
+
+// Bound idle waits so server shutdown can join its threads without closing
+// descriptors that are still in use. Drain readable data even on POLLHUP.
+int pollReadable(net::NativeSocket fd) {
+#ifdef _WIN32
+    WSAPOLLFD pfd{fd, POLLIN, 0};
+    const int rc = ::WSAPoll(&pfd, 1, 50);
+#else
+    pollfd pfd{fd, POLLIN, 0};
+    const int rc = ::poll(&pfd, 1, 50);
+#endif
+    if (rc <= 0) {
+        return rc < 0 && net::isSocketInterrupted(net::lastSocketError()) ? 0 : rc;
+    }
+    return (pfd.revents & POLLIN) != 0 ? 1 : -1;
+}
+
+net::NativeSocket acceptLoopbackClient(net::NativeSocket listener) {
+    if (pollReadable(listener) <= 0) {
+        return net::kInvalidSocket;
+    }
+    auto fd = ::accept(listener, nullptr, nullptr);
+    if (net::isValidSocket(fd)) {
+        // Accepted sockets can inherit the listener's nonblocking mode.
+        if (!net::setSocketCloseOnExec(fd) || !net::setSocketNonBlocking(fd, false)) {
+            net::closeSocket(fd);
+        } else {
+            net::setSocketNoSigPipe(fd);
+        }
+    }
+    return fd;
+}
+
+bool setSocketTimeoutMs(net::NativeSocket fd, int timeout_ms) {
+#ifdef _WIN32
+    const DWORD timeout = static_cast<DWORD>(timeout_ms);
+#else
+    timeval timeout{};
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+#endif
+    const auto* value = reinterpret_cast<const char*>(&timeout);
+    return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, value, sizeof(timeout)) == 0 &&
+           ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, value, sizeof(timeout)) == 0;
 }
 
 SSL_CTX* buildServerSslCtx(const GeneratedTestCert& cert) {
@@ -104,12 +142,12 @@ SSL_CTX* buildServerSslCtx(const GeneratedTestCert& cert) {
 }
 
 struct ConnStream {
-    int fd = -1;
+    net::NativeSocket fd = net::kInvalidSocket;
     SSL* ssl = nullptr;
     std::string rbuf;
     const std::atomic<bool>& stopping;
 
-    ConnStream(int socket_fd, const std::atomic<bool>& stop_flag)
+    ConnStream(net::NativeSocket socket_fd, const std::atomic<bool>& stop_flag)
         : fd(socket_fd), stopping(stop_flag) {}
 
     ~ConnStream() {
@@ -118,10 +156,7 @@ struct ConnStream {
             SSL_free(ssl);
             ssl = nullptr;
         }
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
+        net::closeSocket(fd);
     }
 
     bool writeAll(std::string_view data) {
@@ -137,9 +172,10 @@ struct ConnStream {
                 }
                 off += static_cast<std::size_t>(n);
             } else {
-                const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+                int code = 0;
+                const int n = net::sendSocketBytes(fd, data.data() + off, data.size() - off, &code);
                 if (n < 0) {
-                    if (errno == EINTR) continue;
+                    if (net::isSocketInterrupted(code)) continue;
                     return false;
                 }
                 if (n == 0) return false;
@@ -164,6 +200,17 @@ struct ConnStream {
             if (stopping.load(std::memory_order_acquire)) {
                 return false;
             }
+            // A Winsock receive timeout can leave the TLS connection unusable.
+            // OpenSSL may already have plaintext even when the socket is idle.
+            if (ssl == nullptr || SSL_pending(ssl) == 0) {
+                const int ready = pollReadable(fd);
+                if (ready < 0) {
+                    return false;
+                }
+                if (ready == 0) {
+                    continue;
+                }
+            }
             char tmp[4096];
             if (ssl != nullptr) {
                 const int n = SSL_read(ssl, tmp, static_cast<int>(sizeof(tmp)));
@@ -171,18 +218,18 @@ struct ConnStream {
                     rbuf.append(tmp, static_cast<std::size_t>(n));
                     continue;
                 }
-                const int err = SSL_get_error(ssl, n);
-                if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                if (SSL_get_error(ssl, n) == SSL_ERROR_WANT_READ) {
                     continue;
                 }
                 return false;
             } else {
-                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                int code = 0;
+                const int n = net::recvSocketBytes(fd, tmp, sizeof(tmp), &code);
                 if (n > 0) {
                     rbuf.append(tmp, static_cast<std::size_t>(n));
                     continue;
                 }
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                if (n < 0 && (net::isSocketWouldBlock(code) || net::isSocketInterrupted(code))) {
                     continue;
                 }
                 return false;
@@ -195,9 +242,7 @@ struct ConnStream {
         if (ssl == nullptr) {
             return false;
         }
-        SSL_set_fd(ssl, fd);
-        const int rc = SSL_accept(ssl);
-        if (rc != 1) {
+        if (!net::attachSslToSocket(ssl, fd) || SSL_accept(ssl) != 1) {
             SSL_free(ssl);
             ssl = nullptr;
             return false;
@@ -251,6 +296,13 @@ std::vector<uint32_t> parseUidList(std::string_view set_str) {
 }
 
 } // namespace
+
+uint16_t allocateClosedLoopbackPort() {
+    uint16_t port = 0;
+    auto fd = bindLoopbackSocket(port);
+    net::closeSocket(fd);
+    return port;
+}
 
 GeneratedTestCert generateSelfSignedCert(
     std::string_view common_name,
@@ -353,21 +405,23 @@ GeneratedTestCert generateSelfSignedCert(
 LoopbackSmtpServer::LoopbackSmtpServer(LoopbackSmtpConfig cfg)
     : cfg_(std::move(cfg)) {
     core::initProcessRuntime();
-    ssl_ctx_ = buildServerSslCtx(cfg_.cert);
     listen_fd_ = createLoopbackListenSocket(port_);
-    accept_thread_ = std::thread([this]() { acceptLoop(); });
+    try {
+        ssl_ctx_ = buildServerSslCtx(cfg_.cert);
+        accept_thread_ = std::thread([this]() { acceptLoop(); });
+    } catch (...) {
+        SSL_CTX_free(static_cast<SSL_CTX*>(ssl_ctx_));
+        net::closeSocket(listen_fd_);
+        throw;
+    }
 }
 
 LoopbackSmtpServer::~LoopbackSmtpServer() {
     stopping_.store(true, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-        (void)::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    net::closeSocket(listen_fd_);
     std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -404,15 +458,8 @@ void LoopbackSmtpServer::pushRcptReply(std::string reply) {
 
 void LoopbackSmtpServer::acceptLoop() {
     while (!stopping_.load(std::memory_order_acquire)) {
-        pollfd pfd{};
-        pfd.fd = listen_fd_;
-        pfd.events = POLLIN;
-        const int rc = ::poll(&pfd, 1, 50);
-        if (rc <= 0) {
-            continue;
-        }
-        int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-        if (cfd < 0) {
+        const auto cfd = acceptLoopbackClient(listen_fd_);
+        if (!net::isValidSocket(cfd)) {
             continue;
         }
         connection_count_.fetch_add(1, std::memory_order_relaxed);
@@ -421,9 +468,11 @@ void LoopbackSmtpServer::acceptLoop() {
     }
 }
 
-void LoopbackSmtpServer::handleClient(int client_fd) {
-    setSocketTimeoutMs(client_fd, 250);
+void LoopbackSmtpServer::handleClient(net::NativeSocket client_fd) {
     ConnStream conn(client_fd, stopping_);
+    if (!setSocketTimeoutMs(client_fd, 250)) {
+        return;
+    }
 
     if (cfg_.tls_mode == core::TlsMode::ImplicitTls) {
         if (!conn.upgradeTls(static_cast<SSL_CTX*>(ssl_ctx_))) {
@@ -606,21 +655,23 @@ void LoopbackSmtpServer::handleClient(int client_fd) {
 LoopbackImapServer::LoopbackImapServer(LoopbackImapConfig cfg)
     : cfg_(std::move(cfg)) {
     core::initProcessRuntime();
-    ssl_ctx_ = buildServerSslCtx(cfg_.cert);
     listen_fd_ = createLoopbackListenSocket(port_);
-    accept_thread_ = std::thread([this]() { acceptLoop(); });
+    try {
+        ssl_ctx_ = buildServerSslCtx(cfg_.cert);
+        accept_thread_ = std::thread([this]() { acceptLoop(); });
+    } catch (...) {
+        SSL_CTX_free(static_cast<SSL_CTX*>(ssl_ctx_));
+        net::closeSocket(listen_fd_);
+        throw;
+    }
 }
 
 LoopbackImapServer::~LoopbackImapServer() {
     stopping_.store(true, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-        (void)::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    net::closeSocket(listen_fd_);
     std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -647,21 +698,20 @@ void LoopbackImapServer::setFolder(std::string folder_name, LoopbackImapFolder f
 
 void LoopbackImapServer::acceptLoop() {
     while (!stopping_.load(std::memory_order_acquire)) {
-        pollfd pfd{};
-        pfd.fd = listen_fd_;
-        pfd.events = POLLIN;
-        const int rc = ::poll(&pfd, 1, 50);
-        if (rc <= 0) continue;
-        int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-        if (cfd < 0) continue;
+        const auto cfd = acceptLoopbackClient(listen_fd_);
+        if (!net::isValidSocket(cfd)) {
+            continue;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         client_threads_.emplace_back([this, cfd]() { handleClient(cfd); });
     }
 }
 
-void LoopbackImapServer::handleClient(int client_fd) {
-    setSocketTimeoutMs(client_fd, 250);
+void LoopbackImapServer::handleClient(net::NativeSocket client_fd) {
     ConnStream conn(client_fd, stopping_);
+    if (!setSocketTimeoutMs(client_fd, 250)) {
+        return;
+    }
 
     if (cfg_.tls_mode == core::TlsMode::ImplicitTls) {
         if (!conn.upgradeTls(static_cast<SSL_CTX*>(ssl_ctx_))) {
@@ -844,19 +894,20 @@ void LoopbackImapServer::handleClient(int client_fd) {
 LoopbackHttpServer::LoopbackHttpServer() {
     core::initProcessRuntime();
     listen_fd_ = createLoopbackListenSocket(port_);
-    accept_thread_ = std::thread([this]() { acceptLoop(); });
+    try {
+        accept_thread_ = std::thread([this]() { acceptLoop(); });
+    } catch (...) {
+        net::closeSocket(listen_fd_);
+        throw;
+    }
 }
 
 LoopbackHttpServer::~LoopbackHttpServer() {
     stopping_.store(true, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-        (void)::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    net::closeSocket(listen_fd_);
     std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -879,21 +930,20 @@ std::vector<LoopbackHttpRecordedRequest> LoopbackHttpServer::recordedRequests() 
 
 void LoopbackHttpServer::acceptLoop() {
     while (!stopping_.load(std::memory_order_acquire)) {
-        pollfd pfd{};
-        pfd.fd = listen_fd_;
-        pfd.events = POLLIN;
-        const int rc = ::poll(&pfd, 1, 50);
-        if (rc <= 0) continue;
-        int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-        if (cfd < 0) continue;
+        const auto cfd = acceptLoopbackClient(listen_fd_);
+        if (!net::isValidSocket(cfd)) {
+            continue;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         client_threads_.emplace_back([this, cfd]() { handleClient(cfd); });
     }
 }
 
-void LoopbackHttpServer::handleClient(int client_fd) {
-    setSocketTimeoutMs(client_fd, 500);
+void LoopbackHttpServer::handleClient(net::NativeSocket client_fd) {
     ConnStream conn(client_fd, stopping_);
+    if (!setSocketTimeoutMs(client_fd, 500)) {
+        return;
+    }
 
     std::string req_line;
     if (!conn.readLine(req_line)) {

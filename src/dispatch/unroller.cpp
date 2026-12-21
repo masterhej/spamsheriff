@@ -1,22 +1,19 @@
 #include "dispatch/unroller.h"
 
 #include "core/paths.h"
-#include "dispatch/address_lookup.h"
 #include "core/sanitize.h"
+#include "dispatch/address_lookup.h"
 #include "net/cidr_trie.h"
+#include "net/platform_socket.h"
 #include "parser/url_extract.h"
 
-#include <arpa/inet.h>
 #include <curl/curl.h>
-#include <netdb.h>
-#include <sys/socket.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
-#include <cstring>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -700,15 +697,13 @@ struct RedirectUnroller::Impl : public std::enable_shared_from_this<RedirectUnro
         } else {
             const uint64_t gen = self->sock_gen_seq++;
             std::weak_ptr<Impl> weak_self = self->shared_from_this();
-            const auto wid = self->reactor.addWatch(
-                static_cast<int>(s),
-                events,
-                [weak_self, s, gen](int /*fd*/, short revents) {
+            const auto wid =
+                self->reactor.addWatch(s, events, [weak_self, gen](net::NativeSocket fd, short revents) {
                     auto locked = weak_self.lock();
                     if (!locked || locked->shutdown_requested || locked->multi == nullptr) {
                         return;
                     }
-                    const auto wit = locked->sock_watches.find(s);
+                    const auto wit = locked->sock_watches.find(fd);
                     if (wit == locked->sock_watches.end() || wit->second.generation != gen) {
                         return;
                     }
@@ -716,7 +711,7 @@ struct RedirectUnroller::Impl : public std::enable_shared_from_this<RedirectUnro
                     if ((revents & net::NetReactor::kEventRead) != 0) ev_mask |= CURL_CSELECT_IN;
                     if ((revents & net::NetReactor::kEventWrite) != 0) ev_mask |= CURL_CSELECT_OUT;
                     int running = 0;
-                    (void)curl_multi_socket_action(locked->multi, s, ev_mask, &running);
+                    (void)curl_multi_socket_action(locked->multi, fd, ev_mask, &running);
                     locked->drainMultiInfo();
                 });
             self->sock_watches.emplace(s, SockWatch{wid, gen});
@@ -962,8 +957,19 @@ struct RedirectUnroller::Impl : public std::enable_shared_from_this<RedirectUnro
         (void)curl_easy_setopt(hop->easy, CURLOPT_SSL_VERIFYPEER, 1L);
         (void)curl_easy_setopt(hop->easy, CURLOPT_SSL_VERIFYHOST, 2L);
         (void)curl_easy_setopt(hop->easy, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
-        if (!options.ca_file.empty()) {
-            (void)curl_easy_setopt(hop->easy, CURLOPT_CAINFO, options.ca_file.c_str());
+        std::string ca_file = options.ca_file;
+        if (ca_file.empty()) {
+            if (const auto bundle = core::resolveAssetPath("data/cacert.pem")) {
+                ca_file = core::pathToUtf8(*bundle);
+            }
+#ifdef CURLSSLOPT_NATIVE_CA
+            (void)curl_easy_setopt(hop->easy, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+#endif
+        }
+        if (!ca_file.empty() && (ca_file.find('\0') != ca_file.npos ||
+                                 curl_easy_setopt(hop->easy, CURLOPT_CAINFO, ca_file.c_str()) != CURLE_OK)) {
+            finishUnroll(u, UnrollStatus::NetworkError, "Cannot configure TLS CA file");
+            return;
         }
 
         hop->header_list = curl_slist_append(hop->header_list, "Accept: text/html,application/xhtml+xml,*/*;q=0.8");

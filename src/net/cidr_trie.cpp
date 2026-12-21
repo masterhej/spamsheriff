@@ -1,12 +1,11 @@
 #include "net/cidr_trie.h"
 
 #include "core/sanitize.h"
+#include "net/platform_socket.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cctype>
-#include <cstring>
 #include <string>
 #include <utility>
 
@@ -147,17 +146,13 @@ bool CidrTrie::parseIp(std::string_view ip, std::vector<uint8_t>& out_bytes, std
         return false;
     }
 
-    in_addr addr4{};
-    if (::inet_pton(AF_INET, text.c_str(), &addr4) == 1) {
-        out_bytes.resize(4U);
-        std::memcpy(out_bytes.data(), &addr4, 4U);
+    std::array<uint8_t, 16> bytes{};
+    if (parseIpv4Address(text, bytes.data())) {
+        out_bytes.assign(bytes.begin(), bytes.begin() + 4);
         return true;
     }
-
-    in6_addr addr6{};
-    if (::inet_pton(AF_INET6, text.c_str(), &addr6) == 1) {
-        out_bytes.resize(16U);
-        std::memcpy(out_bytes.data(), &addr6, 16U);
+    if (parseIpv6Address(text, bytes.data())) {
+        out_bytes.assign(bytes.begin(), bytes.end());
         return true;
     }
 
@@ -245,18 +240,11 @@ std::vector<uint8_t> CidrTrie::maskHostBits(const std::vector<uint8_t>& bytes, u
 }
 
 std::string CidrTrie::formatIp(const std::vector<uint8_t>& bytes) {
-    char buf[INET6_ADDRSTRLEN] = {};
     if (bytes.size() == 4U) {
-        if (::inet_ntop(AF_INET, bytes.data(), buf, sizeof(buf)) == nullptr) {
-            return {};
-        }
-        return buf;
+        return formatIpv4Address(bytes.data());
     }
     if (bytes.size() == 16U) {
-        if (::inet_ntop(AF_INET6, bytes.data(), buf, sizeof(buf)) == nullptr) {
-            return {};
-        }
-        return buf;
+        return formatIpv6Address(bytes.data());
     }
     return {};
 }

@@ -5,21 +5,26 @@
 #include "dispatch/smtp_pool.h"
 #include "dispatch/unroller.h"
 #include "mocks/loopback_servers.h"
+#include "net/platform_socket.h"
 #include "net/reactor.h"
 #include "store/db.h"
+#include "test_platform.h"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -46,7 +51,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamsheriff_dispatch_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_dispatch_test_" + tag + "_" + std::to_string(test::currentPid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -59,18 +64,223 @@ struct TempDir {
     }
 };
 
-uint16_t allocateClosedLoopbackPort() {
-    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    (void)::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    socklen_t len = sizeof(addr);
-    (void)::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
-    const uint16_t port = ntohs(addr.sin_port);
-    ::close(fd);
-    return port;
+#ifdef _WIN32
+void checkNonInheritable(net::NativeSocket fd) {
+    DWORD flags = 0;
+    CHECK(::GetHandleInformation(reinterpret_cast<HANDLE>(fd), &flags) != 0);
+    CHECK((flags & HANDLE_FLAG_INHERIT) == 0);
+}
+#endif
+
+void testPlatformSocket() {
+    std::cout << "[RUN] testPlatformSocket\n";
+    std::array<uint8_t, 4> v4{};
+    CHECK(net::parseIpv4Address("192.0.2.45", v4.data()));
+    CHECK(v4.front() == 192 && v4.back() == 45);
+    CHECK(net::formatIpv4Address(v4.data()) == "192.0.2.45");
+    CHECK(!net::parseIpv4Address("256.0.0.1", v4.data()));
+    CHECK(!net::parseIpv4Address(std::string_view("127.0.0.1\0x", 11), v4.data()));
+    CHECK(!net::parseIpv4Address("127.0.0.1", nullptr));
+    CHECK(net::formatIpv4Address(nullptr).empty());
+    std::array<uint8_t, 16> v6{};
+    CHECK(net::parseIpv6Address("2001:db8::42", v6.data()));
+    CHECK(v6.front() == 0x20 && v6.back() == 0x42);
+    std::array<uint8_t, 16> round_trip{};
+    CHECK(net::parseIpv6Address(net::formatIpv6Address(v6.data()), round_trip.data()));
+    CHECK(round_trip == v6);
+    CHECK(!net::parseIpv6Address("2001::db8::42", v6.data()));
+    CHECK(!net::parseIpv6Address(std::string(64, 'f'), v6.data()));
+    CHECK(net::formatIpv6Address(nullptr).empty());
+
+    std::string error;
+    CHECK(!net::isValidSocket(net::kInvalidSocket));
+    CHECK(!net::createSocketPair(nullptr, true, &error));
+    CHECK(!error.empty());
+    CHECK(!net::isValidSocket(net::connectNonBlockingTcp("example.invalid", 443, &error)));
+    CHECK(!net::attachSslToSocket(nullptr, net::kInvalidSocket, &error));
+    CHECK(!net::isSocketInterrupted(0));
+    CHECK(!net::isSocketInProgress(0));
+    CHECK(!net::isSocketWouldBlock(0));
+
+    net::NativeSocket pair[2]{};
+    if (!net::createSocketPair(pair, true, &error)) {
+        std::cerr << error << '\n';
+        CHECK(false);
+        return;
+    }
+    CHECK(net::isValidSocket(pair[0]) && net::isValidSocket(pair[1]));
+#ifdef _WIN32
+    checkNonInheritable(pair[0]);
+    checkNonInheritable(pair[1]);
+#endif
+    CHECK(net::socketPendingError(pair[0]) == 0);
+    char byte = 0;
+    int code = 0;
+    CHECK(net::recvSocketBytes(pair[1], &byte, 1, &code) == -1);
+    CHECK(net::isSocketWouldBlock(code));
+    CHECK(!net::socketErrorMessage(code).empty());
+    CHECK(net::setSocketNonBlocking(pair[1], false));
+    CHECK(net::setSocketNonBlocking(pair[1]));
+
+    // Destroying the SSL object must leave the underlying socket usable.
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    CHECK(ctx != nullptr);
+    if (ctx) {
+        SSL* ssl = SSL_new(ctx);
+        CHECK(!net::attachSslToSocket(ssl, net::kInvalidSocket, &error));
+        CHECK(net::attachSslToSocket(ssl, pair[0], &error));
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+    }
+
+    std::promise<char> received;
+    auto result = received.get_future();
+    net::NetReactor reactor;
+    const auto watch =
+        reactor.addWatch(pair[1], net::NetReactor::kEventRead, [&](net::NativeSocket fd, short events) {
+            char value = 0;
+            if ((events & net::NetReactor::kEventRead) && net::recvSocketBytes(fd, &value, 1) == 1) {
+                received.set_value(value);
+            }
+        });
+    CHECK(net::sendSocketBytes(pair[0], "x", 1, &code) == 1);
+    CHECK(code == 0);
+    CHECK(result.wait_for(2s) == std::future_status::ready && result.get() == 'x');
+    reactor.removeWatch(watch);
+    reactor.stop();
+    CHECK(reactor.watchCountForTest() == 0);
+    net::shutdownSocket(pair[0]);
+    net::closeSocket(pair[0]);
+    net::closeSocket(pair[0]);
+    net::closeSocket(pair[1]);
+    CHECK(pair[0] == net::kInvalidSocket && pair[1] == net::kInvalidSocket);
+    CHECK(net::sendSocketBytes(pair[0], "x", 1, &code) == -1);
+    CHECK(code != 0);
+
+    CHECK(net::createSocketPair(pair, false, &error));
+    if (net::isValidSocket(pair[0]) && net::isValidSocket(pair[1])) {
+        net::shutdownSocket(pair[0]);
+        net::closeSocket(pair[0]);
+        CHECK(net::recvSocketBytes(pair[1], &byte, 1, &code) == 0);
+        CHECK(code == 0);
+        net::closeSocket(pair[1]);
+    }
+}
+
+void testNonBlockingTcp() {
+    std::cout << "[RUN] testNonBlockingTcp\n";
+    std::string error;
+    auto socket = net::createNonBlockingTcpSocket(AF_INET, &error);
+    CHECK(net::isValidSocket(socket));
+#ifdef _WIN32
+    checkNonInheritable(socket);
+#endif
+    net::closeSocket(socket);
+    CHECK(net::socketPendingError(socket) != 0);
+
+    auto checkConnect = [](uint16_t port, bool expect_success) {
+        std::string detail;
+        auto client = net::connectNonBlockingTcp("127.0.0.1", port, &detail);
+        if (!net::isValidSocket(client)) {
+            // A refusal may also be reported synchronously by connect().
+            CHECK(!expect_success && !detail.empty());
+            return;
+        }
+        std::promise<short> completion;
+        auto ready = completion.get_future();
+        net::NetReactor reactor;
+        (void)reactor.addWatch(client, net::NetReactor::kEventWrite, [&](net::NativeSocket, short events) {
+            reactor.stop();
+            completion.set_value(events);
+        });
+        CHECK(
+            ready.wait_for(5s) == std::future_status::ready && (ready.get() & net::NetReactor::kEventWrite) != 0);
+        reactor.stop();
+        CHECK((net::socketPendingError(client) == 0) == expect_success);
+        net::closeSocket(client);
+    };
+    test::LoopbackHttpServer server;
+    checkConnect(server.port(), true);
+    checkConnect(test::allocateClosedLoopbackPort(), false);
+}
+
+void testReactorRestartAndCancellation() {
+    std::promise<void> stopped;
+    auto done = stopped.get_future();
+    std::atomic<bool> cancelled_fired{false};
+    net::NetReactor::TimerId pending = 0;
+    net::NetReactor reactor;
+    reactor.post([&]() {
+        const auto timer = reactor.callAfter(0ms, [&]() { cancelled_fired = true; });
+        reactor.cancelTimer(timer);
+        reactor.post([&]() { reactor.cancelTimer(pending); });
+        pending = reactor.callAfter(0ms, [&]() { cancelled_fired = true; });
+        (void)reactor.callAfter(5ms, [&]() {
+            reactor.stop();
+            stopped.set_value();
+        });
+    });
+    CHECK(done.wait_for(2s) == std::future_status::ready);
+    reactor.stop();
+    CHECK(!cancelled_fired.load());
+    CHECK(reactor.timerCountForTest() == 0);
+    const auto writes = reactor.wakeupWriteCountForTest();
+    CHECK(reactor.start());
+    std::promise<void> restarted;
+    auto ready = restarted.get_future();
+    reactor.post([&]() { restarted.set_value(); });
+    CHECK(ready.wait_for(2s) == std::future_status::ready);
+    CHECK(reactor.wakeupWriteCountForTest() > writes);
+    reactor.stop();
+}
+
+void testTlsTrustSources() {
+    std::cout << "[RUN] testTlsTrustSources\n";
+    TempDir temp("trust");
+    const auto bundle = temp.path / "cacert.pem";
+    const auto default_file = temp.path / "default.pem";
+    const auto cert = test::generateSelfSignedCert("localhost", "DNS:localhost");
+    const auto default_cert = test::generateSelfSignedCert("default.test", "DNS:default.test", 2);
+    CHECK(std::ofstream(bundle, std::ios::binary) << cert.cert_pem);
+    CHECK(std::ofstream(default_file, std::ios::binary) << default_cert.cert_pem);
+    test::ScopedEnvVar data_dir("SPAMSHERIFF_DATA_DIR", core::pathToUtf8(temp.path));
+    test::ScopedEnvVar cert_file("SSL_CERT_FILE", core::pathToUtf8(default_file));
+    std::string error;
+    CHECK(!net::configureOpenSslTrust(nullptr, {}, {}, true, &error));
+    auto verify = [](SSL_CTX* ctx, const std::string& pem) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+            BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())),
+            BIO_free);
+        std::unique_ptr<X509, decltype(&X509_free)> leaf(
+            bio ? PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr) : nullptr,
+            X509_free);
+        std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> chain(
+            X509_STORE_CTX_new(),
+            X509_STORE_CTX_free);
+        return leaf && chain &&
+               X509_STORE_CTX_init(chain.get(), SSL_CTX_get_cert_store(ctx), leaf.get(), nullptr) == 1 &&
+               X509_STORE_CTX_verify(chain.get()) == 1;
+    };
+    auto configure = [&](std::string_view file, std::string_view pem, bool defaults) {
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        if (!net::configureOpenSslTrust(ctx.get(), file, pem, defaults, &error)) {
+            return false;
+        }
+        CHECK(verify(ctx.get(), cert.cert_pem));
+        // Bundled and default roots merge. Explicit overrides isolate the store.
+        CHECK(verify(ctx.get(), default_cert.cert_pem) == (defaults && file.empty() && pem.empty()));
+        return true;
+    };
+    const auto path = core::pathToUtf8(bundle);
+    CHECK(configure({}, {}, true));
+    CHECK(!configure({}, {}, false));
+    CHECK(configure(path, {}, false));
+    CHECK(configure(path, {}, true));
+    CHECK(!configure(path + ".missing", {}, true));
+    CHECK(!configure(path + '\0' + "suffix", {}, true));
+    CHECK(!configure(path, "invalid PEM", true));
+    CHECK(configure(path + ".missing", cert.cert_pem, false));
+    CHECK(configure({}, cert.cert_pem, true));
 }
 
 std::vector<core::UserIdentityRecord> sampleIdentities() {
@@ -470,7 +680,7 @@ void testCooldownAndWebformExporter() {
         CHECK(after72.action == dispatch::CooldownCoalescer::Action::SendIndividual);
     }
 
-    // WebformDossierExporter curated https:// allowlist + posix_spawn argv check.
+    // WebformDossierExporter curated https:// allowlist + platform launcher arguments.
     const auto curated = dispatch::WebformDossierExporter::loadCuratedPortalUrls();
     CHECK(!curated.empty());
     CHECK(dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl("https://abuse.cloudflare.com/", curated));
@@ -490,9 +700,15 @@ void testCooldownAndWebformExporter() {
             return 0;
         });
     CHECK(launched);
-    CHECK(captured_argv.size() == 2U);
-    CHECK(captured_argv[0] == "xdg-open");
-    CHECK(captured_argv[1] == "https://abuse.cloudflare.com/");
+#ifdef _WIN32
+    constexpr auto launcher = "ShellExecuteExW";
+#elif defined(__APPLE__)
+    constexpr auto launcher = "open";
+#else
+    constexpr auto launcher = "xdg-open";
+#endif
+    const std::vector<std::string> expected_argv{launcher, "https://abuse.cloudflare.com/"};
+    CHECK(captured_argv == expected_argv);
 
     const bool rejected = dispatch::WebformDossierExporter::openCuratedPortal(
         "https://uncurated.evil.example/form", curated, &err);
@@ -625,6 +841,8 @@ void testSmtpPoolLoopback() {
                 CHECK(!res.reused_connection);
                 CHECK(res.discarded_pre_tls_bytes > 0U);
                 CHECK(res.redacted_transcript.find("AUTH PLAIN [REDACTED]") != std::string::npos);
+                // Leave TLS idle beyond the mock's 250 ms receive timeout before RSET.
+                std::this_thread::sleep_for(350ms);
             } else {
                 CHECK(res.reused_connection);
             }
@@ -1056,10 +1274,10 @@ void testSmtpPoolLoopback() {
 
         // 3. Closed port fails cleanly without pausing profile.
         core::ProfileRecord closed_prof = prof;
-        closed_prof.port = allocateClosedLoopbackPort();
+        closed_prof.port = test::allocateClosedLoopbackPort();
         const auto closed_res = verifySync(closed_prof, scfg.expected_password);
         CHECK(closed_res.final_state == core::DecisionState::Deferred);
-        CHECK(!closed_res.error_detail.empty());
+        CHECK(closed_res.error_detail.find("TCP connect failed") != std::string::npos);
         CHECK(!pool.isProfilePaused(prof.id));
 
         pool.closeAll();
@@ -1379,7 +1597,7 @@ void testRedirectUnrollerLoopback() {
 
     // 6D: Fail-closed socks5h:// proxy (never falls back to direct!).
     {
-        const uint16_t closed_proxy_port = allocateClosedLoopbackPort();
+        const uint16_t closed_proxy_port = test::allocateClosedLoopbackPort();
         dispatch::RedirectUnrollerOptions opts;
         opts.allow_loopback_for_test = true;
         opts.proxy_url = "socks5h://127.0.0.1:" + std::to_string(closed_proxy_port);
@@ -1407,6 +1625,10 @@ void testRedirectUnrollerLoopback() {
 int main() {
     core::initProcessRuntime();
 
+    testPlatformSocket();
+    testNonBlockingTcp();
+    testReactorRestartAndCancellation();
+    testTlsTrustSources();
     testArfBuilderAndWireHardening();
     testDualModePrivacyMunger();
     testCooldownAndWebformExporter();

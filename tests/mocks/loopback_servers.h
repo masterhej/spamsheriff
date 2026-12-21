@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.h"
+#include "net/platform_socket.h"
 
 #include <atomic>
 #include <cstddef>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace spamsheriff::test {
+
+[[nodiscard]] uint16_t allocateClosedLoopbackPort();
 
 struct GeneratedTestCert {
     std::string cert_pem;
@@ -78,10 +81,10 @@ public:
 
 private:
     void acceptLoop();
-    void handleClient(int client_fd);
+    void handleClient(net::NativeSocket client_fd);
 
     LoopbackSmtpConfig cfg_;
-    int listen_fd_ = -1;
+    net::NativeSocket listen_fd_ = net::kInvalidSocket;
     uint16_t port_ = 0;
     void* ssl_ctx_ = nullptr; // SSL_CTX*
     std::atomic<bool> stopping_{false};
@@ -139,10 +142,10 @@ public:
 
 private:
     void acceptLoop();
-    void handleClient(int client_fd);
+    void handleClient(net::NativeSocket client_fd);
 
     LoopbackImapConfig cfg_;
-    int listen_fd_ = -1;
+    net::NativeSocket listen_fd_ = net::kInvalidSocket;
     uint16_t port_ = 0;
     void* ssl_ctx_ = nullptr; // SSL_CTX*
     std::atomic<bool> stopping_{false};
@@ -186,9 +189,9 @@ public:
 
 private:
     void acceptLoop();
-    void handleClient(int client_fd);
+    void handleClient(net::NativeSocket client_fd);
 
-    int listen_fd_ = -1;
+    net::NativeSocket listen_fd_ = net::kInvalidSocket;
     uint16_t port_ = 0;
     std::atomic<bool> stopping_{false};
     std::thread accept_thread_;

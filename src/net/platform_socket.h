@@ -2,7 +2,11 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#else
+#include <sys/socket.h>
 #endif
+
+#include <openssl/types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -22,13 +26,19 @@ inline constexpr NativeSocket kInvalidSocket = -1;
 [[nodiscard]] bool isValidSocket(NativeSocket s) noexcept;
 void closeSocket(NativeSocket& s) noexcept;
 void shutdownSocket(NativeSocket s) noexcept;
-[[nodiscard]] bool setSocketNonBlocking(NativeSocket s) noexcept;
+[[nodiscard]] bool setSocketNonBlocking(NativeSocket s, bool enabled = true) noexcept;
+[[nodiscard]] bool setSocketCloseOnExec(NativeSocket s) noexcept;
 void setSocketNoSigPipe(NativeSocket s) noexcept;
 [[nodiscard]] int lastSocketError() noexcept;
 [[nodiscard]] bool isSocketWouldBlock(int err) noexcept;
 [[nodiscard]] bool isSocketInProgress(int err) noexcept;
 [[nodiscard]] bool isSocketInterrupted(int err) noexcept;
 [[nodiscard]] std::string socketErrorMessage(int err);
+
+[[nodiscard]] NativeSocket createNonBlockingTcpSocket(int family, std::string* error = nullptr);
+// Numeric addresses only. Watch for write readiness, then check SO_ERROR.
+[[nodiscard]] NativeSocket connectNonBlockingTcp(std::string_view ip, uint16_t port, std::string* error = nullptr);
+[[nodiscard]] int socketPendingError(NativeSocket s) noexcept;
 
 [[nodiscard]] bool parseIpv4Address(std::string_view ip, uint8_t out[4]) noexcept;
 [[nodiscard]] bool parseIpv6Address(std::string_view ip, uint8_t out[16]) noexcept;
@@ -37,6 +47,13 @@ void setSocketNoSigPipe(NativeSocket s) noexcept;
 
 // The SSL object owns the BIO. The caller retains ownership of the socket.
 [[nodiscard]] bool attachSslToSocket(void* ssl_ptr, NativeSocket s, std::string* error = nullptr);
+// An explicit PEM or UTF-8 CA file takes precedence over all default trust sources.
+[[nodiscard]] bool configureOpenSslTrust(
+    SSL_CTX* ctx,
+    std::string_view ca_file,
+    std::string_view ca_pem,
+    bool use_defaults,
+    std::string* error = nullptr);
 [[nodiscard]] bool createSocketPair(NativeSocket out[2], bool nonblocking,
                                     std::string* error = nullptr);
 
