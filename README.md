@@ -4,11 +4,11 @@
 
 # SpamSheriff
 
-**Stop spam at the source.** A native cross-platform C++20 desktop app and command-line tool that traces raw spam emails back to the real sending server and reports them directly to the network operators responsible.
+**Stop spam at the source.** A native C++20 desktop app and command-line tool for **Windows, Linux, and macOS** that traces raw spam emails back to the real sending server and reports them directly to the network operators responsible.
 
 [![Release](https://img.shields.io/github/v/release/masterhej/spamsheriff?style=for-the-badge&logo=github&label=Release&color=f59e0b&labelColor=0f172a)](https://github.com/masterhej/spamsheriff/releases/latest)
 [![Website](https://img.shields.io/badge/Website-cyberfracture.com-22d3ee?style=for-the-badge&labelColor=0f172a)](https://cyberfracture.com/software/spamsheriff)
-[![Cross-Platform](https://img.shields.io/badge/App-Desktop_%26_CLI-38bdf8?style=for-the-badge&labelColor=0f172a)](#getting-started)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows_%7C_Linux_%7C_macOS-38bdf8?style=for-the-badge&labelColor=0f172a)](#build-and-test)
 [![C++20](https://img.shields.io/badge/Native-C%2B%2B20_%2B_Nuski-10b981?style=for-the-badge&logo=cplusplus&logoColor=white&labelColor=0f172a)](#build-and-test)
 [![Whodis](https://img.shields.io/badge/Lookups-Whodis_RDAP_%26_WHOIS-38bdf8?style=for-the-badge&labelColor=0f172a)](#what-spamsheriff-does)
 [![ARF RFC 5965](https://img.shields.io/badge/Reports-RFC_5965_ARF-f59e0b?style=for-the-badge&labelColor=0f172a)](#what-spamsheriff-does)
@@ -68,7 +68,7 @@ See SpamSheriff in action — pasting a raw spam email, automatically finding th
 
 ## Desktop Screenshots
 
-Native cross-platform desktop interface built with C++20 and [Nuski](https://github.com/cyberfracture/nuski), supporting **Midnight** (dark) and **Daylight** (light) themes.
+Native desktop interface built with C++20 and [Nuski](https://github.com/cyberfracture/nuski) for Windows, Linux, and macOS, supporting **Midnight** (dark) and **Daylight** (light) themes.
 
 <table>
   <tr>
@@ -146,7 +146,7 @@ Native cross-platform desktop interface built with C++20 and [Nuski](https://git
 | **Privacy Redaction** | Choose **DKIM-Safe** (preserves cryptographically signed headers so operators can verify proof) or **Strict Privacy** (redacts your configured identities more aggressively even where signatures cover them). |
 | **RFC 5965 ARF & Portals** | Dispatches compliant `multipart/report` (`feedback-report`) messages over TLS 1.2/1.3 SMTP with connection pooling, rate limits, and one-click resume after quota pauses — or uses **Copy Dossier** + **Open Portal** for web-only desks. |
 | **Campaign Grouping** | Automatically clusters related spam waves together so you can inspect and report an entire run at once. |
-| **100% Local & Private** | Native C++20 desktop app + headless CLI (`spamsheriff-cli`), local SQLite state and cache, immutable compressed message blobs, and an encrypted local credential vault — zero cloud backend or telemetry. |
+| **100% Local & Private** | Native C++20 desktop app + headless CLI (`spamsheriff-cli`) for Windows, Linux, and macOS with local SQLite state and cache, immutable compressed message blobs, and an encrypted local credential vault — zero cloud backend or telemetry. |
 
 ---
 
@@ -197,7 +197,7 @@ You can pass a single `.eml`, an `.mbox`, or a directory to `--analyze`. A dry r
 
 ## Build and Test
 
-SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski](https://github.com/cyberfracture/nuski) UI framework. The commands below show a Linux build and test flow; other operating systems can build from source with the same CMake presets and libraries.
+SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski](https://github.com/cyberfracture/nuski) UI framework, targeting Windows, Linux, and macOS. The commands below show a Linux build and test flow; Windows and macOS can build from source with the same CMake presets and libraries.
 
 ### Prerequisites
 
