@@ -94,6 +94,11 @@ if(NOT TARGET c-ares::cares AND NOT TARGET c-ares::cares_static)
     set(CARES_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(CARES_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(CARES_INSTALL OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+      # macOS 27+ SDK declares pipe2() guarded to macOS 27.0, which breaks
+      # c-ares's -Werror=partial-availability when targeting macOS 14.0.
+      set(HAVE_PIPE2 OFF CACHE BOOL "" FORCE)
+    endif()
     FetchContent_Declare(cares
       GIT_REPOSITORY https://github.com/c-ares/c-ares.git
       GIT_TAG v1.34.5
