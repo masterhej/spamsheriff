@@ -5,7 +5,7 @@
       "name": "Twilio SendGrid",
       "role": "esp",
       "abuse_email": "abuse@sendgrid.com",
-      "domains": ["sendgrid.com", "sendgrid.net"],
+      "domains": ["sendgrid.com", "sendgrid.net", "sendgrid.me", "sendgrid.info"],
       "asns": [11377],
       "webform_url": "https://sendgrid.com/report-spam/",
       "prefers_arf": true
@@ -14,7 +14,7 @@
       "name": "Amazon Web Services",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@amazonaws.com",
-      "domains": ["amazonaws.com", "amazonses.com", "aws.amazon.com", "cloudfront.net"],
+      "domains": ["amazonaws.com", "aws.amazon.com", "cloudfront.net"],
       "asns": [16509, 14618],
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
       "prefers_arf": true
@@ -23,7 +23,7 @@
       "name": "Google LLC",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@google.com",
-      "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "c.gle", "g.co", "goo.gl", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com"],
+      "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "c.gle", "g.co", "goo.gl", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com", "gappssmtp.com"],
       "asns": [15169, 396982],
       "webform_url": "https://support.google.com/mail/contact/abuse",
       "prefers_arf": true
@@ -31,8 +31,8 @@
     {
       "name": "Microsoft Corporation",
       "role": "isp_esp_saas",
-      "abuse_email": "abuse@messaging.microsoft.com",
-      "domains": ["microsoft.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net"],
+      "abuse_email": "abuse@microsoft.com",
+      "domains": ["microsoft.com", "onmicrosoft.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net", "protection.outlook.com"],
       "asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "prefers_arf": true
@@ -51,7 +51,7 @@
       "role": "esp",
       "abuse_email": "abuse@mailgun.com",
       "domains": ["mailgun.com", "mailgun.org", "mailgun.net"],
-      "asns": [19994],
+      "asns": [],
       "webform_url": "https://www.mailgun.com/report-spam/",
       "prefers_arf": true
     },
@@ -59,7 +59,7 @@
       "name": "Mailchimp",
       "role": "esp",
       "abuse_email": "abuse@mailchimp.com",
-      "domains": ["mailchimp.com", "mcsv.net", "mandrillapp.com"],
+      "domains": ["mailchimp.com", "mcsv.net", "mandrillapp.com", "rsgsv.net", "mcdlv.net"],
       "asns": [14782],
       "webform_url": "https://mailchimp.com/contact/abuse/",
       "prefers_arf": true
@@ -74,6 +74,15 @@
       "prefers_arf": true
     },
     {
+      "name": "Alibaba Cloud / HiChina Registrar",
+      "role": "registrar",
+      "abuse_email": "domainabuse@service.aliyun.com",
+      "domains": ["service.aliyun.com", "hichina.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
       "name": "Alibaba Cloud / DirectMail",
       "role": "isp_esp",
       "abuse_email": "abuse@alibaba-inc.com",
@@ -85,8 +94,8 @@
     {
       "name": "Adobe Marketo",
       "role": "esp",
-      "abuse_email": "mktabuse@adobe.com",
-      "domains": ["adobe.com", "mktdns.com", "mktoweb.com", "cloudplatformonline.com"],
+      "abuse_email": "abuse@marketo.com",
+      "domains": ["marketo.com", "mktdns.com", "mktomail.com", "mktoweb.com", "adobe.com"],
       "asns": [],
       "webform_url": "https://www.adobe.com/trust/compliance.html",
       "prefers_arf": true
@@ -232,7 +241,7 @@
       "abuse_email": "abuse@typeform.com",
       "domains": ["typeform.com"],
       "asns": [],
-      "webform_url": "https://www.typeform.com/help/a/report-abuse-360029577951/",
+      "webform_url": "https://help.typeform.com/hc/en-us/articles/360034113252-Report-Abuse",
       "prefers_arf": true
     },
     {
@@ -277,7 +286,7 @@
       "abuse_email": "abuse@gitlab.com",
       "domains": ["gitlab.com", "gitlab.io"],
       "asns": [],
-      "webform_url": "https://about.gitlab.com/support/general-policies/",
+      "webform_url": "https://support.gitlab.com/hc/en-us/articles/25995217034780-How-to-Report-Abuse-on-GitLab-com",
       "prefers_arf": true
     },
     {
@@ -304,16 +313,16 @@
       "abuse_email": "abuse@makenotion.com",
       "domains": ["makenotion.com", "notion.so", "notion.site"],
       "asns": [],
-      "webform_url": "https://www.notion.so/help",
+      "webform_url": "https://www.notion.com/help/report-inappropriate-content",
       "prefers_arf": true
     },
     {
       "name": "Calendly",
       "role": "saas",
-      "abuse_email": "abuse@calendly.com",
+      "abuse_email": "trust@calendly.com",
       "domains": ["calendly.com"],
       "asns": [],
-      "webform_url": "https://help.calendly.com/",
+      "webform_url": "https://calendly.com/help/report-abuse-to-calendly",
       "prefers_arf": true
     },
     {
@@ -331,7 +340,7 @@
       "abuse_email": "abuse@airtable.com",
       "domains": ["airtable.com"],
       "asns": [],
-      "webform_url": "https://www.airtable.com/company/trust",
+      "webform_url": "https://support.airtable.com/docs/reporting-abuse",
       "prefers_arf": true
     },
     {
@@ -376,7 +385,7 @@
       "abuse_email": "abuse@linktr.ee",
       "domains": ["linktr.ee"],
       "asns": [],
-      "webform_url": "https://linktr.ee/s/about/trust-center/",
+      "webform_url": "https://linktr.ee/trust/report",
       "prefers_arf": true
     },
     {
@@ -432,6 +441,987 @@
       "asns": [],
       "webform_url": "https://www.fastmail.com/",
       "prefers_arf": true
+    },
+    {
+      "name": "Microsoft Outlook Consumer",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@outlook.com",
+      "domains": ["outlook.com", "hotmail.com", "live.com", "msn.com"],
+      "asns": [],
+      "webform_url": "https://msrc.microsoft.com/report/abuse",
+      "prefers_arf": false
+    },
+    {
+      "name": "Amazon SES",
+      "role": "esp",
+      "abuse_email": "email-abuse@amazon.com",
+      "domains": ["amazonses.com"],
+      "asns": [],
+      "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
+      "prefers_arf": false
+    },
+    {
+      "name": "Postmark",
+      "role": "esp",
+      "abuse_email": "abuse@postmarkapp.com",
+      "domains": ["postmarkapp.com", "mtasv.net"],
+      "asns": [],
+      "webform_url": "https://postmarkapp.com/contact",
+      "prefers_arf": false
+    },
+    {
+      "name": "Brevo (Sendinblue)",
+      "role": "esp",
+      "abuse_email": "abuse@brevo.com",
+      "domains": ["brevo.com", "sendinblue.com", "mailin.fr"],
+      "asns": [],
+      "webform_url": "https://www.brevo.com/abuse/",
+      "prefers_arf": false
+    },
+    {
+      "name": "Klaviyo",
+      "role": "esp",
+      "abuse_email": "abuse@klaviyo.com",
+      "domains": ["klaviyo.com", "klaviyomail.com"],
+      "asns": [],
+      "webform_url": "https://www.klaviyo.com/legal/abuse",
+      "prefers_arf": false
+    },
+    {
+      "name": "HubSpot",
+      "role": "esp",
+      "abuse_email": "abuse@hubspot.com",
+      "domains": ["hubspot.com", "hubspotemail.net", "hs-send.com"],
+      "asns": [],
+      "webform_url": "https://www.hubspot.com/abuse-complaints",
+      "prefers_arf": false
+    },
+    {
+      "name": "Constant Contact",
+      "role": "esp",
+      "abuse_email": "abuse@constantcontact.com",
+      "domains": ["constantcontact.com", "ccsend.com"],
+      "asns": [],
+      "webform_url": "https://www.constantcontact.com/legal/anti-spam",
+      "prefers_arf": false
+    },
+    {
+      "name": "Mailjet",
+      "role": "esp",
+      "abuse_email": "abuse@mailjet.com",
+      "domains": ["mailjet.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "MailerLite",
+      "role": "esp",
+      "abuse_email": "abuse@mailerlite.com",
+      "domains": ["mailerlite.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "ActiveCampaign",
+      "role": "esp",
+      "abuse_email": "abuse@activecampaign.com",
+      "domains": ["activecampaign.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "AWeber",
+      "role": "esp",
+      "abuse_email": "abuse@aweber.com",
+      "domains": ["aweber.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "GetResponse",
+      "role": "esp",
+      "abuse_email": "abuse@getresponse.com",
+      "domains": ["getresponse.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Customer.io",
+      "role": "esp",
+      "abuse_email": "badactor@customer.io",
+      "domains": ["customer.io"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Iterable",
+      "role": "esp",
+      "abuse_email": "abuse@iterable.com",
+      "domains": ["iterable.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Salesforce Marketing Cloud",
+      "role": "esp",
+      "abuse_email": "abuse@salesforce.com",
+      "domains": ["exacttarget.com", "exacttarget.net", "marketingcloud.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "MailChannels",
+      "role": "esp",
+      "abuse_email": "abuse@mailchannels.com",
+      "domains": ["mailchannels.com", "mailchannels.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "MailerSend",
+      "role": "esp",
+      "abuse_email": "abuse@mailersend.com",
+      "domains": ["mailersend.com", "mailersend.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Linode",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@linode.com",
+      "domains": ["linode.com"],
+      "asns": [63949],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Vultr / Constant",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@constant.com",
+      "domains": ["vultr.com", "constant.com"],
+      "asns": [20473],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Oracle Cloud",
+      "role": "isp_hosting",
+      "abuse_email": "network-contact_ww_grp@oracle.com",
+      "domains": ["oraclecloud.com", "oracle.com"],
+      "asns": [31898],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "IBM Cloud / SoftLayer",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@softlayer.com",
+      "domains": ["softlayer.com"],
+      "asns": [36351],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Scaleway / Online",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@proxad.net",
+      "domains": ["scaleway.com", "online.net"],
+      "asns": [12876],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Contabo",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@contabo.de",
+      "domains": ["contabo.com", "contabo.de"],
+      "asns": [51167],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "IONOS",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@ionos.com",
+      "domains": ["ionos.com"],
+      "asns": [8560],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Hostinger",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@hostinger.com",
+      "domains": ["hostinger.com"],
+      "asns": [47583],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "DreamHost",
+      "role": "isp_hosting",
+      "abuse_email": "domain-abuse@dreamhost.com",
+      "domains": ["dreamhost.com"],
+      "asns": [26347],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Liquid Web",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@liquidweb.com",
+      "domains": ["liquidweb.com"],
+      "asns": [32244],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Leaseweb",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@nl.leaseweb.com",
+      "domains": ["leaseweb.com"],
+      "asns": [60781],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "ColoCrossing",
+      "role": "isp_hosting",
+      "abuse_email": "net-abuse-global@hostpapa.com",
+      "domains": ["colocrossing.com"],
+      "asns": [36352],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Hostwinds",
+      "role": "isp_hosting",
+      "abuse_email": "net-abuse-global@hostpapa.com",
+      "domains": ["hostwinds.com"],
+      "asns": [54290],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Psychz",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@psychz.net",
+      "domains": ["psychz.net"],
+      "asns": [40676],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "M247",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@m247.ro",
+      "domains": ["m247.ro", "m247.com"],
+      "asns": [9009],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Clouvider",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@clouvider.net",
+      "domains": ["clouvider.net"],
+      "asns": [62240],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "UpCloud",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@upcloud.com",
+      "domains": ["upcloud.com"],
+      "asns": [202053],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Rackspace",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@rackspace.com",
+      "domains": ["rackspace.com"],
+      "asns": [19994],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Sharktech",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@sharktech.net",
+      "domains": ["sharktech.net"],
+      "asns": [46844],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Voxility",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@voxility.com",
+      "domains": ["voxility.com"],
+      "asns": [3223],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Cherry Servers",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@cherryservers.com",
+      "domains": ["cherryservers.com"],
+      "asns": [16125],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "ServerMania",
+      "role": "isp_hosting",
+      "abuse_email": "abuse-system@servermania.com",
+      "domains": ["servermania.com"],
+      "asns": [55286],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Timeweb",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@timeweb.ru",
+      "domains": ["timeweb.ru"],
+      "asns": [9123],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Selectel",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@selectel.ru",
+      "domains": ["selectel.ru"],
+      "asns": [49505],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "REG.RU",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@reg.ru",
+      "domains": ["reg.ru"],
+      "asns": [197695],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Beget",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@beget.ru",
+      "domains": ["beget.ru"],
+      "asns": [198610],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "FirstVDS",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@aoiot.ru",
+      "domains": ["firstvds.ru", "aoiot.ru"],
+      "asns": [29182],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Tencent Cloud",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@tencent.com",
+      "domains": ["tencentcloud.com", "tencent.com"],
+      "asns": [45090],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Huawei Cloud",
+      "role": "isp_hosting",
+      "abuse_email": "hwssecurity@huaweicloud.com",
+      "domains": ["huaweicloud.com"],
+      "asns": [136907],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Tier.Net",
+      "role": "isp_hosting",
+      "abuse_email": "abuse-team@tier.net",
+      "domains": ["tier.net"],
+      "asns": [397423],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "InterServer",
+      "role": "isp_hosting",
+      "abuse_email": "abusencc@interserver.net",
+      "domains": ["interserver.net"],
+      "asns": [19318],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "WorldStream",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@worldstream.nl",
+      "domains": ["worldstream.nl"],
+      "asns": [49981],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "DataCamp / CDN77",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@datacamp.co.uk",
+      "domains": ["datacamp.co.uk", "cdn77.com"],
+      "asns": [60068],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Bluehost / Newfold",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@bluehost.com",
+      "domains": ["bluehost.com"],
+      "asns": [46606],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Kamatera",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@cloudwm.com",
+      "domains": ["kamatera.com", "cloudwm.com"],
+      "asns": [36007],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "VDSina",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@vdsina.ru",
+      "domains": ["vdsina.ru"],
+      "asns": [207651],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "WP Engine",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@wpengine.com",
+      "domains": ["wpengine.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Tucows",
+      "role": "registrar",
+      "abuse_email": "domainabuse@tucows.com",
+      "domains": ["tucows.com", "opensrs.com", "opensrs.net", "hover.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Enom",
+      "role": "registrar",
+      "abuse_email": "abuse@enom.com",
+      "domains": ["enom.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Network Solutions",
+      "role": "registrar",
+      "abuse_email": "domain.operations@web.com",
+      "domains": ["networksolutions.com", "web.com", "register.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Gandi",
+      "role": "registrar",
+      "abuse_email": "abuse@support.gandi.net",
+      "domains": ["gandi.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "GMO / Onamae",
+      "role": "registrar",
+      "abuse_email": "abuse@internet.gmo",
+      "domains": ["internet.gmo", "onamae.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Key-Systems",
+      "role": "registrar",
+      "abuse_email": "abuse@key-systems.net",
+      "domains": ["key-systems.net", "rrpproxy.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "1API",
+      "role": "registrar",
+      "abuse_email": "abuse@1api.net",
+      "domains": ["1api.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Realtime Register",
+      "role": "registrar",
+      "abuse_email": "rtr-security-threats@realtimeregister.com",
+      "domains": ["realtimeregister.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Openprovider",
+      "role": "registrar",
+      "abuse_email": "abuse@registrar.eu",
+      "domains": ["openprovider.com", "registrar.eu"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Sav.com",
+      "role": "registrar",
+      "abuse_email": "abuse-contact@sav.com",
+      "domains": ["sav.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Cosmotown",
+      "role": "registrar",
+      "abuse_email": "abuse@cosmotown.com",
+      "domains": ["cosmotown.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Epik",
+      "role": "registrar",
+      "abuse_email": "abuse@epik.com",
+      "domains": ["epik.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Name.com",
+      "role": "registrar",
+      "abuse_email": "abuse@name.com",
+      "domains": ["name.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "PublicDomainRegistry",
+      "role": "registrar",
+      "abuse_email": "abuse-contact@publicdomainregistry.com",
+      "domains": ["publicdomainregistry.com", "resellerclub.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "DirectNIC",
+      "role": "registrar",
+      "abuse_email": "abuse@directnic.com",
+      "domains": ["directnic.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "MarkMonitor",
+      "role": "registrar",
+      "abuse_email": "abusecomplaints@markmonitor.com",
+      "domains": ["markmonitor.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "CSC Corporate Domains",
+      "role": "registrar",
+      "abuse_email": "domainabuse@cscglobal.com",
+      "domains": ["cscglobal.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "SafeNames",
+      "role": "registrar",
+      "abuse_email": "abuse@safenames.net",
+      "domains": ["safenames.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "NiceNIC",
+      "role": "registrar",
+      "abuse_email": "abuse@nicenic.net",
+      "domains": ["nicenic.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Instra",
+      "role": "registrar",
+      "abuse_email": "abuse@instra.com",
+      "domains": ["instra.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "EuroDNS",
+      "role": "registrar",
+      "abuse_email": "legalservices@eurodns.com",
+      "domains": ["eurodns.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Internet.bs",
+      "role": "registrar",
+      "abuse_email": "abuse@internet.bs",
+      "domains": ["internet.bs"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Joker.com",
+      "role": "registrar",
+      "abuse_email": "abuse@joker.com",
+      "domains": ["joker.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Netim",
+      "role": "registrar",
+      "abuse_email": "abuse@netim.net",
+      "domains": ["netim.net"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Dreamscape Networks",
+      "role": "registrar",
+      "abuse_email": "abuse@dreamscapenetworks.com",
+      "domains": ["dreamscapenetworks.com", "crazydomains.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "123-Reg",
+      "role": "registrar",
+      "abuse_email": "abuse@webfusion.com",
+      "domains": ["123-reg.co.uk", "webfusion.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "NameBright",
+      "role": "registrar",
+      "abuse_email": "support@namebright.com",
+      "domains": ["namebright.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "101domain",
+      "role": "registrar",
+      "abuse_email": "abuse@101domain.com",
+      "domains": ["101domain.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Blacknight",
+      "role": "registrar",
+      "abuse_email": "abuse@blacknight.com",
+      "domains": ["blacknight.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "World4You",
+      "role": "registrar",
+      "abuse_email": "abuse@world4you.com",
+      "domains": ["world4you.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "XinNet",
+      "role": "registrar",
+      "abuse_email": "supervision@xinnet.com",
+      "domains": ["xinnet.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Fastly",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@fastly.com",
+      "domains": ["fastly.com", "fastly.net"],
+      "asns": [54113],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Akamai",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@akamai.com",
+      "domains": ["akamai.com", "akamai.net", "akamaiedge.net"],
+      "asns": [20940, 16625],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Imperva / Incapsula",
+      "role": "cdn_dns",
+      "abuse_email": "ww.dis.abuse@thalesgroup.com",
+      "domains": ["imperva.com", "incapsula.com"],
+      "asns": [19551],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Sucuri",
+      "role": "cdn_dns",
+      "abuse_email": "soc@sucuri.net",
+      "domains": ["sucuri.net"],
+      "asns": [30148],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Gcore",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@gcore.lu",
+      "domains": ["gcore.com", "gcore.lu"],
+      "asns": [199524],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "DDoS-Guard",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@ddos-guard.net",
+      "domains": ["ddos-guard.net"],
+      "asns": [57724],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Hurricane Electric",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@he.net",
+      "domains": ["he.net"],
+      "asns": [6939],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Bunny.net",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@bunny.net",
+      "domains": ["bunny.net", "b-cdn.net"],
+      "asns": [],
+      "webform_url": "https://bunny.net/abuse/",
+      "prefers_arf": false
+    },
+    {
+      "name": "SurveyMonkey",
+      "role": "saas",
+      "abuse_email": "abuse@surveymonkey.com",
+      "domains": ["surveymonkey.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Render",
+      "role": "saas",
+      "abuse_email": "abuse@render.com",
+      "domains": ["render.com", "onrender.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Railway",
+      "role": "saas",
+      "abuse_email": "abuse@railway.com",
+      "domains": ["railway.com", "railway.app"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Fly.io",
+      "role": "saas",
+      "abuse_email": "abuse@fly.io",
+      "domains": ["fly.io", "fly.dev"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Replit",
+      "role": "saas",
+      "abuse_email": "abuse@replit.com",
+      "domains": ["replit.com", "replit.app", "repl.co"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Supabase",
+      "role": "saas",
+      "abuse_email": "abuse@supabase.com",
+      "domains": ["supabase.com", "supabase.co"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Squarespace",
+      "role": "saas",
+      "abuse_email": "abuse@squarespace.com",
+      "domains": ["squarespace.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Box",
+      "role": "saas",
+      "abuse_email": "abuse@box.com",
+      "domains": ["box.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Figma",
+      "role": "saas",
+      "abuse_email": "abuse@figma.com",
+      "domains": ["figma.com", "figma.site"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "is.gd",
+      "role": "shortener",
+      "abuse_email": "abuse@is.gd",
+      "domains": ["is.gd"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Tuta / Tutanota",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@tutao.de",
+      "domains": ["tuta.com", "tuta.io", "tutanota.com", "tutanota.de", "tutamail.com", "keemail.me"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Yandex Mail",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@yandex.ru",
+      "domains": ["yandex.com", "yandex.ru", "ya.ru"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Mail.ru",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@corp.mail.ru",
+      "domains": ["mail.ru", "inbox.ru", "bk.ru", "list.ru", "internet.ru"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Migadu",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@migadu.com",
+      "domains": ["migadu.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Runbox",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@runbox.com",
+      "domains": ["runbox.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Rackspace Email",
+      "role": "freemail_dropbox",
+      "abuse_email": "abuse@emailsrvr.com",
+      "domains": ["emailsrvr.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
     }
   ],
   "cdn_asns": [
@@ -442,7 +1432,9 @@
     19551,
     30148,
     15133,
-    16625
+    16625,
+    199524,
+    57724
   ],
   "freemail_domains": [
     "gmail.com",
@@ -470,7 +1462,21 @@
     "gmx.net",
     "gmx.de",
     "fastmail.com",
-    "fastmail.fm"
+    "fastmail.fm",
+    "tuta.com",
+    "tuta.io",
+    "tutanota.com",
+    "tutanota.de",
+    "tutamail.com",
+    "keemail.me",
+    "ya.ru",
+    "inbox.ru",
+    "bk.ru",
+    "list.ru",
+    "internet.ru",
+    "runbox.com",
+    "web.de",
+    "mail.com"
   ],
   "privacy_proxy_patterns": [
     "domainsbyproxy.com",

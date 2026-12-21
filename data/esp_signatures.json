@@ -24,7 +24,7 @@
       "return_path_domains": ["amazonses.com"],
       "dkim_domains": ["amazonses.com"],
       "message_id_domains": ["email.amazonses.com"],
-      "abuse_email": "abuse@amazonaws.com",
+      "abuse_email": "email-abuse@amazon.com",
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
       "tenant_extract": {
         "header": "feedback-id",
@@ -56,7 +56,7 @@
       ],
       "return_path_domains": ["protection.outlook.com"],
       "dkim_domains": ["onmicrosoft.com"],
-      "abuse_email": "abuse@messaging.microsoft.com",
+      "abuse_email": "abuse@microsoft.com",
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "tenant_extract": {
         "header": "x-ms-exchange-crosstenant-id",
@@ -196,13 +196,59 @@
       "headers": ["x-marketoid"],
       "return_path_domains": ["mktdns.com", "mktomail.com"],
       "dkim_domains": ["mktdns.com", "mktoweb.com"],
-      "abuse_email": "mktabuse@adobe.com",
+      "abuse_email": "abuse@marketo.com",
       "webform_url": "https://www.adobe.com/trust/compliance.html",
       "tenant_extract": {
         "header": "x-marketoid",
         "delimiter": ":",
         "field_index": 0
       }
+    },
+    {
+      "id": "mailjet",
+      "name": "Mailjet",
+      "headers": ["x-mj-mid"],
+      "abuse_email": "abuse@mailjet.com"
+    },
+    {
+      "id": "mailerlite",
+      "name": "MailerLite",
+      "headers": ["x-mailerlite-id"],
+      "abuse_email": "abuse@mailerlite.com"
+    },
+    {
+      "id": "mailchannels",
+      "name": "MailChannels",
+      "headers": ["x-mailchannels-auth-id"],
+      "abuse_email": "abuse@mailchannels.com"
+    },
+    {
+      "id": "mailersend",
+      "name": "MailerSend",
+      "headers": ["x-mailersend-message-id"],
+      "abuse_email": "abuse@mailersend.com"
+    },
+    {
+      "id": "activecampaign",
+      "name": "ActiveCampaign",
+      "headers": ["x-cfid"],
+      "feedback_id_suffix": "activecampaign",
+      "abuse_email": "abuse@activecampaign.com"
+    },
+    {
+      "id": "salesforce_marketing_cloud",
+      "name": "Salesforce Marketing Cloud",
+      "headers": ["x-sfmc-stack"],
+      "return_path_domains": ["exacttarget.com", "exacttarget.net"],
+      "dkim_domains": ["exacttarget.com", "exacttarget.net"],
+      "message_id_domains": ["exacttarget.com", "exacttarget.net"],
+      "abuse_email": "abuse@salesforce.com"
+    },
+    {
+      "id": "customer_io",
+      "name": "Customer.io",
+      "headers": ["x-cio-delivery-id"],
+      "abuse_email": "badactor@customer.io"
     }
   ],
   "compromised_host_markers": [

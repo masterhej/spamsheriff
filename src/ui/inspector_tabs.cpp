@@ -76,7 +76,7 @@ bool isTargetCheckable(const core::TargetRecord& t) noexcept {
            t.decision_state != core::DecisionState::Accepted &&
            t.decision_state != core::DecisionState::Queued &&
            t.decision_state != core::DecisionState::Sending &&
-           t.decision_state != core::DecisionState::Suppressed;
+           t.decision_state != core::DecisionState::DeliveryUnknown;
 }
 
 } // namespace
@@ -202,7 +202,7 @@ InspectorTabs::InspectorTabs()
         auto& scroll = page.emplace<nuski::ui::ScrollArea>();
         scroll.semanticId = "inspector/targets/checklist_scroll";
         scroll.accessibleName = "Abuse Report Recipients";
-        scroll.preferred = {320.f, 144.f};
+        scroll.preferred = {320.f, 108.f};
         scroll.minSize = {220.f, 104.f};
         scroll.flexShrink = 0.f;
         checklist_scroll_ = &scroll;
@@ -223,19 +223,33 @@ InspectorTabs::InspectorTabs()
         send_btn.flexShrink = 0.f;
         send_reports_btn_ = &send_btn;
 
-        auto& copy_btn = primary_row.emplace<nuski::ui::Button>(
+        auto& retry = primary_row.emplace<nuski::ui::Button>("Retry Failed", nuski::ui::ButtonVariant::Tonal);
+        retry.semanticId = "inspector/targets/retry_failed";
+        retry.visible = false;
+        retry.flexShrink = 0.f;
+        retry_failed_btn_ = &retry;
+        keep(retry.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
+            if (self.detail_) {
+                self.retryMessageFailedRequested.emit(self.detail_->message.id);
+            }
+        }));
+
+        auto& tools = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
+        tools.semanticId = "inspector/targets/tools";
+        tools.flexShrink = 0.f;
+        auto& copy_btn = tools.emplace<nuski::ui::Button>(
             "Copy Dossier", nuski::ui::ButtonVariant::Tonal);
         copy_btn.semanticId = "inspector/targets/copy_dossier";
         copy_btn.minSize = {104.f, 30.f};
         copy_btn.flexShrink = 0.f;
 
-        auto& open_btn = primary_row.emplace<nuski::ui::Button>(
+        auto& open_btn = tools.emplace<nuski::ui::Button>(
             "Open Portal", nuski::ui::ButtonVariant::Tonal);
         open_btn.semanticId = "inspector/targets/open_portal";
         open_btn.minSize = {96.f, 30.f};
         open_btn.flexShrink = 0.f;
 
-        auto& suppress_btn = primary_row.emplace<nuski::ui::Button>(
+        auto& suppress_btn = tools.emplace<nuski::ui::Button>(
             "Suppress", nuski::ui::ButtonVariant::Danger);
         suppress_btn.semanticId = "inspector/targets/suppress";
         suppress_btn.minSize = {82.f, 30.f};
@@ -568,6 +582,11 @@ void InspectorTabs::setMungeModeProvider(MungeModeProvider provider) {
     refreshSelectedTargetView();
 }
 
+void InspectorTabs::setResumableCountProvider(ResumableCountProvider provider) {
+    resumable_count_provider_ = std::move(provider);
+    rebuildChecklist();
+}
+
 void InspectorTabs::setReporterFromProvider(ReporterFromProvider provider) {
     reporter_from_provider_ = std::move(provider);
 }
@@ -593,6 +612,7 @@ void InspectorTabs::rebuildChecklist() {
     const std::size_t total = detail_.has_value() ? detail_->targets.size() : 0U;
     std::size_t sent_n = 0U;
     std::size_t sending_n = 0U;
+    std::size_t resumable = 0U;
     std::size_t failed_n = 0U;
     if (detail_.has_value()) {
         for (const auto& t : detail_->targets) {
@@ -606,6 +626,8 @@ void InspectorTabs::rebuildChecklist() {
                     break;
                 case core::DecisionState::Deferred:
                 case core::DecisionState::Rejected:
+                    ++resumable;
+                    [[fallthrough]];
                 case core::DecisionState::DeliveryUnknown:
                     ++failed_n;
                     break;
@@ -670,6 +692,12 @@ void InspectorTabs::rebuildChecklist() {
             progress_text_->accessibleName = std::move(ptxt);
         }
     }
+
+    if (detail_ && resumable_count_provider_) {
+        resumable = resumable_count_provider_(detail_->message.id);
+    }
+    retry_failed_btn_->visible = resumable > 0;
+    retry_failed_btn_->accessibleName = "Retry Failed (" + std::to_string(resumable) + ")";
 
     if (send_reports_btn_) {
         if (sending_n > 0U) {
@@ -864,11 +892,21 @@ void InspectorTabs::refreshSelectedTargetView() {
         " | State: " + shortDecisionTag(t->decision_state) +
         " | Conf: " + formatConfidence(t->confidence);
 
+    const bool retry_hint = isTargetCheckable(*t) &&
+        (t->decision_state == core::DecisionState::Deferred ||
+         t->decision_state == core::DecisionState::Rejected ||
+         t->decision_state == core::DecisionState::Suppressed);
+    if (retry_hint) {
+        const char* state = t->decision_state == core::DecisionState::Deferred ? "Deferred" :
+                            t->decision_state == core::DecisionState::Rejected ? "Rejected" : "Suppressed";
+        target_status_label_->accessibleName = std::string(state) + " - check box to re-enable";
+    }
+
     if (arf_builder_) {
         const auto res = arf_builder_(t->id, selectedMungeMode());
         if (res.ok) {
             arf_preview_edit_->setText(toSafeAsciiMultiline(res.rfc5322_message, 32768U));
-            if (target_status_label_) {
+            if (!retry_hint && target_status_label_) {
                 target_status_label_->accessibleName =
                     "ARF ready (" +
                     std::string(res.effective_munge_mode == core::MungeMode::DkimSafe ? "DKIM-Safe" : "Strict Privacy") +
@@ -876,7 +914,7 @@ void InspectorTabs::refreshSelectedTargetView() {
             }
             return;
         }
-        if (target_status_label_) {
+        if (!retry_hint && target_status_label_) {
             target_status_label_->accessibleName = "Preview unavailable: " + toSafeAsciiLine(res.error, 64U);
         }
     }

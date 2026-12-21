@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -714,6 +715,29 @@ void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
         }
     }
 
+    auto* rate = dynamic_cast<nuski::ui::SegmentedControl*>(dlg->find("settings/profiles/rate"));
+    CHECK(rate != nullptr);
+    if (rate && !profiles.empty()) {
+        CHECK(profiles.front().rate_preset == "consumer");
+        CHECK(rate->currentIndex() == 0U && rate->value == "Standard (20/m)");
+        CHECK(!rate->textTruncated);
+        for (const auto index : {1U, 0U}) {
+            rate->select(index);
+            clickWidget(*h.ctx, *h.shell, dlg->saveProfileButton());
+            const auto saved = h.engine->getProfile(profiles.front().id);
+            CHECK(saved && saved->rate_preset == (index ? "dedicated" : "consumer"));
+            auto* selector = dynamic_cast<nuski::ui::ComboBox*>(dlg->find("settings/profiles/selector"));
+            CHECK(selector != nullptr);
+            if (!selector) break;
+            selector->select(0U);
+            rate->select(1U - index);
+            selector->select(1U);
+            CHECK(rate->currentIndex() == index);
+            CHECK(rate->value == (index ? "Dedicated (60/m)" : "Standard (20/m)"));
+            CHECK(!rate->textTruncated);
+        }
+    }
+
     // Tab 1: Mailhosts & IDs + Auto-Calibrate
     dlg->selectTab("mailhosts");
     h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
@@ -876,6 +900,82 @@ void testUiEngineIntegrationFixes(const nuski::gfx::FontFace& font) {
     }
 }
 
+void testResumeFailed(const nuski::gfx::FontFace& font) {
+    TestHarness h("resume", font);
+    h.shell->setDryRunDispatch(true);
+    auto& inspector = h.shell->inspectorTabs();
+    auto& retry = inspector.retryFailedButton();
+    auto& resume = h.shell->resumeFailedButton();
+    CHECK(!retry.visible && !resume.visible);
+
+    for (int i : {51, 52}) {
+        h.engine->ingestRawBytes(buildSyntheticSpamEmail(i, "Resume"), core::IngestSource::Cli);
+    }
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    const auto rows = h.engine->listRowSummaries();
+    CHECK(rows.size() == 2U);
+    if (rows.size() != 2U) return;
+    const auto first = h.engine->listTargetsForMessage(rows[0].msg_id);
+    const auto second = h.engine->listTargetsForMessage(rows[1].msg_id);
+    CHECK(first.size() == 1U && second.size() == 1U);
+    if (first.empty() || second.empty()) return;
+
+    using core::DecisionState;
+    auto& store = h.engine->store();
+    CHECK(store.updateTargetDecision(first.front().id, DecisionState::Suppressed));
+    CHECK(store.addSuppression(first.front().abuse_contact, "manual", "test", kTestBaseUtc));
+    h.shell->triageView().queueTable().selectMessageId(rows[0].msg_id);
+    h.shell->refreshNow();
+    CHECK(!retry.visible && !resume.visible);
+    auto* check = dynamic_cast<nuski::ui::CheckBox*>(h.shell->find("inspector/targets/check_0"));
+    CHECK(check && check->states.enabled && !check->states.checked);
+    if (!check) return;
+    auto* all = h.shell->find("inspector/targets/check_all");
+    CHECK(all != nullptr);
+    if (!all) return;
+    clickWidget(*h.ctx, *h.shell, *all);
+    CHECK(h.engine->isContactPermanentlySuppressed(first.front().abuse_contact));
+    clickWidget(*h.ctx, *h.shell, *check);
+    const auto approved = store.getTargetById(first.front().id);
+    CHECK(approved && approved->decision_state == DecisionState::Approved);
+    CHECK(!h.engine->isContactPermanentlySuppressed(first.front().abuse_contact));
+
+    CHECK(store.updateTargetDecision(first.front().id, DecisionState::Suppressed));
+    CHECK(store.updateTargetDecision(second.front().id, DecisionState::Deferred));
+    h.shell->refreshNow();
+    CHECK(resume.visible && resume.accessibleName == "Resume Failed (2)");
+    CHECK(retry.visible && retry.accessibleName == "Retry Failed (1)");
+    CHECK(inspector.lastPortalStatus().find("Suppressed") != std::string::npos);
+    assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "resume");
+    assertAuditsPass(*h.shell, *h.ctx, 1024U, 680U, "resume_compact");
+    h.shell->triageView().queueTable().selectMessageId(rows[1].msg_id);
+    CHECK(inspector.lastPortalStatus().find("Deferred") != std::string::npos);
+    CHECK(retry.visible && retry.accessibleName == "Retry Failed (1)");
+
+    // Dry runs count composed ARFs as skipped and leave failed decisions unchanged.
+    auto verifyScope = [&](nuski::ui::Button& button, std::size_t expected) {
+        auto done = std::make_shared<std::promise<std::size_t>>();
+        auto result = done->get_future();
+        cli::EngineObservers observers;
+        observers.on_batch_complete = [done](const cli::BatchDispatchSummary& summary) {
+            done->set_value(summary.skipped_count);
+        };
+        h.engine->setObservers(std::move(observers));
+        clickWidget(*h.ctx, *h.shell, button);
+        const auto ready = result.wait_for(std::chrono::seconds(3));
+        CHECK(ready == std::future_status::ready);
+        if (ready == std::future_status::ready) CHECK(result.get() == expected);
+    };
+    verifyScope(retry, 1U);
+    verifyScope(resume, 2U);
+    clickWidget(*h.ctx, *h.shell, *all);
+    CHECK(!retry.visible && resume.accessibleName == "Resume Failed (1)");
+    h.shell->triageView().queueTable().selectMessageId(rows[0].msg_id);
+    clickWidget(*h.ctx, *h.shell, *all);
+    CHECK(!retry.visible && !resume.visible);
+}
+
 void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     TestHarness h("audits", font);
 
@@ -884,7 +984,7 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
     pumpHeadless(h.loop, 60);
 
-    const std::pair<unsigned, unsigned> sizes[] = {{1280U, 800U}, {1920U, 1080U}};
+    const std::pair<unsigned, unsigned> sizes[] = {{1024U, 680U}, {1280U, 800U}, {1920U, 1080U}};
     const char* inspector_tabs[] = {"targets", "hops", "campaign", "raw", "transcript"};
 
     for (const auto [w, hgt] : sizes) {
@@ -1167,8 +1267,9 @@ int main() {
     testInspectorTabsAndPortals(*font);
     testSettingsSecretIsolationAndCrud(*font);
     testUiEngineIntegrationFixes(*font);
-    testSmtpTestButtonAndSendProgress(*font);
+    testResumeFailed(*font);
     testNuskiAgentAudits(*font);
+    testSmtpTestButtonAndSendProgress(*font);
 
     if (g_failures != 0) {
         std::cerr << "test_ui_agent FAILED with " << g_failures << " failure(s).\n";

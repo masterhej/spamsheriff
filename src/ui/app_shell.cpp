@@ -201,6 +201,19 @@ void AppShell::registerActions() {
     });
 
     actions_.registerAction({
+        "dispatch.resume_failed",
+        "Resume Failed Reports",
+        "Ctrl+Shift+Enter",
+        {},
+        nuski::window::Key::Return,
+        static_cast<std::uint8_t>(nuski::window::ModCtrl | nuski::window::ModShift),
+        true,
+        false,
+        false,
+        [this]() { triggerResumeFailedBatch(); },
+    });
+
+    actions_.registerAction({
         "view.command_palette",
         "Command Palette...",
         "Ctrl+K",
@@ -265,7 +278,7 @@ void AppShell::buildChrome() {
                     {"file.paste_clipboard", "file.paste", "file.open", "file.settings", "", "file.quit"});
     menubar.addMenu("triage", "Triage",
                     {"triage.approve", "triage.hold", "triage.suppress", "triage.undo_suppress", "",
-                     "dispatch.send_batch"});
+                     "dispatch.send_batch", "dispatch.resume_failed"});
     menubar.addMenu("view", "View", {"view.command_palette", "view.toggle_theme", "view.refresh"});
     menubar.addMenu("tools", "Tools", {"tools.settings"});
     menu_bar_ = &menubar;
@@ -273,7 +286,7 @@ void AppShell::buildChrome() {
     // 2. Compact ToolBar
     auto& toolbar = main_col.emplace<nuski::ui::ToolBar>(&actions_);
     toolbar.semanticId = "shell/toolbar";
-    toolbar.gap = 8.f;
+    toolbar.gap = 4.f;
     toolbar.padding = 6.f;
     toolbar.flexShrink = 0.f;
     tool_bar_ = &toolbar;
@@ -319,8 +332,8 @@ void AppShell::buildChrome() {
     auto& smtp_slot = toolbar.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 0.f, 0.f);
     smtp_slot.semanticId = "toolbar/smtp_slot";
     smtp_slot.preferred = {168.f, 34.f};
-    smtp_slot.minSize = {140.f, 34.f};
-    smtp_slot.flexShrink = 0.f;
+    smtp_slot.minSize = {92.f, 34.f};
+    smtp_slot.flexShrink = 1.f;
     smtp_slot_ = &smtp_slot;
 
     auto& spacer = toolbar.emplace<nuski::ui::Widget>();
@@ -330,9 +343,17 @@ void AppShell::buildChrome() {
 
     auto& send_btn = toolbar.emplace<nuski::ui::Button>("Report All", nuski::ui::ButtonVariant::Primary);
     send_btn.semanticId = "toolbar/send_batch";
-    send_btn.minSize = {132.f, 30.f};
+    send_btn.minSize = {100.f, 30.f};
     send_btn.flexShrink = 0.f;
     send_batch_btn_ = &send_btn;
+
+    auto& resume = toolbar.emplace<nuski::ui::Button>("Resume Failed", nuski::ui::ButtonVariant::Tonal);
+    resume.semanticId = "toolbar/resume_failed";
+    resume.flexShrink = 0.f;
+    resume.visible = false;
+    resume_failed_btn_ = &resume;
+    keep(resume.clicked.connect(nuski::WeakRef<AppShell>(*this),
+                                [](AppShell& self) { self.triggerResumeFailedBatch(); }));
 
     keep(clip_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
                                   [](AppShell& self) { self.pasteFromClipboard(); }));
@@ -407,6 +428,11 @@ void AppShell::buildChrome() {
     auto& inspector = split.emplace<InspectorTabs>();
     inspector_ = &inspector;
 
+    inspector.setResumableCountProvider([this](int64_t msg_id) {
+        return engine_.resumableTargetCount(msg_id);
+    });
+    keep(inspector.retryMessageFailedRequested.connect(nuski::WeakRef<AppShell>(*this),
+        [](AppShell& self, int64_t msg_id) { self.triggerResumeMessageFailed(msg_id); }));
     inspector.setArfPreviewBuilder([this](int64_t target_id, core::MungeMode mode) {
         return engine_.buildArfForTarget(target_id, mode, true, false, selectedSmtpProfileId());
     });
@@ -531,6 +557,14 @@ void AppShell::wireEngineObservers() {
             self.invoke([target_id, res = std::move(res)](AppShell& shell) mutable {
                 shell.handleDispatchComplete(target_id, std::move(res));
             });
+        });
+    };
+    obs.on_batch_complete = [this, alive](const cli::BatchDispatchSummary& summary) {
+        if (!alive->load(std::memory_order_acquire)) return;
+        nuski::WeakRef<AppShell> self(*this);
+        poster_.post([self, alive, summary]() mutable {
+            if (!alive->load(std::memory_order_acquire)) return;
+            self.invoke([&summary](AppShell& shell) { shell.handleBatchComplete(summary); });
         });
     };
     engine_.setObservers(std::move(obs));
@@ -680,6 +714,7 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
             inspector_->setMessageDetail(std::nullopt);
         }
     }
+    refreshResumeButton();
     updateStatusBar();
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -715,8 +750,11 @@ void AppShell::onSelectionCleared() {
 void AppShell::handleApproveMessage(int64_t msg_id) {
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
-        if (t.decision_state != core::DecisionState::Accepted &&
-            t.decision_state != core::DecisionState::Suppressed) {
+        using core::DecisionState;
+        if (!t.abuse_contact.empty() && t.decision_state != DecisionState::Accepted &&
+            t.decision_state != DecisionState::Queued && t.decision_state != DecisionState::Sending &&
+            t.decision_state != DecisionState::DeliveryUnknown &&
+            !engine_.isContactPermanentlySuppressed(t.abuse_contact)) {
             engine_.approveTarget(t.id);
         }
     }
@@ -929,6 +967,26 @@ void AppShell::openFilePicker() {
     engine_.ingestFiles(std::move(paths), core::IngestSource::FilePicker);
 }
 
+void AppShell::triggerResumeFailedBatch() {
+    const auto profile = selectedSmtpProfileId();
+    if (!dry_run_dispatch_ && profile <= 0) {
+        (void)openSettingsDialog("profiles");
+        return;
+    }
+    ++send_batch_invocations_;
+    engine_.resumeFailedBatch(profile, dry_run_dispatch_);
+}
+
+void AppShell::triggerResumeMessageFailed(int64_t msg_id) {
+    const auto profile = selectedSmtpProfileId();
+    if (!dry_run_dispatch_ && profile <= 0) {
+        (void)openSettingsDialog("profiles");
+        return;
+    }
+    ++send_batch_invocations_;
+    engine_.resumeFailedForMessage(msg_id, profile, dry_run_dispatch_);
+}
+
 void AppShell::triggerSendBatch() {
     ++send_batch_invocations_;
     const int64_t smtp_pid = selectedSmtpProfileId();
@@ -1023,11 +1081,12 @@ void AppShell::handleTrustMailhost(std::string hostname) {
 }
 
 void AppShell::handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResult result) {
+    refreshNow();
+    if (result.quota_exceeded || result.profile_paused) return;
     std::string contact;
     if (const auto t = engine_.store().getTargetById(target_id); t.has_value()) {
         contact = t->abuse_contact;
     }
-    refreshNow();
     if (result.final_state == core::DecisionState::Accepted) {
         showToast(
             "Report Sent",
@@ -1048,6 +1107,20 @@ void AppShell::handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResul
             nuski::ui::ToastSeverity::Error,
             4500);
     }
+}
+
+void AppShell::handleBatchComplete(const cli::BatchDispatchSummary& summary) {
+    refreshNow();
+    if (!summary.quota_exceeded && !summary.profile_paused) return;
+
+    std::string title = summary.quota_exceeded ? "SMTP Limit Reached" : "SMTP Profile Paused";
+    if (summary.retry_after_seconds > 0) {
+        title += " - wait " + std::to_string(summary.retry_after_seconds) + "s";
+    }
+    std::string body = std::to_string(summary.sent_count) + " sent, " +
+                       std::to_string(summary.deferred_count) + " waiting. ";
+    body += resumable_targets_total_ ? "Click Resume Failed." : "Click Resume SMTP.";
+    showToast(title, body, nuski::ui::ToastSeverity::Warning, 8000);
 }
 
 void AppShell::syncInferredMailhostHint(const std::optional<core::MessageDetail>& detail) {
@@ -1180,7 +1253,7 @@ void AppShell::refreshSmtpProfiles() {
     combo.accessibleName = "SMTP Profile";
     combo.allowElide = true;
     combo.flexGrow = 1.f;
-    combo.minSize = {140.f, 32.f};
+    combo.minSize = {92.f, 32.f};
     smtp_combo_ = &combo;
 
     engine_.setActiveSmtpProfileId(selectedSmtpProfileId());
@@ -1190,8 +1263,19 @@ void AppShell::refreshSmtpProfiles() {
                                          self.selected_smtp_index_ = idx;
                                          self.engine_.setActiveSmtpProfileId(self.selectedSmtpProfileId());
                                          self.syncAutoSendToggle();
+                                         self.refreshResumeButton();
                                      }));
     syncAutoSendToggle();
+    refreshResumeButton();
+}
+
+void AppShell::refreshResumeButton() {
+    resumable_targets_total_ = engine_.resumableTargetCount();
+    resume_failed_btn_->visible = resumable_targets_total_ > 0 ||
+                                  engine_.isSmtpProfilePaused(selectedSmtpProfileId());
+    resume_failed_btn_->accessibleName = resumable_targets_total_ > 0
+        ? "Resume Failed (" + std::to_string(resumable_targets_total_) + ")"
+        : "Resume SMTP";
 }
 
 void AppShell::syncOpSecBadge() {

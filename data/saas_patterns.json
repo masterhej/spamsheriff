@@ -121,7 +121,7 @@
       "kind": "hosting",
       "host_suffixes": ["gitlab.io"],
       "abuse_email": "abuse@gitlab.com",
-      "webform_url": "https://about.gitlab.com/support/general-policies/"
+      "webform_url": "https://support.gitlab.com/hc/en-us/articles/25995217034780-How-to-Report-Abuse-on-GitLab-com"
     },
     {
       "id": "typeform",
@@ -129,7 +129,7 @@
       "kind": "form",
       "host_suffixes": ["typeform.com"],
       "abuse_email": "abuse@typeform.com",
-      "webform_url": "https://www.typeform.com/help/a/report-abuse-360029577951/"
+      "webform_url": "https://help.typeform.com/hc/en-us/articles/360034113252-Report-Abuse"
     },
     {
       "id": "jotform",
@@ -193,15 +193,15 @@
       "kind": "docs",
       "host_suffixes": ["notion.site", "notion.so"],
       "abuse_email": "abuse@makenotion.com",
-      "webform_url": "https://www.notion.so/help"
+      "webform_url": "https://www.notion.com/help/report-inappropriate-content"
     },
     {
       "id": "calendly",
       "operator": "Calendly",
       "kind": "scheduling",
       "host_suffixes": ["calendly.com"],
-      "abuse_email": "abuse@calendly.com",
-      "webform_url": "https://help.calendly.com/"
+      "abuse_email": "trust@calendly.com",
+      "webform_url": "https://calendly.com/help/report-abuse-to-calendly"
     },
     {
       "id": "cal_com",
@@ -241,7 +241,7 @@
       "kind": "landing",
       "host_exact": ["linktr.ee"],
       "abuse_email": "abuse@linktr.ee",
-      "webform_url": "https://linktr.ee/s/about/trust-center/"
+      "webform_url": "https://linktr.ee/trust/report"
     },
     {
       "id": "airtable",
@@ -249,7 +249,7 @@
       "kind": "form",
       "host_suffixes": ["airtable.com"],
       "abuse_email": "abuse@airtable.com",
-      "webform_url": "https://www.airtable.com/company/trust"
+      "webform_url": "https://support.airtable.com/docs/reporting-abuse"
     },
     {
       "id": "tally",
@@ -258,6 +258,69 @@
       "host_suffixes": ["tally.so"],
       "abuse_email": "abuse@tally.so",
       "webform_url": "https://tally.so/help/report-abuse"
+    },
+    {
+      "id": "render",
+      "operator": "Render",
+      "kind": "hosting",
+      "host_suffixes": ["onrender.com"],
+      "abuse_email": "abuse@render.com"
+    },
+    {
+      "id": "railway",
+      "operator": "Railway",
+      "kind": "hosting",
+      "host_suffixes": ["railway.app"],
+      "abuse_email": "abuse@railway.com"
+    },
+    {
+      "id": "fly_io",
+      "operator": "Fly.io",
+      "kind": "hosting",
+      "host_suffixes": ["fly.dev"],
+      "abuse_email": "abuse@fly.io"
+    },
+    {
+      "id": "replit",
+      "operator": "Replit",
+      "kind": "hosting",
+      "host_suffixes": ["replit.app", "repl.co"],
+      "abuse_email": "abuse@replit.com"
+    },
+    {
+      "id": "supabase",
+      "operator": "Supabase",
+      "kind": "hosting",
+      "host_suffixes": ["supabase.co"],
+      "abuse_email": "abuse@supabase.com"
+    },
+    {
+      "id": "surveymonkey",
+      "operator": "SurveyMonkey",
+      "kind": "form",
+      "host_suffixes": ["surveymonkey.com"],
+      "abuse_email": "abuse@surveymonkey.com"
+    },
+    {
+      "id": "is_gd",
+      "operator": "is.gd",
+      "kind": "shortener",
+      "host_exact": ["is.gd"],
+      "abuse_email": "abuse@is.gd"
+    },
+    {
+      "id": "box",
+      "operator": "Box",
+      "kind": "docs",
+      "host_suffixes": ["box.com"],
+      "abuse_email": "abuse@box.com"
+    },
+    {
+      "id": "figma",
+      "operator": "Figma",
+      "kind": "hosting",
+      "host_suffixes": ["figma.site"],
+      "abuse_email": "abuse@figma.com"
     }
   ]
 }

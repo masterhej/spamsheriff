@@ -1589,7 +1589,7 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
                     sendgrid_tid = t.id;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                     CHECK(t.operator_name.find("118475432") != std::string::npos);
-                } else if (t.abuse_contact == "abuse@calendly.com") {
+                } else if (t.abuse_contact == "trust@calendly.com") {
                     saw_calendly = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                 } else if (t.abuse_contact == "abuse@telegram.org") {
@@ -2439,7 +2439,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
     mock_dns.addA("mx.ndr-reg.example", "192.0.2.49");
 
     // 4A. Real M365 IP + m365 header + SPF PermError -> corroborated & consolidated into ONE
-    //     abuse@messaging.microsoft.com Class A target with IP + Acct!
+    //     abuse@microsoft.com Class A target with IP + Acct!
     stub_whodis.addResult(
         "198.51.100.84",
         makeStubIpWhodis("198.51.100.84", "198.51.100.84/32", 8075U,
@@ -2447,8 +2447,6 @@ void testCorpusAttributionConsolidationAndUxGaps() {
     mock_dns.addTxt("broken-spf.example", "v=spf1 include:broken-spf.example -all");
     mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
     mock_dns.addA("mx.microsoft.example", "192.0.2.50");
-    mock_dns.addMx("messaging.microsoft.com", "mx.messaging.microsoft.example", 10);
-    mock_dns.addA("mx.messaging.microsoft.example", "192.0.2.51");
 
     // 4B. Spoofed M365 X-header from unrelated rogue IP + SPF PermError -> NOT corroborated!
     stub_whodis.addResult(
@@ -2748,7 +2746,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                     saw_outer_esp = true;
                 }
                 if (t.role == core::TargetRole::SaasBackend &&
-                    t.abuse_contact == "abuse@calendly.com") {
+                    t.abuse_contact == "trust@calendly.com") {
                     saw_calendly = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                     const auto arf = engine.buildArfForTarget(t.id);
@@ -2774,7 +2772,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
             for (const auto& t : detail->targets) {
                 if (t.abuse_contact.find("microsoft.com") != std::string::npos) {
                     ++ms_targets;
-                    CHECK(t.abuse_contact == "abuse@messaging.microsoft.com");
+                    CHECK(t.abuse_contact == "abuse@microsoft.com");
                     CHECK(t.evidence_class == core::EvidenceClass::ClassA_TrustedIngress);
                     CHECK(t.confidence >= 0.97);
                     CHECK(t.decision_state == core::DecisionState::Approved);
@@ -2793,7 +2791,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 if (t.abuse_contact == "abuse@rogue-bp.example") {
                     saw_rogue = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
-                } else if (t.abuse_contact == "abuse@messaging.microsoft.com") {
+                } else if (t.abuse_contact == "abuse@microsoft.com") {
                     CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
                     CHECK(t.decision_state == core::DecisionState::ReviewHold);
                     if (t.decision_state == core::DecisionState::Approved) {
@@ -2889,9 +2887,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
             "198.51.100.84",
             makeStubIpWhodis("198.51.100.84", "198.51.100.84/32", 8075U,
                              "Microsoft Corporation", "abuse@microsoft.com"));
-        neg_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
-        neg_dns.addA("mx.microsoft.example", "192.0.2.50");
-        // messaging.microsoft.com has NO MX record -> NXDOMAIN -> EspOperator fails Gate 5!
+        // No MX for microsoft.com, shared by the origin and ESP.
 
         cli::EngineOptions nopts;
         nopts.data_dir = tmp_neg.path / "data";
@@ -2918,7 +2914,9 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                     if (t.role == core::TargetRole::OriginNetwork &&
                         t.abuse_contact == "abuse@microsoft.com") {
                         saw_origin_ms = true;
-                        CHECK(t.decision_state == core::DecisionState::Approved);
+                        CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                        CHECK((t.eligibility_flags & forensics::EligibilityFlags::kGate5_ValidatedContact) == 0ULL);
+                        CHECK(t.reasons_json.find("ABUSE_CONTACT_NXDOMAIN_HOLD") != std::string::npos);
                     }
                 }
                 CHECK(saw_origin_ms);
@@ -2987,19 +2985,19 @@ void testSlice3HardeningRegressions() {
     mock_dns.addA("mx.unrelated-rogue.example", "192.0.2.95");
     mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
     mock_dns.addA("mx.microsoft.example", "192.0.2.96");
-    mock_dns.addMx("messaging.microsoft.com", "mx.messaging.microsoft.example", 10);
-    mock_dns.addA("mx.messaging.microsoft.example", "192.0.2.97");
+
+    mock_dns.addMx("fixture.microsoft.com", "mx.microsoft.example", 10);
 
     // (e) Same-operator OriginNetwork with CDN_CLOAKED_NOT_ORIGIN (ASN 13335) + passing M365 EspOperator:
     //     both distinct-contact (4b.2) and exact-contact (4b.1) variants!
     stub_whodis.addResult(
         "198.51.100.95",
         makeStubIpWhodis("198.51.100.95", "198.51.100.95/32", 13335U,
-                         "Microsoft Corporation", "abuse@microsoft.com"));
+                         "Microsoft Corporation", "abuse@fixture.microsoft.com"));
     stub_whodis.addResult(
         "198.51.100.96",
         makeStubIpWhodis("198.51.100.96", "198.51.100.96/32", 13335U,
-                         "Microsoft Corporation", "abuse@messaging.microsoft.com"));
+                         "Microsoft Corporation", "abuse@microsoft.com"));
 
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
@@ -3174,7 +3172,7 @@ void testSlice3HardeningRegressions() {
                 CHECK(t.role != core::TargetRole::OriginNetwork);
                 CHECK(t.abuse_contact != "abuse@bouncing-mta-isp.example");
                 if (t.role == core::TargetRole::SaasBackend &&
-                    t.abuse_contact == "abuse@calendly.com") {
+                    t.abuse_contact == "trust@calendly.com") {
                     saw_calendly = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                     const auto arf = engine.buildArfForTarget(t.id);
@@ -3207,7 +3205,7 @@ void testSlice3HardeningRegressions() {
                     saw_rogue_origin = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                 } else if (t.role == core::TargetRole::EspOperator &&
-                           t.abuse_contact == "abuse@messaging.microsoft.com") {
+                           t.abuse_contact == "abuse@microsoft.com") {
                     saw_m365_held = true;
                     CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
                     CHECK(t.decision_state == core::DecisionState::ReviewHold);
@@ -3311,7 +3309,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
 
     // MX + A records for all abuse contact domains
     const std::vector<std::string> contact_domains = {
-        "microsoft.com", "messaging.microsoft.com", "dynadot.com", "godaddy.com",
+        "microsoft.com", "outlook.com", "dynadot.com", "godaddy.com",
         "sender-host.example", "landing-host.example", "origin-two.example",
         "shared-host.example", "google.com"};
     for (const auto& cd : contact_domains) {
@@ -3400,7 +3398,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
             bool saw_ms = false, saw_sender_host = false, saw_landing_host = false;
             bool saw_godaddy = false, saw_dynadot_abuse = false, saw_dynadot_info = false;
             for (const auto& t : detail->targets) {
-                if (t.abuse_contact == "abuse@messaging.microsoft.com" &&
+                if (t.abuse_contact == "abuse@microsoft.com" &&
                     t.decision_state == core::DecisionState::Approved) saw_ms = true;
                 if (t.abuse_contact == "abuse@sender-host.example" &&
                     t.decision_state == core::DecisionState::Approved) saw_sender_host = true;
@@ -3441,7 +3439,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
             bool saw_gmail_dropbox = false;
             bool leaked_victim = false;
             for (const auto& t : detail->targets) {
-                if (t.abuse_contact == "abuse@messaging.microsoft.com" &&
+                if (t.abuse_contact == "abuse@microsoft.com" &&
                     t.decision_state == core::DecisionState::Approved &&
                     t.operator_name.find("lottery.scam@outlook.com") != std::string::npos) {
                     saw_outlook_acct = true;

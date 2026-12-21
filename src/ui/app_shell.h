@@ -50,6 +50,8 @@ public:
     nuski::ui::CommandPalette* openCommandPalette();
     void openFilePicker();
     void triggerSendBatch();
+    void triggerResumeFailedBatch();
+    void triggerResumeMessageFailed(int64_t msg_id);
     void triggerSendMessageReports(int64_t msg_id);
     bool undoLastSuppression();
     void toggleTheme();
@@ -77,6 +79,7 @@ public:
     [[nodiscard]] nuski::ui::ActionRegistry& actionRegistry() noexcept { return actions_; }
     [[nodiscard]] nuski::ui::StatusBar& statusBar() noexcept { return *status_bar_; }
     [[nodiscard]] nuski::ui::ToastHost& toastHost() noexcept { return *toast_host_; }
+    [[nodiscard]] nuski::ui::Button& resumeFailedButton() noexcept { return *resume_failed_btn_; }
     [[nodiscard]] nuski::ui::ToggleSwitch& autoSendToggle() noexcept { return *auto_send_toggle_; }
     [[nodiscard]] nuski::ui::StatusPill& opsecBadge() noexcept { return *opsec_badge_; }
     [[nodiscard]] bool isUndoBannerVisible() const noexcept {
@@ -117,6 +120,8 @@ private:
     void handleTrustMailhost(std::string hostname);
     void handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResult result);
 
+    void handleBatchComplete(const cli::BatchDispatchSummary& summary);
+    void refreshResumeButton();
     void refreshSmtpProfiles();
     void syncOpSecBadge();
     void syncAutoSendToggle();
@@ -136,6 +141,7 @@ private:
     nuski::ui::ToggleSwitch* auto_send_toggle_ = nullptr;
     nuski::ui::FlexBox* smtp_slot_ = nullptr;
     nuski::ui::ComboBox* smtp_combo_ = nullptr;
+    nuski::ui::Button* resume_failed_btn_ = nullptr;
     nuski::ui::Button* send_batch_btn_ = nullptr;
     nuski::ui::FlexBox* undo_banner_ = nullptr;
     nuski::ui::Label* undo_banner_label_ = nullptr;
@@ -151,6 +157,7 @@ private:
     };
 
     std::vector<int64_t> smtp_profile_ids_;
+    std::size_t resumable_targets_total_ = 0;
     std::size_t selected_smtp_index_ = 0;
     std::optional<int64_t> selected_msg_id_;
     std::optional<core::RowSummary> last_inspected_summary_;

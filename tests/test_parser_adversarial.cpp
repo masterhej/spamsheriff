@@ -1036,6 +1036,14 @@ void testEspAndSaasRules(
         {"X-MC-User: mc-user-88\r\n", "mailchimp", "mc-user-88"},
         {"X-Kmail-Account: klav-12\r\n", "klaviyo", "klav-12"},
         {"X-HubSpot-MID: hs-mid-33\r\n", "hubspot", "hs-mid-33"},
+        {"X-MJ-Mid: probe\r\n", "mailjet", ""},
+        {"X-MailerLite-ID: probe\r\n", "mailerlite", ""},
+        {"X-MailChannels-Auth-Id: probe\r\n", "mailchannels", ""},
+        {"X-MailerSend-Message-Id: probe\r\n", "mailersend", ""},
+        {"X-CFID: probe\r\n", "activecampaign", ""},
+        {"Feedback-ID: probe:activecampaign\r\n", "activecampaign", ""},
+        {"X-SFMC-Stack: probe\r\n", "salesforce_marketing_cloud", ""},
+        {"X-CIO-Delivery-Id: probe\r\n", "customer_io", ""},
         {"X-Roving-Id: cc-id-44\r\n", "constant_contact", "cc-id-44"},
     };
     for (const auto& pr : probes) {
@@ -1046,6 +1054,11 @@ void testEspAndSaasRules(
             if (m.provider_id == pr.expected_id) {
                 matched = true;
                 CHECK(m.tenant_id == pr.expected_tenant);
+                if (m.provider_id == "m365") {
+                    CHECK(m.abuse_email == "abuse@microsoft.com");
+                } else if (m.provider_id == "aws_ses") {
+                    CHECK(m.abuse_email == "email-abuse@amazon.com");
+                }
             }
         }
         CHECK(matched);
@@ -1068,6 +1081,16 @@ void testEspAndSaasRules(
         {"https://my.canva.site/phish", "canva"},
         {"https://airtable.com/app123/shr456", "airtable"},
         {"https://tinyurl.com/badslug", "tinyurl"},
+        {"https://sample.onrender.com/test", "render"},
+        {"https://sample.railway.app/test", "railway"},
+        {"https://sample.fly.dev/test", "fly_io"},
+        {"https://sample.replit.app/test", "replit"},
+        {"https://sample.repl.co/test", "replit"},
+        {"https://sample.supabase.co/test", "supabase"},
+        {"https://www.surveymonkey.com/r/test", "surveymonkey"},
+        {"https://is.gd/test", "is_gd"},
+        {"https://app.box.com/s/test", "box"},
+        {"https://sample.figma.site/test", "figma"},
     };
     std::vector<spamkiller::core::ExtractedUrl> norm_urls;
     for (const auto& [url_str, expected_pid] : saas_urls) {
@@ -1159,7 +1182,7 @@ void testEspAndSaasRules(
             if (m.provider_id == "marketo") {
                 saw_marketo = true;
                 CHECK(m.tenant_id == "123-ABC-456");
-                CHECK(m.abuse_email == "mktabuse@adobe.com");
+                CHECK(m.abuse_email == "abuse@marketo.com");
             } else if (m.provider_id == "sparkpost") {
                 saw_sparkpost = true;
             }

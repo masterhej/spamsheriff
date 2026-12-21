@@ -1523,7 +1523,20 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
     TargetPolicyEngine engine;
     std::string err;
     CHECK(engine.loadDefaults(&err));
-    CHECK(engine.verifiedOperatorCount() >= 10U);
+    CHECK(engine.verifiedOperatorCount() >= 130U);
+    const auto check_route = [&](const char* domain, uint32_t asn, const char* expected) {
+        const auto* op = engine.findVerifiedOperator({}, domain, asn);
+        CHECK(op != nullptr && op->abuse_email == expected);
+    };
+    for (const char* domain : {"outlook.com", "hotmail.com", "live.com", "msn.com"}) {
+        check_route(domain, 0U, "abuse@outlook.com");
+    }
+    check_route("protection.outlook.com", 0U, "abuse@microsoft.com");
+    check_route("amazonses.com", 0U, "email-abuse@amazon.com");
+    check_route("amazonaws.com", 0U, "abuse@amazonaws.com");
+    check_route("mktomail.com", 0U, "abuse@marketo.com");
+    check_route("calendly.com", 0U, "trust@calendly.com");
+    check_route("", 19994U, "abuse@rackspace.com");
     CHECK(engine.benignDomainCount() >= 20U);
 
     const int64_t arrival = 1797616800; // 2026-12-18 18:00:00 UTC
@@ -2412,11 +2425,11 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         m365_corroborated.resource_value = "m365";
         m365_corroborated.operator_name = "Microsoft 365 / Exchange Online (Acct tenant-1)";
         m365_corroborated.resource_asn = 8075U;
-        m365_corroborated.fallback_contact = "abuse@messaging.microsoft.com";
+        m365_corroborated.fallback_contact = "abuse@microsoft.com";
         const auto m365_ok = engine.evaluateCandidate(in_esp, m365_corroborated);
         CHECK(m365_ok.eligible);
         CHECK(m365_ok.record.evidence_class == EvidenceClass::ClassB_CryptoOrAuthoritative);
-        CHECK(m365_ok.record.abuse_contact == "abuse@messaging.microsoft.com");
+        CHECK(m365_ok.record.abuse_contact == "abuse@microsoft.com");
 
         auto m365_spoofed = m365_corroborated;
         m365_spoofed.resource_asn = 0U; // No matching Class A IP operator!

@@ -30,6 +30,7 @@ public:
     using ArfPreviewBuilder =
         std::function<dispatch::ArfBuildResult(int64_t target_id, core::MungeMode mode)>;
     using MungeModeProvider = std::function<std::optional<core::MungeMode>(int64_t target_id)>;
+    using ResumableCountProvider = std::function<std::size_t(int64_t)>;
     using ReporterFromProvider = std::function<std::string()>;
     using UserIdentitiesProvider = std::function<std::vector<core::UserIdentityRecord>()>;
 
@@ -53,6 +54,7 @@ public:
 
     void setArfPreviewBuilder(ArfPreviewBuilder builder);
     void setMungeModeProvider(MungeModeProvider provider);
+    void setResumableCountProvider(ResumableCountProvider provider);
     void setReporterFromProvider(ReporterFromProvider provider);
     void setUserIdentitiesProvider(UserIdentitiesProvider provider);
     void setCuratedPortalUrls(std::vector<std::string> urls);
@@ -61,6 +63,7 @@ public:
     [[nodiscard]] nuski::ui::TabBar& tabBar() noexcept { return *tab_bar_; }
     [[nodiscard]] nuski::ui::TreeView& hopsTree() noexcept { return *hops_tree_; }
     [[nodiscard]] nuski::ui::SegmentedControl& mungeControl() noexcept { return *munge_seg_; }
+    [[nodiscard]] nuski::ui::Button& retryFailedButton() noexcept { return *retry_failed_btn_; }
     [[nodiscard]] nuski::ui::Button& sendReportsButton() noexcept { return *send_reports_btn_; }
     [[nodiscard]] nuski::ui::StatusPill& progressBadge() noexcept { return *progress_badge_; }
     [[nodiscard]] nuski::ui::ProgressBar& progressBar() noexcept { return *progress_bar_; }
@@ -69,6 +72,7 @@ public:
     nuski::Signal<int64_t> holdTargetRequested;
     nuski::Signal<int64_t> selectAllTargetsRequested;
     nuski::Signal<int64_t> selectNoTargetsRequested;
+    nuski::Signal<int64_t> retryMessageFailedRequested;
     nuski::Signal<int64_t> sendMessageReportsRequested;
     nuski::Signal<std::string> trustMailhostRequested;
     nuski::Signal<std::string> suppressContactRequested;
@@ -110,6 +114,7 @@ private:
     nuski::ui::ScrollArea* checklist_scroll_ = nullptr;
     nuski::ui::FlexBox* checklist_items_ = nullptr;
     std::vector<ChecklistRowWidgets> checklist_rows_;
+    nuski::ui::Button* retry_failed_btn_ = nullptr;
     nuski::ui::Button* send_reports_btn_ = nullptr;
     nuski::ui::Label* target_meta_label_ = nullptr;
     nuski::ui::SegmentedControl* munge_seg_ = nullptr;
@@ -144,6 +149,7 @@ private:
 
     ArfPreviewBuilder arf_builder_;
     MungeModeProvider munge_mode_provider_;
+    ResumableCountProvider resumable_count_provider_;
     ReporterFromProvider reporter_from_provider_;
     UserIdentitiesProvider user_identities_provider_;
     std::vector<std::string> curated_portal_urls_;

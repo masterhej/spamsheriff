@@ -383,7 +383,7 @@ void SettingsDialog::buildProfilesTab(nuski::ui::FlexBox& page) {
         rate_lbl.flexShrink = 0.f;
 
         auto& rate = row.emplace<nuski::ui::SegmentedControl>(
-            std::vector<std::string>{"consumer", "dedicated"}, 0U);
+            std::vector<std::string>{"Standard (20/m)", "Dedicated (60/m)"}, 0U);
         rate.semanticId = "settings/profiles/rate";
         rate.accessibleName = "SMTP Rate Preset";
         rate.flexShrink = 0.f;
@@ -1005,7 +1005,11 @@ void SettingsDialog::loadProfileIntoForm(std::optional<int64_t> profile_id) {
         }
         editing_profile_id_ = p.id;
         if (prof_kind_) prof_kind_->select(p.kind == core::ProfileKind::Smtp ? 0U : 1U);
-        if (prof_rate_) prof_rate_->select(p.rate_preset == "dedicated" ? 1U : 0U);
+        if (prof_rate_) {
+            const bool dedicated = p.rate_preset == "dedicated" || p.rate_preset == "high" ||
+                                   p.rate_preset == "high_volume";
+            prof_rate_->select(dedicated ? 1U : 0U);
+        }
         if (prof_label_) prof_label_->setText(p.label);
         if (prof_host_) prof_host_->setText(p.host);
         if (prof_port_) prof_port_->setText(std::to_string(p.port));
