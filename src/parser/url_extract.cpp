@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -1702,4 +1702,4 @@ void UrlExtractor::addRawUri(
         raw_uri, source_context, base_url, opts, 0U, state, out);
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

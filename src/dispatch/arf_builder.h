@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 // Normalizes bare LF and bare CR to CRLF and strips NUL bytes.
 [[nodiscard]] std::string normalizeToCrlfNoNul(std::string_view input);
@@ -67,7 +67,7 @@ struct MungeResult {
 //     base64/quoted-printable text/* & text/html MIME parts, scrubs raw, URL-encoded,
 //     HTML-entity, base64/base64url, MD5/SHA1/SHA256 forms of user_identities and VERP
 //     tracking tokens, preserves ESP tenant/queue IDs, re-encodes cleanly to 7-bit safe
-//     MIME, and appends RFC 6590 X-Spamkiller-Redacted.
+//     MIME, and appends RFC 6590 X-SpamSheriff-Redacted.
 class PrivacyMunger {
 public:
     [[nodiscard]] static bool hasValidDkimOrArc(const core::AuthSummary& auth) noexcept;
@@ -250,4 +250,4 @@ public:
         SpawnFn spawn_override = nullptr);
 };
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

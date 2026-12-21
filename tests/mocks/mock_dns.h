@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::test {
+namespace spamsheriff::test {
 
 // Deterministic offline IDnsResolver for unit & corpus testing.
 // Supports both immediate synchronous callback delivery and deferred async queue mode
@@ -222,4 +222,4 @@ private:
     std::deque<std::function<void()>> pending_;
 };
 
-} // namespace spamkiller::test
+} // namespace spamsheriff::test

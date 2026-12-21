@@ -7,11 +7,13 @@
 #include <iosfwd>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 struct CliOptions {
+    std::string program_name = "spamsheriff";
     bool help_requested = false;
     bool version_requested = false;
     bool dry_run = false;
@@ -40,7 +42,8 @@ struct CliOptions {
     [[nodiscard]] bool ok() const noexcept { return parse_error.empty(); }
 
     [[nodiscard]] bool hasCliAction() const noexcept {
-        return analyze_path.has_value() ||
+        return help_requested || version_requested ||
+               analyze_path.has_value() ||
                calibrate_mailhosts_dir.has_value() ||
                arf_out_dir.has_value() ||
                watch_dir.has_value() ||
@@ -49,7 +52,7 @@ struct CliOptions {
     }
 };
 
-void printCliUsage(std::ostream& out);
+void printCliUsage(std::ostream& out, std::string_view program_name);
 
 [[nodiscard]] CliOptions parseCliArgs(int argc, const char* const* argv);
 
@@ -59,4 +62,4 @@ void printCliUsage(std::ostream& out);
     std::ostream& stdout_stream,
     std::ostream& stderr_stream);
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli

@@ -24,9 +24,9 @@
 #include <variant>
 #include <vector>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
-// Root 3-pane SPAMKILLER forensic cockpit shell.
+// Root 3-pane SpamSheriff forensic cockpit shell.
 // Inherits OverlayStack so modals (PasteDrawer, SettingsDialog, CommandPalette),
 // popup menus, toasts, and root FileDropEvent bubbling integrate cleanly.
 class AppShell : public nuski::ui::OverlayStack {
@@ -198,7 +198,7 @@ private:
     uint64_t send_batch_invocations_ = 0;
 };
 
-// Launches the native GPU-first SPAMKILLER GUI window.
+// Launches the native GPU-first SpamSheriff GUI window.
 [[nodiscard]] int runGuiShell(const cli::CliOptions& opts);
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

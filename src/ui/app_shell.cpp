@@ -15,7 +15,7 @@
 #include <iostream>
 #include <utility>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 namespace {
 
 void configureMonospaceFont(nuski::ui::UiContext& ctx) {
@@ -64,7 +64,7 @@ AppShell::AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui:
       ctx_(ctx),
       poster_(loop.poster()) {
     semanticId = "app_shell";
-    accessibleName = "SPAMKILLER Forensic Cockpit";
+    accessibleName = "SpamSheriff Forensic Cockpit";
 
     registerActions();
     buildChrome();
@@ -501,7 +501,7 @@ void AppShell::buildChrome() {
                 return prof->username;
             }
         }
-        return "abuse-reporter@spamkiller.local";
+        return "abuse-reporter@spamsheriff.local";
     });
     inspector.setUserIdentitiesProvider([this]() {
         return engine_.listUserIdentities();
@@ -1545,7 +1545,7 @@ int runGuiShell(const cli::CliOptions& opts) {
     cli::EngineFacade engine(std::move(engine_opts));
     std::string init_err;
     if (!engine.initialize(&init_err)) {
-        std::cerr << "Failed to initialize SPAMKILLER engine: " << init_err << "\n";
+        std::cerr << "Failed to initialize SpamSheriff engine: " << init_err << "\n";
         return 1;
     }
 
@@ -1564,8 +1564,8 @@ int runGuiShell(const cli::CliOptions& opts) {
 
     nuski::EventLoop loop;
     nuski::window::WindowConfig cfg;
-    cfg.title = "SPAMKILLER";
-    cfg.appId = "spamkiller";
+    cfg.title = "SpamSheriff";
+    cfg.appId = "spamsheriff";
     cfg.width = 1280;
     cfg.height = 800;
     cfg.minWidth = 1024;
@@ -1575,7 +1575,7 @@ int runGuiShell(const cli::CliOptions& opts) {
 
     auto win = nuski::window::Window::createNative(cfg, loop);
     if (!win) {
-        std::cerr << "Failed to create native SPAMKILLER window.\n";
+        std::cerr << "Failed to create native SpamSheriff window.\n";
         engine.shutdown();
         return 1;
     }
@@ -1664,4 +1664,4 @@ int runGuiShell(const cli::CliOptions& opts) {
     return 0;
 }
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

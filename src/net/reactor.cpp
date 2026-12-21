@@ -19,7 +19,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 namespace {
 
 thread_local const void* t_reactor_impl = nullptr;
@@ -482,4 +482,4 @@ uint64_t NetReactor::wakeupWriteCountForTest() const noexcept {
     return impl_ ? impl_->wakeup_writes.load(std::memory_order_relaxed) : 0U;
 }
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

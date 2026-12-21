@@ -1,65 +1,71 @@
-# SPAMKILLER
+# SpamSheriff
 
-Fast, local, native C++20 spam forensics, attribution, and abuse-reporting workbench built on [Nuski](https://github.com/cyberfracture/nuski) and [Whodis](https://github.com/masterhej/whodis).
+SpamSheriff is a native C++20 desktop app and command-line tool for investigating spam and reporting it to the operators responsible. Give it a raw email message to trace the delivery path, check sender authentication, and review the evidence for each proposed abuse report.
 
-SPAMKILLER parses raw email sources locally with zero cloud delay, walks the trusted `Received:` boundary, verifies SPF/DKIM/DMARC/ARC, attributes originating networks, hosting providers, registrars, ESPs, and SaaS drop-boxes through Whodis (RDAP/WHOIS/RWhois) and a curated directory of 158+ verified operators, enforces a 10-point safety policy against false reports, generates role-scoped RFC 5965 ARF complaints and webform dossiers, and dispatches single or batch reports directly through your own SMTP server.
+Messages are parsed and stored locally. Analysis can make DNS and [Whodis](https://github.com/masterhej/whodis) lookups for domains and IP addresses. Reports go through your own SMTP account or the operator's web portal.
 
-## Key Capabilities
+## What you can do
 
-- **Instant Local Ingestion & Clustering:** Paste raw email source (`Ctrl+Shift+V`), drag-and-drop `.eml`/`.mbox` files, watch a local folder, or pull from IMAP. Campaign clustering groups related waves automatically.
-- **Forensic Header & Auth Verification:** Calibrated trusted-mailhost boundary (`INJECTION_BOUNDARY`), FCrDNS, SPF, DKIM (including TCP fallback), ARC, DMARC organizational-domain suffix walking, and backscatter/NDR isolation.
-- **Accurate Attribution via Whodis:** Resolves originating IP networks, hosting providers, registrars, ESP tenants, and scam drop-box accounts via `whodis-gui-engine` with `/24` CIDR caching, registrar-parking IP filtering, and zero-ASN CDN detection.
-- **10-Point Safety Gate Engine:** Blocks joe-job/spoofed victims, self-hosted listwash desks, stale evidence, unauthenticated hops, and accidental self-reports. Suspicious targets are automatically marked `HELD`.
-- **Role-Scoped RFC 5965 ARF & Webform Dossiers:** Tailors report headers and evidence to each desk's responsibility (`Origin Network`, `Hosting Provider`, `Registrar`, `ESP`, `SaaS Drop-box`). Operators that reject emailed complaints route cleanly as `PORTAL` webform dossiers with 1-click **Copy Dossier** and **Open Portal**.
-- **Privacy Controls:** Switch between `DKIM-Safe` (preserves cryptographic validity while scrubbing unsigned PII) and `Strict Privacy` (redacts recipient PII everywhere).
-- **Direct SMTP Dispatch & Rate-Limit Recovery:** Built-in **Test Connection** (`SMTP OK` / TLS verification), live per-item send progress (`UNSENT` -> `SENDING` -> `SENT` / `ALL SENT`), single-message and batch **Report All**, rate-preset throttling, clean quota stop/resume, and 1-click **Ignore / OK**, **Whitelist**, and **Delete** with Undo.
-- **Dual Binary Delivery:** Full desktop GUI + CLI (`spamkiller`) and pure headless CLI (`spamkiller-cli`) with zero GUI dependencies.
+- **Collect messages.** Paste raw email, open or drop `.eml` and `.mbox` files, watch a directory, or pull from IMAP. SpamSheriff groups related messages into campaigns.
+- **Trace a message.** Walk the trusted `Received` chain and inspect SPF, DKIM, DMARC, ARC, and reverse DNS results.
+- **Review recipients.** Match networks, hosts, registrars, email services, and SaaS providers against the [abuse directory](data/abuse_routing.json). Ten policy checks flag cases such as spoofed senders and stale evidence for review.
+- **Redact and report.** Preview an RFC 5965 Abuse Reporting Format (ARF) draft for each recipient. DKIM-Safe preserves signed content, which can include personal information. Strict Privacy redacts configured identities more broadly and can invalidate signatures.
+- **Manage the queue.** Send approved reports individually or in batches, resume after a quota limit, ignore messages, or whitelist senders. For web-only desks, use **Copy Dossier** and **Open Portal**.
 
-## Building from Source
+## Build and test on Linux
 
-### Dependencies
+Install a C++20 compiler (GCC 13+ or Clang 17+), CMake 3.24+, Ninja, `pkg-config`, and development packages for `sqlite3`, `libcares`, `libcurl`, `openssl`, `libidn2`, and `zlib`. The tests use Python 3 for the mock Whodis engine.
 
-- C++20 compiler (GCC 13+ or Clang 17+), CMake 3.24+, Ninja, `pkg-config`
-- System libraries: `sqlite3`, `libcares`, `libcurl`, `openssl`, `libidn2`, `zlib`
-- [Nuski](https://github.com/cyberfracture/nuski) source checkout (`NUSKI_DIR`)
-- Optional (recommended): Go 1.22+ and [Whodis](https://github.com/masterhej/whodis) v2 checkout (`WHODIS_DIR`) to build `whodis-gui-engine` alongside SPAMKILLER
-
-### Configure, Build, and Test
+Set `NUSKI_DIR` to the root of a [Nuski](https://github.com/cyberfracture/nuski) checkout. To build `whodis-gui-engine` alongside SpamSheriff, also set `WHODIS_DIR` to the checkout containing `v2/go.mod` and install the Go version specified in that file. You can omit `WHODIS_DIR` and supply a prebuilt helper at runtime.
 
 ```bash
 export NUSKI_DIR=/path/to/nuski
-export WHODIS_DIR=/path/to/whodis   # optional; builds build/release/bin/whodis-gui-engine
+export WHODIS_DIR=/path/to/whodis  # optional
 
 cmake --preset release
-cmake --build --preset release -j
+cmake --build --preset release --parallel
 ctest --preset release --output-on-failure
 ```
 
-## Usage
+The build produces `build/release/bin/spamsheriff` (desktop and CLI) and `build/release/bin/spamsheriff-cli` (headless, without GUI dependencies). Both accept the same CLI options. The `debug` and `sanitize` presets are also available.
 
-### Desktop GUI
+## Getting started
 
-```bash
-./build/release/bin/spamkiller
-```
-
-### Headless CLI
+### Desktop
 
 ```bash
-# Analyze a single message or directory of .eml files
-./build/release/bin/spamkiller-cli --help
+./build/release/bin/spamsheriff
 ```
 
-Environment overrides for portable installations:
+Press **Ctrl+Shift+V** to paste a raw message or **Ctrl+O** to open files. In **Settings**, add your addresses under **Mailhosts & IDs** for redaction. Configure and test an SMTP profile under **SMTP / IMAP** before sending. Review the selected desks and evidence in the **Report** tab.
 
-- `SPAMKILLER_DATA_DIR` — override directory containing `abuse_routing.json`, `esp_signatures.json`, `saas_patterns.json`, `benign_domains.txt`, and `public_suffix_list.dat`
-- `SPAMKILLER_WHODIS_ENGINE` — override path to `whodis-gui-engine`
-- `SPAMKILLER_STATE_DIR` — override local SQLite state/cache directory (defaults to `$XDG_DATA_HOME/spamkiller`)
+### Command line
+
+Analyze a message and export eligible drafts without sending email. This example uses a separate state directory so existing messages stay out of the results.
+
+```bash
+workdir=$(mktemp -d)
+./build/release/bin/spamsheriff-cli --data-dir "$workdir/state" \
+  --analyze ./message.eml --dry-run --json --arf-out "$workdir/drafts"
+```
+
+You can pass a directory or an `.mbox` file to `--analyze`. A dry run still performs lookups and saves results. Use `--help` for the full list of options, including `--calibrate-mailhosts`, `--watch`, `--imap-pull`, `--send`, and `--resume`.
+
+## Configuration and upgrades
+
+SpamSheriff stores its databases, message blobs, and credential key in `$XDG_DATA_HOME/spamsheriff` or, by default, `~/.local/share/spamsheriff`. The `--data-dir` option takes precedence over the state directory environment variable.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `SPAMSHERIFF_STATE_DIR` | Use a specific directory for persistent state and cache files. |
+| `SPAMSHERIFF_DATA_DIR` | Look here first for the static files in [data/](data/), including the public suffix list and abuse directory. |
+| `SPAMSHERIFF_WHODIS_ENGINE` | Select a `whodis-gui-engine` executable. The default build places it beside the app when enabled. |
+| `SPAMSHERIFF_DNS_SERVERS` | Override the system resolver with a comma-separated list of DNS servers. |
+
+**Upgrading an existing installation.** Close the previous app and back up its entire state directory. To reuse your profiles and history, point `SPAMSHERIFF_STATE_DIR` at that directory or move it intact to the new default location before first launch. Keep `vault.key` with `state.db`. SpamSheriff can read the previous credential format and writes new credentials in version 2. Update launchers and scripts to use the new executable names and `SPAMSHERIFF_*` variables.
 
 ## License
 
 Copyright (C) 2026 Master Hej (`masterhej`)
 
-This program is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License** as published by the Free Software Foundation, **version 3** of the License (`AGPL-3.0-only`).
-
-See [LICENSE](LICENSE) for the full license text.
+SpamSheriff is free software under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).

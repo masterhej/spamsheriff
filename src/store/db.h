@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::store {
+namespace spamsheriff::store {
 
 namespace detail {
 
@@ -403,4 +403,4 @@ private:
     std::unique_ptr<nuski::SerialLane> state_lane_;
 };
 
-} // namespace spamkiller::store
+} // namespace spamsheriff::store

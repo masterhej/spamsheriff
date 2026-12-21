@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 // RFC 4616 SASL AUTH PLAIN implementation (ISmtpAuth seam).
 class SmtpAuthPlain final : public core::ISmtpAuth {
@@ -81,7 +81,7 @@ struct TlsClientConfig {
 };
 
 struct SmtpPoolOptions {
-    std::string ehlo_domain = "spamkiller.local";
+    std::string ehlo_domain = "spamsheriff.local";
     uint32_t max_messages_per_connection = 20U;
     std::chrono::milliseconds connect_timeout{10000};
     std::chrono::milliseconds command_timeout{30000};
@@ -235,4 +235,4 @@ private:
     std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

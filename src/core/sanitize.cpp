@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 namespace {
 
@@ -1011,4 +1011,4 @@ CanaryCheckResult detectCanaryDomain(
     return detectCanarySubdomain(res.subdomain_prefix, user_identities);
 }
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

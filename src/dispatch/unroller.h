@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 // Strict globally-routable unicast SSRF allowlist:
 // Blocks 0.0.0.0/8, 127/8, 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16,
@@ -123,4 +123,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

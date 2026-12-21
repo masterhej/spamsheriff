@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -833,4 +833,4 @@ std::vector<SplitMessage> splitMultiPaste(
     return out;
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

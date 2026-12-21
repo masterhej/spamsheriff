@@ -43,7 +43,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 struct EngineOptions {
     std::filesystem::path data_dir;
@@ -109,7 +109,7 @@ struct DispatchItemResult {
     dispatch::SmtpSendResult smtp_result;
 };
 
-// Concrete 3-phase async SPAMKILLER EngineFacade with zero UI dependencies:
+// Concrete 3-phase async SpamSheriff EngineFacade with zero UI dependencies:
 //   - Plane 3A: bounded credit-fed nuski::ThreadPool for Phase A (parse/walk/prehash)
 //               and Phase C (crypto verify / 10-point policy / cluster / persist)
 //   - Plane 2:  dedicated net::NetReactor driving non-blocking Phase B async DNS,
@@ -536,4 +536,4 @@ private:
     std::atomic<uint64_t> metric_whodis_targets_queried_{0};
 };
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli

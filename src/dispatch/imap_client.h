@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 struct ImapFetchedMessage {
     uint32_t uid = 0;
@@ -109,4 +109,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

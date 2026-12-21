@@ -27,7 +27,7 @@
 #include <vector>
 #include <signal.h>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 namespace {
 
 using nuski::core::JsonValue;
@@ -2176,4 +2176,4 @@ std::string WhodisClient::stderrTailForTest() const {
     return future.get();
 }
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

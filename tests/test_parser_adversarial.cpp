@@ -38,7 +38,7 @@ void checkImpl(bool cond, const char* expr, int line) {
 #define CHECK(expr) checkImpl(static_cast<bool>(expr), #expr, __LINE__)
 
 std::filesystem::path fixturePath(std::string_view rel) {
-    return std::filesystem::path(SPAMKILLER_TEST_FIXTURES_DIR) / "adversarial" / rel;
+    return std::filesystem::path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "adversarial" / rel;
 }
 
 std::string readWholeFile(const std::filesystem::path& p) {
@@ -52,7 +52,7 @@ bool hasWarning(const std::vector<std::string>& warnings, std::string_view targe
     return std::find(warnings.begin(), warnings.end(), target) != warnings.end();
 }
 
-bool hasUrlHost(const std::vector<spamkiller::core::ExtractedUrl>& urls, std::string_view host) {
+bool hasUrlHost(const std::vector<spamsheriff::core::ExtractedUrl>& urls, std::string_view host) {
     for (const auto& u : urls) {
         if (u.host_ascii == host) {
             return true;
@@ -61,8 +61,8 @@ bool hasUrlHost(const std::vector<spamkiller::core::ExtractedUrl>& urls, std::st
     return false;
 }
 
-const spamkiller::core::ExtractedUrl* findUrlByHost(
-    const std::vector<spamkiller::core::ExtractedUrl>& urls,
+const spamsheriff::core::ExtractedUrl* findUrlByHost(
+    const std::vector<spamsheriff::core::ExtractedUrl>& urls,
     std::string_view host) {
     for (const auto& u : urls) {
         if (u.host_ascii == host) {
@@ -85,7 +85,7 @@ std::vector<uint8_t> zlibCompressBytes(std::span<const uint8_t> input, int level
 }
 
 void testIngestSplitter() {
-    using namespace spamkiller::parser;
+    using namespace spamsheriff::parser;
 
     // 1. Strict RFC 4155 "From " line validation
     CHECK(isRfc4155FromLine("From user@example.com Fri Dec 18 10:00:00 2026"));
@@ -223,10 +223,10 @@ void testIngestSplitter() {
 }
 
 void testMimeParserAndHardCaps(
-    const spamkiller::core::PslLookup& psl,
-    const spamkiller::parser::UrlExtractor& url_ext,
-    const spamkiller::parser::EspRuleEngine& esp_eng) {
-    using namespace spamkiller::parser;
+    const spamsheriff::core::PslLookup& psl,
+    const spamsheriff::parser::UrlExtractor& url_ext,
+    const spamsheriff::parser::EspRuleEngine& esp_eng) {
+    using namespace spamsheriff::parser;
 
     MimeParser parser;
     ParseOptions opts;
@@ -239,7 +239,7 @@ void testMimeParserAndHardCaps(
         const std::string raw = readWholeFile(fixturePath("smuggling_ics_svg.eml"));
         const auto parsed = parser.parse(raw, opts);
 
-        CHECK(parsed.sha256_hex == spamkiller::core::sha256Hex(raw));
+        CHECK(parsed.sha256_hex == spamsheriff::core::sha256Hex(raw));
         CHECK(parsed.raw_size == raw.size());
         CHECK(!parsed.has_duplicate_or_multi_from);
         CHECK(parsed.from_address == "security@phish-mailer.example");
@@ -256,7 +256,7 @@ void testMimeParserAndHardCaps(
             CHECK(h.raw_span.offset + h.raw_span.length <= raw.size());
             CHECK(h.name_span.offset + h.name_span.length <= raw.size());
             CHECK(h.value_span.offset + h.value_span.length <= raw.size());
-            CHECK(spamkiller::core::toLowerAscii(
+            CHECK(spamsheriff::core::toLowerAscii(
                       std::string_view(raw).substr(h.name_span.offset, h.name_span.length)) ==
                   h.name_lower);
         }
@@ -326,7 +326,7 @@ void testMimeParserAndHardCaps(
         CHECK(p.has_nul_bytes);
         CHECK(p.has_8bit_octets);
         CHECK(p.has_overlong_lines);
-        CHECK(spamkiller::core::isValidUtf8(p.subject_utf8));
+        CHECK(spamsheriff::core::isValidUtf8(p.subject_utf8));
         // Must serialize cleanly via Nuski JsonValue without throwing!
         bool threw = false;
         try {
@@ -593,9 +593,9 @@ void testMimeParserAndHardCaps(
 }
 
 void testUrlDeobfuscator(
-    const spamkiller::core::PslLookup& psl,
-    const spamkiller::parser::UrlExtractor& ext) {
-    using namespace spamkiller::parser;
+    const spamsheriff::core::PslLookup& psl,
+    const spamsheriff::parser::UrlExtractor& ext) {
+    using namespace spamsheriff::parser;
     const std::vector<std::string> user_ids = {"alice.victim@example.org"};
 
     // 1. HTML entities + zero-width/control chars
@@ -741,7 +741,7 @@ void testUrlDeobfuscator(
     // 7. Recursive HTML smuggling depth <= 3 & <= 256 KiB cap
     {
         auto b64 = [](std::string_view s) {
-            return spamkiller::core::base64Encode(std::span<const uint8_t>(
+            return spamsheriff::core::base64Encode(std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(s.data()), s.size()));
         };
         std::string lvl4 = "<a href=\"https://depth4-blocked.evil.example/\">d4</a>";
@@ -835,9 +835,9 @@ void testUrlDeobfuscator(
 }
 
 void testPdfLinksAndBombs(
-    const spamkiller::core::PslLookup& psl,
-    const spamkiller::parser::UrlExtractor& ext) {
-    using namespace spamkiller::parser;
+    const spamsheriff::core::PslLookup& psl,
+    const spamsheriff::parser::UrlExtractor& ext) {
+    using namespace spamsheriff::parser;
 
     // 1. Valid PDF with uncompressed /URI (...), /URI <hex>, FlateDecode stream, and /ObjStm
     {
@@ -880,7 +880,7 @@ void testPdfLinksAndBombs(
         CHECK(containsUri("https://pdf-objstm-hex.evil.example"));
 
         // Also test PDF attached inside a MIME message
-        const std::string pdf_b64 = spamkiller::core::base64Encode(std::span<const uint8_t>(
+        const std::string pdf_b64 = spamsheriff::core::base64Encode(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(pdf.data()), pdf.size()));
         const std::string eml =
             "From: sender@evil.example\r\n"
@@ -964,10 +964,10 @@ void testPdfLinksAndBombs(
 }
 
 void testEspAndSaasRules(
-    const spamkiller::core::PslLookup& psl,
-    const spamkiller::parser::UrlExtractor& ext,
-    const spamkiller::parser::EspRuleEngine& eng) {
-    using namespace spamkiller::parser;
+    const spamsheriff::core::PslLookup& psl,
+    const spamsheriff::parser::UrlExtractor& ext,
+    const spamsheriff::parser::EspRuleEngine& eng) {
+    using namespace spamsheriff::parser;
 
     CHECK(eng.espProviderCount() >= 12U);
     CHECK(eng.compromisedMarkerCount() >= 7U);
@@ -1092,7 +1092,7 @@ void testEspAndSaasRules(
         {"https://app.box.com/s/test", "box"},
         {"https://sample.figma.site/test", "figma"},
     };
-    std::vector<spamkiller::core::ExtractedUrl> norm_urls;
+    std::vector<spamsheriff::core::ExtractedUrl> norm_urls;
     for (const auto& [url_str, expected_pid] : saas_urls) {
         (void)expected_pid;
         auto nu = ext.normalizeUrl(url_str, "text/html", {}, &psl);
@@ -1128,7 +1128,7 @@ void testEspAndSaasRules(
     // 4. SparkPost X-MSFBL base64 JSON customer_id decoding (with whitespace & subaccount_id)
     {
         auto b64 = [](std::string_view s) {
-            return spamkiller::core::base64Encode(std::span<const uint8_t>(
+            return spamsheriff::core::base64Encode(std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(s.data()), s.size()));
         };
         const std::string sp_json = R"({"r":"victim@corp.example","customer_id":"8845","subaccount_id":"0"})";
@@ -1225,10 +1225,10 @@ void testEspAndSaasRules(
 }
 
 void testCorpusHardeningParser(
-    const spamkiller::core::PslLookup& psl,
-    const spamkiller::parser::UrlExtractor& ext,
-    const spamkiller::parser::EspRuleEngine& eng) {
-    using namespace spamkiller::parser;
+    const spamsheriff::core::PslLookup& psl,
+    const spamsheriff::parser::UrlExtractor& ext,
+    const spamsheriff::parser::EspRuleEngine& eng) {
+    using namespace spamsheriff::parser;
 
     MimeParser mp;
     ParseOptions opts;
@@ -1240,7 +1240,7 @@ void testCorpusHardeningParser(
     {
         // Big5 bytes 0xA4 0xA4 0xA4 0xE5 == UTF-8 "中文" (\xE4\xB8\xAD\xE6\x96\x87)
         const std::string big5_bytes = std::string("Promo ") + "\xA4\xA4\xA4\xE5" + " Offer";
-        const std::string b64 = spamkiller::core::base64Encode(std::span<const uint8_t>(
+        const std::string b64 = spamsheriff::core::base64Encode(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(big5_bytes.data()), big5_bytes.size()));
         const std::string raw =
             "From: deals@charset.example\r\n"
@@ -1350,7 +1350,7 @@ void testCorpusHardeningParser(
 }
 
 void testCampaignClusterer() {
-    using namespace spamkiller::parser;
+    using namespace spamsheriff::parser;
 
     // 1. 64-bit Charikar SimHash & 4x16-bit LSH band Pigeonhole guarantee
     const std::string common_body =
@@ -1480,7 +1480,7 @@ void testCampaignClusterer() {
     // A single corroborated weak match must not tie the votes of a persisted campaign.
     {
         CampaignClusterer clusterer;
-        spamkiller::core::CampaignSummary saved;
+        spamsheriff::core::CampaignSummary saved;
         saved.cluster_id = "persisted";
         saved.msg_count = 1000;
         saved.simhash64 = sh_a | 1ULL;
@@ -1547,19 +1547,19 @@ void testCampaignClusterer() {
 } // namespace
 
 int main() {
-    spamkiller::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime();
 
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
-    spamkiller::core::PslLookup psl;
+    spamsheriff::core::PslLookup psl;
     std::string err;
     CHECK(psl_path.has_value() && psl.loadFromFile(*psl_path, &err));
 
-    spamkiller::parser::UrlExtractor url_ext;
+    spamsheriff::parser::UrlExtractor url_ext;
     CHECK(url_ext.loadDefaultBenignDomains(&err));
     CHECK(url_ext.benignDomainCount() > 20U);
 
-    spamkiller::parser::EspRuleEngine esp_eng;
+    spamsheriff::parser::EspRuleEngine esp_eng;
     CHECK(esp_eng.loadDefaults(&err));
 
     testIngestSplitter();

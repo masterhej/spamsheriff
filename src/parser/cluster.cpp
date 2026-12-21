@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -998,4 +998,4 @@ std::vector<AsnSnowshoeEntry> CampaignClusterer::asnSnowshoeSummary() const {
     return out;
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

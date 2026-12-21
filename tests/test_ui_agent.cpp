@@ -41,7 +41,7 @@
 
 namespace {
 
-using namespace spamkiller;
+using namespace spamsheriff;
 using nuski::core::JsonValue;
 
 int g_failures = 0;
@@ -63,7 +63,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamkiller_ui_agent_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_ui_agent_" + tag + "_" + std::to_string(::getpid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -248,17 +248,17 @@ struct TestHarness {
 
         engine = std::make_unique<cli::EngineFacade>(std::move(opts));
         std::string err;
-        const char* data_dir = std::getenv("SPAMKILLER_DATA_DIR");
+        const char* data_dir = std::getenv("SPAMSHERIFF_DATA_DIR");
         const std::string saved_dir = data_dir ? data_dir : "";
         const bool had_dir = data_dir != nullptr;
         if (synthetic_freemail) {
             writeFile(dir.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
-            CHECK(::setenv("SPAMKILLER_DATA_DIR", dir.path.c_str(), 1) == 0);
+            CHECK(::setenv("SPAMSHERIFF_DATA_DIR", dir.path.c_str(), 1) == 0);
         }
         const bool ok = engine->initialize(&err);
         if (synthetic_freemail) {
-            if (had_dir) CHECK(::setenv("SPAMKILLER_DATA_DIR", saved_dir.c_str(), 1) == 0);
-            else CHECK(::unsetenv("SPAMKILLER_DATA_DIR") == 0);
+            if (had_dir) CHECK(::setenv("SPAMSHERIFF_DATA_DIR", saved_dir.c_str(), 1) == 0);
+            else CHECK(::unsetenv("SPAMSHERIFF_DATA_DIR") == 0);
         }
         if (!ok) {
             std::cerr << "Engine initialize failed: " << err << "\n";
@@ -290,6 +290,7 @@ struct TestHarness {
 
 void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     TestHarness h("drop_paste", font);
+    CHECK(h.shell->accessibleName == "SpamSheriff Forensic Cockpit");
 
     // (a) Synthetic FileDropEvent ingests .eml file into QueueTableView
     const auto eml_path = h.dir.path / "dropped.eml";

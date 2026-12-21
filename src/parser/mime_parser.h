@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 struct ParseLimits {
     std::size_t max_raw_bytes = 25U * 1024U * 1024U;        // 25 MiB raw cap
@@ -70,4 +70,4 @@ public:
         const ParseOptions& options = {}) const;
 };
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

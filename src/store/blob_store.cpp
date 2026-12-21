@@ -15,7 +15,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace spamkiller::store {
+namespace spamsheriff::store {
 
 namespace {
 
@@ -413,4 +413,4 @@ BlobStoreStats BlobStore::stats() const {
     };
 }
 
-} // namespace spamkiller::store
+} // namespace spamsheriff::store

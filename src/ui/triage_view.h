@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 // Sanitizes untrusted display strings to printable ASCII so every rendered glyph is
 // guaranteed present in standard Latin fonts (zero missing-glyph tofu).
@@ -113,4 +113,4 @@ private:
     std::string active_filter_{kFilterAll};
 };
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

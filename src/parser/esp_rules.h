@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 // Declarative ESP / compromised-host / SaaS attribution rule engine backed by
 // data/esp_signatures.json and data/saas_patterns.json via nuski::core::JsonValue.
@@ -89,4 +89,4 @@ private:
     std::vector<SaasPatternRule> saas_patterns_;
 };
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

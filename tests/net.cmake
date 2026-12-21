@@ -1,6 +1,6 @@
 add_executable(test_net_whodis "${CMAKE_CURRENT_LIST_DIR}/test_net_whodis.cpp")
-target_link_libraries(test_net_whodis PRIVATE spamkiller_core spamkiller_warnings)
+target_link_libraries(test_net_whodis PRIVATE spamsheriff_core spamsheriff_warnings)
 target_compile_definitions(test_net_whodis PRIVATE
-  SPAMKILLER_MOCK_WHODIS_ENGINE="${CMAKE_CURRENT_LIST_DIR}/mocks/mock_whodis_engine.py"
+  SPAMSHERIFF_MOCK_WHODIS_ENGINE="${CMAKE_CURRENT_LIST_DIR}/mocks/mock_whodis_engine.py"
 )
 add_test(NAME test_net_whodis COMMAND test_net_whodis)

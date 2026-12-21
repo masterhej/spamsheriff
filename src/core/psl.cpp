@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 namespace {
 
@@ -362,4 +362,4 @@ bool PslLookup::isPublicSuffix(
     return !res.public_suffix.empty() && res.registrable_domain.empty();
 }
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

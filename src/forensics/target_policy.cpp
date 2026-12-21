@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 namespace {
 
@@ -1609,4 +1609,4 @@ PolicyEvaluationOutput TargetPolicyEngine::evaluateAll(
     return out;
 }
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

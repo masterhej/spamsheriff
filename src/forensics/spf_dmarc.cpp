@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 namespace {
 
@@ -1300,4 +1300,4 @@ void evaluateDmarcAsync(
     machine->stepWalk();
 }
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

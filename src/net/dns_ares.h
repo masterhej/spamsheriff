@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 
 struct DnsAresOptions {
     // c-ares CSV entries. Ports are supported in the c-ares 1.34 syntax
@@ -89,4 +89,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

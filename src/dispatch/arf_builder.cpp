@@ -27,7 +27,7 @@
 
 extern char** environ;
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 namespace {
 
@@ -1047,7 +1047,7 @@ std::string mungeStrictMimeEntity(
         new_headers.append("Content-Transfer-Encoding: quoted-printable\r\n");
     }
     if (is_top_level) {
-        new_headers.append("X-Spamkiller-Redacted: pii-scrubbed (DKIM invalidated)\r\n");
+        new_headers.append("X-SpamSheriff-Redacted: pii-scrubbed (DKIM invalidated)\r\n");
     }
 
     std::string result = std::move(new_headers);
@@ -1609,7 +1609,7 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     // Generate ARF Message-ID if not supplied.
     std::string msg_id = core::stripCrLf(trimAscii(req.message_id));
     if (msg_id.empty()) {
-        std::string domain = "spamkiller.local";
+        std::string domain = "spamsheriff.local";
         const std::size_t at = from_clean.find('@');
         if (at != std::string::npos && at + 1U < from_clean.size()) {
             domain = from_clean.substr(at + 1U);
@@ -1784,7 +1784,7 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
             ? std::string("abuse")
             : core::stripCrLf(req.feedback_type);
         p2 << "Feedback-Type: " << fb_type << "\r\n";
-        p2 << "User-Agent: SPAMKILLER/1.0\r\n";
+        p2 << "User-Agent: SpamSheriff/" << SPAMSHERIFF_VERSION << "\r\n";
         p2 << "Version: 1\r\n";
 
         if (!req.original_mail_from.empty()) {
@@ -2223,4 +2223,4 @@ bool WebformDossierExporter::openCuratedPortal(
     return true;
 }
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

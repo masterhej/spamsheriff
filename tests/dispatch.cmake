@@ -6,7 +6,7 @@ target_include_directories(test_dispatch_loopback PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}"
 )
 target_link_libraries(test_dispatch_loopback PRIVATE
-  spamkiller_core
-  spamkiller_warnings
+  spamsheriff_core
+  spamsheriff_warnings
 )
 add_test(NAME test_dispatch_loopback COMMAND test_dispatch_loopback)

@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <utility>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 namespace {
 
 std::size_t utf8CodepointCount(std::string_view s) noexcept {
@@ -263,7 +263,7 @@ bool SecretLineEdit::onKey(const nuski::window::KeyEvent& e, nuski::ui::UiContex
 // --- SettingsDialog ---
 
 SettingsDialog::SettingsDialog(cli::EngineFacade* engine, nuski::EventLoop* loop)
-    : nuski::ui::ModalDialog("SPAMKILLER Settings"), engine_(engine), loop_(loop) {
+    : nuski::ui::ModalDialog("SpamSheriff Settings"), engine_(engine), loop_(loop) {
     semanticId = "settings_dialog";
     states.focusable = false;
     preferred = {800.f, 640.f};
@@ -1659,4 +1659,4 @@ void SettingsDialog::refreshAutomationStatus() {
     }
 }
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

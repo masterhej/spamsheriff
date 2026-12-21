@@ -1,6 +1,6 @@
 #pragma once
 
-namespace spamkiller::store {
+namespace spamsheriff::store {
 
 inline constexpr const char* kCacheSchemaSql = R"SQL(
 CREATE TABLE IF NOT EXISTS intel_cache (
@@ -215,4 +215,4 @@ CREATE TABLE IF NOT EXISTS imap_cursors (
 );
 )SQL";
 
-} // namespace spamkiller::store
+} // namespace spamsheriff::store

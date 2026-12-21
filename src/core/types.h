@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 enum class OpSecMode {
     Passive = 0,
@@ -705,4 +705,4 @@ struct MessageDetail {
     std::string redacted_transcript;
 };
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

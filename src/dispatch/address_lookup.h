@@ -6,7 +6,7 @@
 #include <memory>
 #include <utility>
 
-namespace spamkiller::dispatch::detail {
+namespace spamsheriff::dispatch::detail {
 
 // Called on NetReactor. Keep DNS off the blocking system resolver and collect
 // both families before the caller chooses a connection address.
@@ -49,4 +49,4 @@ private:
     std::unique_ptr<net::DnsAresClient> resolver_;
 };
 
-} // namespace spamkiller::dispatch::detail
+} // namespace spamsheriff::dispatch::detail

@@ -14,7 +14,7 @@
 #include <thread>
 #include <utility>
 
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 namespace {
 
@@ -964,7 +964,7 @@ bool EngineFacade::initialize(std::string* error) {
         dns_opts.user_identities = snapshotUserIdentityStrings();
         if (!options_.dns_servers.empty()) {
             dns_opts.servers = options_.dns_servers;
-        } else if (const char* env_dns = std::getenv("SPAMKILLER_DNS_SERVERS");
+        } else if (const char* env_dns = std::getenv("SPAMSHERIFF_DNS_SERVERS");
                    env_dns != nullptr && env_dns[0] != '\0') {
             std::string_view sv(env_dns);
             std::size_t pos = 0;
@@ -1366,7 +1366,7 @@ void EngineFacade::runPhaseARawMessage(
 
     // Pure-CPU top-down Received: trust-boundary walk.
     // On first run (0 calibrated DirectIngress mailhosts) for user-submitted spam,
-    // infer the external injection boundary automatically so SPAMKILLER works out-of-the-box
+    // infer the external injection boundary automatically so SpamSheriff works out-of-the-box
     // while keeping Auto-Send strictly locked until the user trusts/calibrates their mailhost.
     bool has_direct_mailhost = false;
     for (const auto& mh : ctx->mailhosts) {
@@ -4711,7 +4711,7 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
     }
 
     // Extract per-target IP/domain/resource scope persisted in reasons_json (with safe
-    // fallback from operator_name for targets created by older versions of SPAMKILLER).
+    // fallback from operator_name for targets created by older versions of SpamSheriff).
     std::vector<std::string> target_ips;
     std::vector<std::string> target_domains;
     std::vector<std::string> target_resources;
@@ -4948,6 +4948,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
     const std::filesystem::path& out_dir,
     std::optional<core::MungeMode> requested_munge,
     std::string* error) const {
+    if (error != nullptr) error->clear();
     if (out_dir.empty()) {
         if (error != nullptr) {
             *error = "output directory is empty";
@@ -4975,6 +4976,9 @@ std::size_t EngineFacade::writeArfDraftsToDir(
             }
             const auto arf = buildArfForTarget(t.id, requested_munge);
             if (!arf.ok) {
+                if (error != nullptr && error->empty()) {
+                    *error = "failed to build draft for target " + std::to_string(t.id) + ": " + arf.error;
+                }
                 continue;
             }
             const std::filesystem::path file_path =
@@ -4982,9 +4986,12 @@ std::size_t EngineFacade::writeArfDraftsToDir(
             std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
             if (ofs.is_open()) {
                 ofs.write(arf.rfc5322_message.data(), static_cast<std::streamsize>(arf.rfc5322_message.size()));
-                if (ofs.good()) {
-                    ++written;
-                }
+                ofs.close();
+            }
+            if (ofs) {
+                ++written;
+            } else if (error != nullptr && error->empty()) {
+                *error = "failed to write draft: " + file_path.string();
             }
         }
     }
@@ -6491,4 +6498,4 @@ std::string EngineFacade::resolveReporterFromEmail(int64_t smtp_profile_id) cons
     return "abuse-reporter@localhost.invalid";
 }
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli

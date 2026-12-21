@@ -6,7 +6,7 @@
 
 #include <string>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 // Modal dialog opened via Ctrl+Shift+V or toolbar Paste action for ingesting
 // single or multi-message raw RFC 5322 email source.
@@ -29,4 +29,4 @@ private:
     nuski::ui::Button* cancel_btn_ = nullptr;
 };
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

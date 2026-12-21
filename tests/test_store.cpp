@@ -50,7 +50,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         const auto base = std::filesystem::temp_directory_path();
-        path = base / ("spamkiller_test_" + tag + "_" +
+        path = base / ("spamsheriff_test_" + tag + "_" +
                        std::to_string(::getpid()) + "_" +
                        std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
@@ -80,11 +80,11 @@ unsigned int getPosixMode(const std::filesystem::path& p) {
 }
 
 void testPathsAndDataAssets() {
-    spamkiller::core::initProcessRuntime();
-    spamkiller::core::initProcessRuntime(); // idempotent
+    spamsheriff::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime(); // idempotent
 
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
-    const auto psl_path_prefixed = spamkiller::core::resolveAssetPath("data/public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path_prefixed = spamsheriff::core::resolveAssetPath("data/public_suffix_list.dat");
     CHECK(psl_path.has_value());
     CHECK(psl_path_prefixed.has_value());
     if (psl_path && psl_path_prefixed) {
@@ -93,7 +93,7 @@ void testPathsAndDataAssets() {
 
     // Verify all declarative JSON data tables exist and parse cleanly with Nuski JsonValue
     for (const char* json_asset : {"esp_signatures.json", "saas_patterns.json", "abuse_routing.json"}) {
-        const auto asset = spamkiller::core::resolveAssetPath(json_asset);
+        const auto asset = spamsheriff::core::resolveAssetPath(json_asset);
         CHECK(asset.has_value());
         if (asset) {
             const std::string content = readWholeFile(*asset);
@@ -105,21 +105,21 @@ void testPathsAndDataAssets() {
         }
     }
 
-    const auto benign = spamkiller::core::resolveAssetPath("benign_domains.txt");
+    const auto benign = spamsheriff::core::resolveAssetPath("benign_domains.txt");
     CHECK(benign.has_value());
 
-    // Test SPAMKILLER_DATA_DIR override precedence
+    // Test SPAMSHERIFF_DATA_DIR override precedence
     TempDir override_dir("asset_override");
     {
         std::ofstream ofs(override_dir.path / "custom_probe.txt");
         ofs << "override-ok\n";
     }
-    const char* prev_env = std::getenv("SPAMKILLER_DATA_DIR");
+    const char* prev_env = std::getenv("SPAMSHERIFF_DATA_DIR");
     std::string saved_env = (prev_env != nullptr) ? std::string(prev_env) : std::string();
     const bool had_env = (prev_env != nullptr);
 
-    ::setenv("SPAMKILLER_DATA_DIR", override_dir.path.c_str(), 1);
-    const auto found_override = spamkiller::core::resolveAssetPath("custom_probe.txt");
+    ::setenv("SPAMSHERIFF_DATA_DIR", override_dir.path.c_str(), 1);
+    const auto found_override = spamsheriff::core::resolveAssetPath("custom_probe.txt");
     CHECK(found_override.has_value());
     if (found_override) {
         CHECK(readWholeFile(*found_override) == "override-ok\n");
@@ -128,35 +128,35 @@ void testPathsAndDataAssets() {
     // Directories must be rejected as asset or engine file candidates
     std::error_code dir_ec;
     std::filesystem::create_directories(override_dir.path / "dir_not_a_file", dir_ec);
-    CHECK(!spamkiller::core::resolveAssetPath("dir_not_a_file").has_value());
+    CHECK(!spamsheriff::core::resolveAssetPath("dir_not_a_file").has_value());
 
-    const char* prev_engine_env = std::getenv("SPAMKILLER_WHODIS_ENGINE");
+    const char* prev_engine_env = std::getenv("SPAMSHERIFF_WHODIS_ENGINE");
     std::string saved_engine_env = (prev_engine_env != nullptr) ? std::string(prev_engine_env) : std::string();
     const bool had_engine_env = (prev_engine_env != nullptr);
-    ::setenv("SPAMKILLER_WHODIS_ENGINE", (override_dir.path / "dir_not_a_file").c_str(), 1);
-    const auto engine_cand = spamkiller::core::resolveWhodisEnginePath();
+    ::setenv("SPAMSHERIFF_WHODIS_ENGINE", (override_dir.path / "dir_not_a_file").c_str(), 1);
+    const auto engine_cand = spamsheriff::core::resolveWhodisEnginePath();
     if (engine_cand.has_value()) {
         CHECK(std::filesystem::is_regular_file(*engine_cand));
     }
     if (had_engine_env) {
-        ::setenv("SPAMKILLER_WHODIS_ENGINE", saved_engine_env.c_str(), 1);
+        ::setenv("SPAMSHERIFF_WHODIS_ENGINE", saved_engine_env.c_str(), 1);
     } else {
-        ::unsetenv("SPAMKILLER_WHODIS_ENGINE");
+        ::unsetenv("SPAMSHERIFF_WHODIS_ENGINE");
     }
 
     if (had_env) {
-        ::setenv("SPAMKILLER_DATA_DIR", saved_env.c_str(), 1);
+        ::setenv("SPAMSHERIFF_DATA_DIR", saved_env.c_str(), 1);
     } else {
-        ::unsetenv("SPAMKILLER_DATA_DIR");
+        ::unsetenv("SPAMSHERIFF_DATA_DIR");
     }
 }
 
 void testSanitizeUtf8AndJson() {
-    using spamkiller::core::isValidUtf8;
-    using spamkiller::core::sanitizeUtf8;
-    using spamkiller::core::sha256Hex;
-    using spamkiller::core::shannonEntropy;
-    using spamkiller::core::stripCrLf;
+    using spamsheriff::core::isValidUtf8;
+    using spamsheriff::core::sanitizeUtf8;
+    using spamsheriff::core::sha256Hex;
+    using spamsheriff::core::shannonEntropy;
+    using spamsheriff::core::stripCrLf;
 
     // Valid UTF-8 preserved unchanged
     const std::string valid_utf8 = "Hello, M\xC3\xBCnchen \xE2\x9C\x93 \xF0\x9F\x9A\x80";
@@ -217,11 +217,11 @@ void testSanitizeUtf8AndJson() {
 }
 
 void testDomainCanonicalizationPslAndCanary() {
-    using spamkiller::core::canonicalizeDomain;
-    using spamkiller::core::detectCanaryDomain;
-    using spamkiller::core::detectCanarySubdomain;
-    using spamkiller::core::md5Hex;
-    using spamkiller::core::PslLookup;
+    using spamsheriff::core::canonicalizeDomain;
+    using spamsheriff::core::detectCanaryDomain;
+    using spamsheriff::core::detectCanarySubdomain;
+    using spamsheriff::core::md5Hex;
+    using spamsheriff::core::PslLookup;
 
     // ASCII canonicalization
     const auto c1 = canonicalizeDomain("  EXAMPLE.COM. ");
@@ -263,7 +263,7 @@ void testDomainCanonicalizationPslAndCanary() {
     CHECK(!canonicalizeDomain("bad domain.com").valid);
 
     // Load bundled Mozilla Public Suffix List
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
     PslLookup psl;
     std::string psl_err;
@@ -380,11 +380,23 @@ void testDomainCanonicalizationPslAndCanary() {
 }
 
 void testSecretVault() {
-    using spamkiller::core::SecretVault;
+    using spamsheriff::core::SecretVault;
 
     TempDir dir("vault");
     const auto salt_path = dir.path / "vault.salt";
     const auto keyfile_path = dir.path / "vault.key";
+
+    // Synthetic credential saved by the last v1 build before the rename.
+    {
+        SecretVault legacy;
+        const std::array<uint8_t, SecretVault::kSaltBytes> salt{};
+        CHECK(legacy.unlockWithPassphrase("test-only", salt, 1024, 8, 1));
+        constexpr auto saved = "AU7Y0Yw3krkVd+5dIMbpHMFbCHJziB7doryqZg1BJrKHAJ0t";
+        const auto secret = legacy.decrypt(42, "password", saved);
+        CHECK(secret && secret->view() == "example");
+        CHECK(!legacy.decrypt(43, "password", saved));
+        CHECK(!legacy.decrypt(42, "other", saved));
+    }
 
     // 1. Passphrase mode (EVP_PBE_scrypt)
     SecretVault v_pass;
@@ -400,6 +412,12 @@ void testSecretVault() {
     CHECK(ct2.has_value());
     if (ct1 && ct2) {
         CHECK(*ct1 != *ct2); // Fresh random 96-bit IV each call
+        auto envelope = spamsheriff::core::base64Decode(*ct1);
+        CHECK(envelope && !envelope->empty() && envelope->front() == 2);
+        if (envelope && !envelope->empty()) {
+            envelope->front() = 1;
+            CHECK(!v_pass.decrypt(42, "smtp_password", spamsheriff::core::base64Encode(*envelope)));
+        }
 
         const auto pt = v_pass.decrypt(42, "smtp_password", *ct1, &err);
         CHECK(pt.has_value());
@@ -623,7 +641,7 @@ void testSecretVault() {
 
         const auto open_fail_key = dir.path / "dir_open_fail.key";
         {
-            spamkiller::core::detail::ScopedDirSyncHooks hooks(fail_open_dir, nullptr);
+            spamsheriff::core::detail::ScopedDirSyncHooks hooks(fail_open_dir, nullptr);
             for (int attempt = 0; attempt < 2; ++attempt) {
                 SecretVault v_open_fail;
                 std::string dir_err;
@@ -637,7 +655,7 @@ void testSecretVault() {
         const auto fsync_fail_key = dir.path / "dir_fsync_fail.key";
         const auto fsync_fail_salt = dir.path / "dir_fsync_fail.salt";
         {
-            spamkiller::core::detail::ScopedDirSyncHooks hooks(nullptr, fail_fsync_dir);
+            spamsheriff::core::detail::ScopedDirSyncHooks hooks(nullptr, fail_fsync_dir);
             // Repeated retries while fsync fails MUST keep failing and leave no unsynced file on disk.
             for (int attempt = 0; attempt < 2; ++attempt) {
                 SecretVault v_key_fail;
@@ -678,7 +696,7 @@ void testSecretVault() {
         static std::binary_semaphore resume{0};
         static std::atomic<bool> first_sync;
         first_sync = true;
-        spamkiller::core::detail::ScopedDirSyncHooks hooks(nullptr, [](int) {
+        spamsheriff::core::detail::ScopedDirSyncHooks hooks(nullptr, [](int) {
             if (first_sync.exchange(false)) {
                 renamed.release();
                 resume.acquire();
@@ -714,9 +732,9 @@ void testSecretVault() {
 
     // 7. SecureString move semantics & explicit clear
     {
-        spamkiller::core::SecureString s1("top-secret-heap-value");
+        spamsheriff::core::SecureString s1("top-secret-heap-value");
         CHECK(s1.view() == "top-secret-heap-value");
-        spamkiller::core::SecureString s2(std::move(s1));
+        spamsheriff::core::SecureString s2(std::move(s1));
         CHECK(s1.empty());
         CHECK(s2.view() == "top-secret-heap-value");
         s2.clear();
@@ -725,7 +743,7 @@ void testSecretVault() {
 }
 
 void testBlobStore() {
-    using spamkiller::store::BlobStore;
+    using spamsheriff::store::BlobStore;
 
     TempDir dir("blobs");
     const std::size_t kSmallLru = 256U * 1024U; // 256 KiB cap for deterministic eviction test
@@ -827,9 +845,9 @@ void testBlobStore() {
 }
 
 void testWhitelistSchemaUpgrade() {
-    using namespace spamkiller::core;
+    using namespace spamsheriff::core;
     TempDir dir("whitelist_upgrade");
-    spamkiller::store::Store store;
+    spamsheriff::store::Store store;
     CHECK(store.open(dir.path));
     MessageRecord msg;
     msg.sha256 = msg.blob_sha256 = sha256Hex("existing-message");
@@ -854,9 +872,9 @@ void testWhitelistSchemaUpgrade() {
 }
 
 void testDeleteDigestMember() {
-    using namespace spamkiller::core;
+    using namespace spamsheriff::core;
     TempDir dir("digest_member");
-    spamkiller::store::Store store;
+    spamsheriff::store::Store store;
     CHECK(store.open(dir.path));
     for (const auto active : {DecisionState::Queued, DecisionState::Sending}) {
         MessageRecord msg;
@@ -879,8 +897,8 @@ void testDeleteDigestMember() {
 }
 
 void testSplitSqliteStoreAndDispatchLock() {
-    using namespace spamkiller::core;
-    using namespace spamkiller::store;
+    using namespace spamsheriff::core;
+    using namespace spamsheriff::store;
 
     TempDir dir("sqlite");
     Store store;
@@ -1250,7 +1268,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord o_bad_sending;
             o_bad_sending.target_id = *target_id;
             o_bad_sending.profile_id = *smtp_id;
-            o_bad_sending.arf_message_id = "<arf-bad-send@spamkiller.local>";
+            o_bad_sending.arf_message_id = "<arf-bad-send@spamsheriff.local>";
             o_bad_sending.dedup_key = "dedup:bad:sending";
             o_bad_sending.state = DecisionState::Sending;
             o_bad_sending.created_at = 1700000899;
@@ -1260,7 +1278,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord o_sm;
             o_sm.target_id = *target_id;
             o_sm.profile_id = *smtp_id;
-            o_sm.arf_message_id = "<arf-sm@spamkiller.local>";
+            o_sm.arf_message_id = "<arf-sm@spamsheriff.local>";
             o_sm.dedup_key = "dedup:statemachine:1";
             o_sm.state = DecisionState::Draft;
             o_sm.created_at = 1700000900;
@@ -1302,7 +1320,7 @@ void testSplitSqliteStoreAndDispatchLock() {
         OutboxDispatchRecord o1;
         o1.target_id = *target_id;
         o1.profile_id = *smtp_id;
-        o1.arf_message_id = "<arf-1@spamkiller.local>";
+        o1.arf_message_id = "<arf-1@spamsheriff.local>";
         o1.dedup_key = "dedup:abuse@example-host.net:198.51.100.77";
         o1.state = DecisionState::Queued;
         o1.created_at = 1700001000;
@@ -1326,7 +1344,7 @@ void testSplitSqliteStoreAndDispatchLock() {
 
         // Duplicate active dedup_key MUST be rejected
         OutboxDispatchRecord o_dup = o1;
-        o_dup.arf_message_id = "<arf-dup@spamkiller.local>";
+        o_dup.arf_message_id = "<arf-dup@spamsheriff.local>";
         CHECK(!store.enqueueOutbox(o_dup, &err).has_value());
 
         // Claim o1 (Queued -> Sending) then transition Sending -> Rejected -> same dedup_key may now be enqueued again
@@ -1367,7 +1385,7 @@ void testSplitSqliteStoreAndDispatchLock() {
 
         // DELIVERY_UNKNOWN MUST remain protected by partial unique index (never auto-retried/duplicated)
         OutboxDispatchRecord o_after_unknown = o1;
-        o_after_unknown.arf_message_id = "<arf-after-unknown@spamkiller.local>";
+        o_after_unknown.arf_message_id = "<arf-after-unknown@spamsheriff.local>";
         CHECK(!store.enqueueOutbox(o_after_unknown, &err).has_value());
 
         // Distinct explicit manual override API requires non-empty audit reason,
@@ -1387,7 +1405,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord o_audit;
             o_audit.target_id = *target_id;
             o_audit.profile_id = *smtp_id;
-            o_audit.arf_message_id = "<arf-audit-lifecycle@spamkiller.local>";
+            o_audit.arf_message_id = "<arf-audit-lifecycle@spamsheriff.local>";
             o_audit.dedup_key = "dedup:audit:lifecycle:1";
             o_audit.state = DecisionState::Queued;
             o_audit.created_at = 1700001500;
@@ -1428,7 +1446,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord row;
             row.target_id = *target_id;
             row.profile_id = *smtp_id;
-            row.arf_message_id = "<arf-race-" + std::to_string(i) + "@spamkiller.local>";
+            row.arf_message_id = "<arf-race-" + std::to_string(i) + "@spamsheriff.local>";
             row.dedup_key = "dedup:race:" + std::to_string(i);
             row.state = DecisionState::Queued;
             row.created_at = 1700002000 + i;
@@ -1479,7 +1497,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord o_reval;
             o_reval.target_id = *target_id;
             o_reval.profile_id = *smtp_id;
-            o_reval.arf_message_id = "<arf-intx-reval@spamkiller.local>";
+            o_reval.arf_message_id = "<arf-intx-reval@spamsheriff.local>";
             o_reval.dedup_key = "dedup:intx:reval:1";
             o_reval.state = DecisionState::Queued;
             o_reval.created_at = 1700003000;
@@ -1609,18 +1627,18 @@ void testSplitSqliteStoreAndDispatchLock() {
             OutboxDispatchRecord go;
             go.target_id = *gt_id;
             go.profile_id = *gp_id;
-            go.arf_message_id = "<arf-gen-check@spamkiller.local>";
+            go.arf_message_id = "<arf-gen-check@spamsheriff.local>";
             go.dedup_key = "dedup:gen:check:1";
             go.state = DecisionState::Queued;
             go.created_at = 1700008000;
             const auto go_id = gen_store.enqueueOutbox(go, &gerr);
             CHECK(go_id.has_value());
-            go.arf_message_id = "<arf-gen-update@spamkiller.local>";
+            go.arf_message_id = "<arf-gen-update@spamsheriff.local>";
             go.dedup_key = "dedup:gen:update";
             go.state = DecisionState::Draft;
             const auto draft_id = gen_store.enqueueOutbox(go, &gerr);
             CHECK(draft_id.has_value());
-            go.arf_message_id = "<arf-gen-override@spamkiller.local>";
+            go.arf_message_id = "<arf-gen-override@spamsheriff.local>";
             go.dedup_key = "dedup:gen:override";
             go.state = DecisionState::DeliveryUnknown;
             const auto unknown_id = gen_store.enqueueOutbox(go, &gerr);
@@ -1927,8 +1945,8 @@ void testSplitSqliteStoreAndDispatchLock() {
 }
 
 void testMultiProcessDispatchLockAndClaim() {
-    using namespace spamkiller::core;
-    using namespace spamkiller::store;
+    using namespace spamsheriff::core;
+    using namespace spamsheriff::store;
 
     TempDir dir("multiproc");
     const auto data_dir = dir.path / "data";
@@ -1969,7 +1987,7 @@ void testMultiProcessDispatchLockAndClaim() {
                 OutboxDispatchRecord row;
                 row.target_id = *tid;
                 row.profile_id = smtp_id;
-                row.arf_message_id = "<arf-mp-" + std::to_string(i) + "@spamkiller.local>";
+                row.arf_message_id = "<arf-mp-" + std::to_string(i) + "@spamsheriff.local>";
                 row.dedup_key = "dedup:mp:" + std::to_string(i);
                 row.state = DecisionState::Queued;
                 row.created_at = 1700005000 + i;

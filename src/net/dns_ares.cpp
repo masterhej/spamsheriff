@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 namespace {
 
 using nuski::core::JsonValue;
@@ -1248,4 +1248,4 @@ bool DnsAresClient::channelReadyForTest() const noexcept {
     return impl_ && impl_->channel_ready.load(std::memory_order_acquire);
 }
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

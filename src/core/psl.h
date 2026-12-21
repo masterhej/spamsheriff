@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 // Fast reverse-label trie implementing the Mozilla Public Suffix List specification
 // (normal, wildcard *.x, and exception !y.x rules across ICANN and Private sections).
@@ -69,4 +69,4 @@ private:
     std::size_t rule_count_ = 0;
 };
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

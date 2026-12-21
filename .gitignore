@@ -15,6 +15,9 @@ CMakeUserPresets.json
 *.d
 
 # Local runtime state
+spamsheriff_data/
+vault.key
+vault.salt
 *.db
 *.db-wal
 *.db-shm

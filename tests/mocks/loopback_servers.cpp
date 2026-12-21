@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::test {
+namespace spamsheriff::test {
 
 namespace {
 
@@ -984,4 +984,4 @@ void LoopbackHttpServer::handleClient(int client_fd) {
     (void)conn.writeAll(ss.str());
 }
 
-} // namespace spamkiller::test
+} // namespace spamsheriff::test

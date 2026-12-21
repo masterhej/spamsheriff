@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace spamkiller::test {
+namespace spamsheriff::test {
 
 struct GeneratedTestCert {
     std::string cert_pem;
@@ -199,4 +199,4 @@ private:
     std::vector<LoopbackHttpRecordedRequest> requests_;
 };
 
-} // namespace spamkiller::test
+} // namespace spamsheriff::test

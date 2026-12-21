@@ -40,7 +40,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 namespace {
 
@@ -281,7 +281,7 @@ std::string randomCanaryToken() {
     if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
         throw std::runtime_error("cannot generate a random canary challenge");
     }
-    std::string out = "SK-CANARY-";
+    std::string out = "SS-CANARY-";
     for (uint8_t b : bytes) {
         out.push_back(kHex[(b >> 4U) & 0x0FU]);
         out.push_back(kHex[b & 0x0FU]);
@@ -1840,4 +1840,4 @@ bool CanaryGate::canEnableAutoSend(store::Store& store, int64_t profile_id) cons
     return prof.has_value() && prof->canary_verified_at > 0;
 }
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

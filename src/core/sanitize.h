@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 // Replaces any ill-formed UTF-8 byte sequence (per RFC 3629) with U+FFFD so downstream
 // JSON serializers (e.g. nuski::core::JsonValue::serialize) never throw on untrusted input.
@@ -71,4 +71,4 @@ struct CanaryCheckResult {
     const IPslLookup& psl,
     const std::vector<std::string>& user_identities = {});
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

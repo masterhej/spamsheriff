@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 inline constexpr int64_t kEvidenceFreshnessMaxSeconds = 48 * 3600; // 48 hours
 inline constexpr uint32_t kCampaignIndividualCapPer24h = 3U;
@@ -209,4 +209,4 @@ private:
     std::unordered_set<std::string> benign_domains_;
 };
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

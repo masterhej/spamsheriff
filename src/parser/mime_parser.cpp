@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -2081,4 +2081,4 @@ core::ParsedMessage MimeParser::parse(
     return msg;
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

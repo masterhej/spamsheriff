@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 inline constexpr std::size_t kMaxDkimSignaturesPerMessage = 5U;
 inline constexpr uint32_t kMaxArcInstances = 50U;
@@ -130,4 +130,4 @@ void fetchDkimArcKeysAsync(
     int64_t trusted_arrival_date_utc,
     const std::vector<core::MailhostRecord>& mailhosts);
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

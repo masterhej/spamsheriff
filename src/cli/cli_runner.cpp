@@ -19,11 +19,7 @@
 #include <utility>
 #include <vector>
 
-#ifndef SPAMKILLER_VERSION
-#define SPAMKILLER_VERSION "0.1.0"
-#endif
-
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 namespace {
 
@@ -58,12 +54,12 @@ JsonValue::Array toJsonStringArray(const std::vector<std::string>& items) {
 
 } // namespace
 
-void printCliUsage(std::ostream& out) {
-    out << "SPAMKILLER " << SPAMKILLER_VERSION << " — Native Forensic Email Abuse Investigator\n"
-        << "Usage: spamkiller [options] [paths...]\n"
+void printCliUsage(std::ostream& out, std::string_view program_name) {
+    out << "SpamSheriff " << SPAMSHERIFF_VERSION << " — Native Forensic Email Abuse Investigator\n"
+        << "Usage: " << program_name << " [options] [paths...]\n"
         << "Options:\n"
         << "  --analyze <path>              Analyze .eml/.mbox file or directory\n"
-        << "  --dry-run                     Analyze and compose reports without sending SMTP\n"
+        << "  --dry-run                     Skip SMTP delivery (analysis can still use the network)\n"
         << "  --resume                      Retry eligible reports and send approved reports\n"
         << "  --send                        Dispatch approved reports via configured SMTP profile\n"
         << "  --imap-pull                   Pull messages from configured IMAP profile\n"
@@ -76,7 +72,7 @@ void printCliUsage(std::ostream& out) {
         << "  --smtp-profile <id>           Select SMTP profile ID for --send or --resume\n"
         << "  --imap-profile <id>           Select IMAP profile ID for --imap-pull\n"
         << "  --imap-folder <name>          IMAP folder name for --imap-pull (default: INBOX)\n"
-        << "  --watch-dir <dir>             Directory to watch for --watch\n"
+        << "  --watch-dir <dir>             Override the watched directory (requires --watch)\n"
         << "  --smtp-ca-file <path>         Custom PEM CA bundle for SMTP/IMAP TLS verification\n"
         << "  --smtp-verify-host <host>     Expected TLS verification hostname for SMTP/IMAP\n"
         << "  --help                        Show this help message\n"
@@ -108,6 +104,9 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
 
     const nuski::CliResult parsed = parser.parse(argc, argv);
     if (parsed.helpRequested()) {
+        if (argc > 0 && argv[0] && argv[0][0]) {
+            opts.program_name = std::filesystem::path(argv[0]).filename().string();
+        }
         opts.help_requested = true;
         return opts;
     }
@@ -140,6 +139,10 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
         opts.data_dir = std::filesystem::path(*v);
     }
     if (const auto v = parsed.value("watch-dir"); v.has_value()) {
+        if (!opts.watch) {
+            opts.parse_error = "--watch-dir requires --watch";
+            return opts;
+        }
         opts.watch_dir = std::filesystem::path(*v);
     }
     if (const auto v = parsed.value("smtp-ca-file"); v.has_value()) {
@@ -194,11 +197,11 @@ int runCli(
     std::ostream& stdout_stream,
     std::ostream& stderr_stream) {
     if (opts.help_requested) {
-        printCliUsage(stdout_stream);
+        printCliUsage(stdout_stream, opts.program_name);
         return 0;
     }
     if (opts.version_requested) {
-        stdout_stream << "spamkiller " << SPAMKILLER_VERSION << "\n";
+        stdout_stream << "SpamSheriff " << SPAMSHERIFF_VERSION << "\n";
         return 0;
     }
     if (!opts.ok()) {
@@ -359,7 +362,7 @@ int runCli(
 
     if (opts.json_output) {
         JsonValue::Object root;
-        root.emplace("version", std::string(SPAMKILLER_VERSION));
+        root.emplace("version", std::string(SPAMSHERIFF_VERSION));
         root.emplace("ok", exit_code == 0);
         root.emplace("opsec_mode", std::string(core::toString(opts.opsec_mode)));
         root.emplace("dry_run", opts.dry_run);
@@ -467,7 +470,7 @@ int runCli(
 
         stdout_stream << JsonValue(std::move(root)).serialize(2) << "\n";
     } else if (exit_code == 0) {
-        stdout_stream << "SPAMKILLER " << SPAMKILLER_VERSION
+        stdout_stream << "SpamSheriff " << SPAMSHERIFF_VERSION
                       << " | messages=" << rows.size()
                       << " | arf_written=" << arf_written
                       << " | dispatches=" << dispatch_results.size();
@@ -486,4 +489,4 @@ int runCli(
     return exit_code;
 }
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli

@@ -69,7 +69,7 @@ struct EvpMdCtxDeleter {
 using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 
 std::filesystem::path corpusPath(std::string_view name) {
-    return std::filesystem::path(SPAMKILLER_TEST_FIXTURES_DIR) / "corpus" / name;
+    return std::filesystem::path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "corpus" / name;
 }
 
 std::string readWholeFile(const std::filesystem::path& p) {
@@ -107,7 +107,7 @@ GeneratedKey generateRsaKey(int bits, const std::string& extra_tags = {}) {
     unsigned char* out_ptr = der.data();
     CHECK(i2d_PUBKEY(gk.pkey.get(), &out_ptr) == der_len);
 
-    gk.dns_txt_value = "v=DKIM1; k=rsa; " + extra_tags + "p=" + spamkiller::core::base64Encode(der);
+    gk.dns_txt_value = "v=DKIM1; k=rsa; " + extra_tags + "p=" + spamsheriff::core::base64Encode(der);
     return gk;
 }
 
@@ -126,7 +126,7 @@ GeneratedKey generateEd25519Key(const std::string& extra_tags = {}) {
     CHECK(EVP_PKEY_get_raw_public_key(gk.pkey.get(), pub.data(), &raw_len) == 1);
     CHECK(raw_len == 32U);
 
-    gk.dns_txt_value = "v=DKIM1; k=ed25519; " + extra_tags + "p=" + spamkiller::core::base64Encode(pub);
+    gk.dns_txt_value = "v=DKIM1; k=ed25519; " + extra_tags + "p=" + spamsheriff::core::base64Encode(pub);
     return gk;
 }
 
@@ -178,7 +178,7 @@ std::string buildSyntheticRsaSpkiDnsTxt(std::size_t modulus_bytes) {
     std::vector<uint8_t> spki_body = alg_id;
     spki_body.insert(spki_body.end(), bit_string.begin(), bit_string.end());
     const auto spki = wrapTlv(0x30U, spki_body);
-    return "v=DKIM1; k=rsa; p=" + spamkiller::core::base64Encode(spki);
+    return "v=DKIM1; k=rsa; p=" + spamsheriff::core::base64Encode(spki);
 }
 
 std::string evpSignBase64(
@@ -189,7 +189,7 @@ std::string evpSignBase64(
     CHECK(ctx != nullptr);
 
     if (algorithm == "ed25519-sha256") {
-        const auto h = spamkiller::core::sha256Bytes(std::span<const uint8_t>(
+        const auto h = spamsheriff::core::sha256Bytes(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(data.data()), data.size()));
         CHECK(EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, pkey) == 1);
         std::size_t sig_len = 0;
@@ -197,7 +197,7 @@ std::string evpSignBase64(
         std::vector<uint8_t> sig(sig_len);
         CHECK(EVP_DigestSign(ctx.get(), sig.data(), &sig_len, h.data(), h.size()) == 1);
         sig.resize(sig_len);
-        return spamkiller::core::base64Encode(sig);
+        return spamsheriff::core::base64Encode(sig);
     }
 
     CHECK(EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey) == 1);
@@ -216,7 +216,7 @@ std::string evpSignBase64(
               reinterpret_cast<const unsigned char*>(data.data()),
               data.size()) == 1);
     sig.resize(sig_len);
-    return spamkiller::core::base64Encode(sig);
+    return spamsheriff::core::base64Encode(sig);
 }
 
 // Signs an RFC 5322 message by prepending a real DKIM-Signature header using OpenSSL EVP.
@@ -229,7 +229,7 @@ std::string signMessageWithDkim(
     const std::string& h_tag,
     const std::string& extra_sig_tags = {},
     int64_t l_tag = -1) {
-    using namespace spamkiller::forensics;
+    using namespace spamsheriff::forensics;
 
     // Split headers and body
     const std::size_t sep = raw_email.find("\r\n\r\n");
@@ -245,9 +245,9 @@ std::string signMessageWithDkim(
     if (l_tag >= 0 && static_cast<std::size_t>(l_tag) <= canon_body.size()) {
         hashed_body = hashed_body.substr(0, static_cast<std::size_t>(l_tag));
     }
-    const auto bh_bytes = spamkiller::core::sha256Bytes(std::span<const uint8_t>(
+    const auto bh_bytes = spamsheriff::core::sha256Bytes(std::span<const uint8_t>(
         reinterpret_cast<const uint8_t*>(hashed_body.data()), hashed_body.size()));
-    const std::string bh_b64 = spamkiller::core::base64Encode(bh_bytes);
+    const std::string bh_b64 = spamsheriff::core::base64Encode(bh_bytes);
 
     std::string dkim_prefix =
         "DKIM-Signature: v=1; a=" + key.algorithm + "; c=" + canon_c +
@@ -264,8 +264,8 @@ std::string signMessageWithDkim(
     dkim_prefix += "bh=" + bh_b64 + "; b=";
 
     // Parse existing headers to select bottom-up per RFC 6376 §5.4.2
-    spamkiller::parser::MimeParser parser;
-    spamkiller::parser::ParseOptions popts;
+    spamsheriff::parser::MimeParser parser;
+    spamsheriff::parser::ParseOptions popts;
     popts.extract_urls = false;
     popts.run_esp_saas_rules = false;
     popts.compute_hashes = false;
@@ -280,7 +280,7 @@ std::string signMessageWithDkim(
     std::size_t pos = 0;
     while (pos <= h_tag.size()) {
         const std::size_t col = h_tag.find(':', pos);
-        const std::string name = spamkiller::core::toLowerAscii(
+        const std::string name = spamsheriff::core::toLowerAscii(
             col == std::string::npos ? h_tag.substr(pos) : h_tag.substr(pos, col - pos));
         auto it = by_name.find(name);
         if (it != by_name.end() && !it->second.empty()) {
@@ -318,7 +318,7 @@ std::string prependArcSet(
     const std::string& selector_s,
     const std::string& ams_h_tag = "from:to:subject:date",
     bool inject_forbidden_h_in_as = false) {
-    using namespace spamkiller::forensics;
+    using namespace spamsheriff::forensics;
 
     const std::size_t sep = raw_email.find("\r\n\r\n");
     CHECK(sep != std::string::npos);
@@ -330,17 +330,17 @@ std::string prependArcSet(
 
     // 2. AMS(i) (relaxed/relaxed)
     const std::string canon_body = canonicalizeBodyRelaxed(raw_body);
-    const auto bh_bytes = spamkiller::core::sha256Bytes(std::span<const uint8_t>(
+    const auto bh_bytes = spamsheriff::core::sha256Bytes(std::span<const uint8_t>(
         reinterpret_cast<const uint8_t*>(canon_body.data()), canon_body.size()));
-    const std::string bh_b64 = spamkiller::core::base64Encode(bh_bytes);
+    const std::string bh_b64 = spamsheriff::core::base64Encode(bh_bytes);
 
     const std::string ams_prefix =
         "ARC-Message-Signature: i=" + std::to_string(inst_i) + "; a=" + key.algorithm +
         "; c=relaxed/relaxed; d=" + domain_d + "; s=" + selector_s +
         "; h=" + ams_h_tag + "; bh=" + bh_b64 + "; b=";
 
-    spamkiller::parser::MimeParser parser;
-    spamkiller::parser::ParseOptions popts;
+    spamsheriff::parser::MimeParser parser;
+    spamsheriff::parser::ParseOptions popts;
     popts.extract_urls = false;
     popts.run_esp_saas_rules = false;
     popts.compute_hashes = false;
@@ -355,7 +355,7 @@ std::string prependArcSet(
     std::size_t pos = 0;
     while (pos <= ams_h_tag.size()) {
         const std::size_t col = ams_h_tag.find(':', pos);
-        const std::string name = spamkiller::core::toLowerAscii(
+        const std::string name = spamsheriff::core::toLowerAscii(
             col == std::string::npos ? ams_h_tag.substr(pos) : ams_h_tag.substr(pos, col - pos));
         auto it = by_name.find(name);
         if (it != by_name.end() && !it->second.empty()) {
@@ -419,23 +419,23 @@ std::string prependArcSet(
     return as_hdr + "\r\n" + ams_hdr + "\r\n" + aar_hdr + "\r\n" + raw_email;
 }
 
-spamkiller::core::ParsedMessage parseEmail(
+spamsheriff::core::ParsedMessage parseEmail(
     std::string_view raw,
-    const spamkiller::core::IPslLookup* psl = nullptr) {
-    spamkiller::parser::MimeParser parser;
-    spamkiller::parser::ParseOptions opts;
+    const spamsheriff::core::IPslLookup* psl = nullptr) {
+    spamsheriff::parser::MimeParser parser;
+    spamsheriff::parser::ParseOptions opts;
     opts.psl = psl;
     return parser.parse(raw, opts);
 }
 
-spamkiller::core::MailhostRecord makeDirectIngress(
+spamsheriff::core::MailhostRecord makeDirectIngress(
     const std::string& label,
     std::vector<std::string> domains,
     std::vector<std::string> cidrs = {},
     std::vector<std::string> authserv_ids = {}) {
-    spamkiller::core::MailhostRecord mh;
+    spamsheriff::core::MailhostRecord mh;
     mh.id = 1;
-    mh.kind = spamkiller::core::MailhostKind::DirectIngress;
+    mh.kind = spamsheriff::core::MailhostKind::DirectIngress;
     mh.label = label;
     mh.trusted_domains = std::move(domains);
     mh.trusted_cidrs = std::move(cidrs);
@@ -444,13 +444,13 @@ spamkiller::core::MailhostRecord makeDirectIngress(
     return mh;
 }
 
-spamkiller::core::MailhostRecord makeTrustedForwarder(
+spamsheriff::core::MailhostRecord makeTrustedForwarder(
     const std::string& label,
     std::vector<std::string> domains,
     std::vector<std::string> cidrs = {}) {
-    spamkiller::core::MailhostRecord mh;
+    spamsheriff::core::MailhostRecord mh;
     mh.id = 2;
-    mh.kind = spamkiller::core::MailhostKind::TrustedForwarder;
+    mh.kind = spamsheriff::core::MailhostKind::TrustedForwarder;
     mh.label = label;
     mh.trusted_domains = std::move(domains);
     mh.trusted_cidrs = std::move(cidrs);
@@ -461,9 +461,9 @@ spamkiller::core::MailhostRecord makeTrustedForwarder(
 // ============================================================================
 // SECTION 1: Received Trust-Boundary Walker & Auto-Calibration (Cases 1 - 13)
 // ============================================================================
-void testReceivedChainAndCalibration(const spamkiller::core::PslLookup& psl) {
-    using namespace spamkiller::forensics;
-    using namespace spamkiller::core;
+void testReceivedChainAndCalibration(const spamsheriff::core::PslLookup& psl) {
+    using namespace spamsheriff::forensics;
+    using namespace spamsheriff::core;
 
     // Case 1: Postfix dialect
     {
@@ -839,10 +839,10 @@ void testReceivedChainAndCalibration(const spamkiller::core::PslLookup& psl) {
 // ============================================================================
 // SECTION 2: 3-Phase OpenSSL 4.1.1 EVP DKIM & Full RFC 8617 §5 ARC (Cases 14 - 27)
 // ============================================================================
-void testDkimAndArcCrypto(const spamkiller::core::PslLookup& psl) {
-    using namespace spamkiller::forensics;
-    using namespace spamkiller::core;
-    using namespace spamkiller::test;
+void testDkimAndArcCrypto(const spamsheriff::core::PslLookup& psl) {
+    using namespace spamsheriff::forensics;
+    using namespace spamsheriff::core;
+    using namespace spamsheriff::test;
 
     const GeneratedKey rsa2048 = generateRsaKey(2048);
     const GeneratedKey ed25519 = generateEd25519Key();
@@ -1224,10 +1224,10 @@ void testDkimAndArcCrypto(const spamkiller::core::PslLookup& psl) {
 // ============================================================================
 // SECTION 3: Non-Blocking Async Phase B SPF & DMARC (Cases 28 - 36)
 // ============================================================================
-void testSpfAndDmarcAsync(const spamkiller::core::PslLookup& psl) {
-    using namespace spamkiller::forensics;
-    using namespace spamkiller::core;
-    using namespace spamkiller::test;
+void testSpfAndDmarcAsync(const spamsheriff::core::PslLookup& psl) {
+    using namespace spamsheriff::forensics;
+    using namespace spamsheriff::core;
+    using namespace spamsheriff::test;
 
     auto runSpf = [](SpfEvalInput in, MockDnsResolver& dns) -> SpfResult {
         SpfResult out;
@@ -1516,9 +1516,9 @@ void testSpfAndDmarcAsync(const spamkiller::core::PslLookup& psl) {
 // ============================================================================
 // SECTION 4: 10-Point Hard Eligibility Gate TargetPolicyEngine (Cases 37 - 48)
 // ============================================================================
-void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
-    using namespace spamkiller::forensics;
-    using namespace spamkiller::core;
+void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
+    using namespace spamsheriff::forensics;
+    using namespace spamsheriff::core;
 
     TargetPolicyEngine engine;
     std::string err;
@@ -2170,7 +2170,7 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
     {
         auto in = makeBaselineInput(base_msg, base_chain);
 
-        const auto saas_path = spamkiller::core::resolveAssetPath("saas_patterns.json");
+        const auto saas_path = spamsheriff::core::resolveAssetPath("saas_patterns.json");
         CHECK(saas_path.has_value());
         std::size_t checked_patterns = 0;
         bool checked_tinyurl = false;
@@ -2594,10 +2594,10 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
 } // namespace
 
 int main() {
-    spamkiller::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime();
 
-    spamkiller::core::PslLookup psl;
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    spamsheriff::core::PslLookup psl;
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
     if (psl_path.has_value()) {
         std::string err;

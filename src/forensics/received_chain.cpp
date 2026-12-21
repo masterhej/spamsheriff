@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 namespace {
 
@@ -1460,4 +1460,4 @@ MailhostCalibrationResult calibrateMailhostsFromSamples(
     return out;
 }
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

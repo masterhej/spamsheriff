@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace spamkiller::store {
+namespace spamsheriff::store {
 
 namespace {
 
@@ -3033,4 +3033,4 @@ std::vector<core::OutboxDispatchRecord> Store::listRecentOutbox(int64_t limit) {
     });
 }
 
-} // namespace spamkiller::store
+} // namespace spamsheriff::store

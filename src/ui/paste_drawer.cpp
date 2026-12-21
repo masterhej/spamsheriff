@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 PasteDrawer::PasteDrawer()
     : nuski::ui::ModalDialog("Paste Raw Email Source") {
@@ -81,4 +81,4 @@ void PasteDrawer::submitCurrent() {
     accept();
 }
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

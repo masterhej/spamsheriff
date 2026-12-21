@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 inline constexpr uint32_t kSpfMaxDnsLookups = 10U;
 inline constexpr uint32_t kSpfMaxVoidLookups = 2U;
@@ -73,4 +73,4 @@ void evaluateDmarcAsync(
     core::IDnsResolver& resolver,
     std::function<void(DmarcResult)> cb);
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

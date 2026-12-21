@@ -4,7 +4,7 @@
 #include <cctype>
 #include <utility>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 std::string toSafeAsciiLine(std::string_view input, std::size_t max_chars) {
     std::string out;
@@ -603,4 +603,4 @@ void TriageView::applyFilter() {
     }
 }
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

@@ -1,20 +1,20 @@
 add_executable(test_ui_agent
   "${CMAKE_CURRENT_LIST_DIR}/test_ui_agent.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/mocks/loopback_servers.cpp"
-  ${SPAMKILLER_UI_SOURCES}
+  ${SPAMSHERIFF_UI_SOURCES}
 )
 target_include_directories(test_ui_agent PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}"
 )
 target_link_libraries(test_ui_agent PRIVATE
-  spamkiller_core
+  spamsheriff_core
   Nuski::ui
   Nuski::a11y
   Nuski::agent
   Nuski::gpu
   Nuski::gfx
   Nuski::window
-  spamkiller_warnings
+  spamsheriff_warnings
 )
 target_compile_definitions(test_ui_agent PRIVATE
   NUSKI_TEST_FONT="${NUSKI_DIR}/tests/fixtures/test_sans.ttf"

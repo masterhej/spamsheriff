@@ -18,11 +18,12 @@
 #include <unistd.h>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 namespace {
 
-constexpr uint8_t kEnvelopeVersion = 1;
+constexpr uint8_t kLegacyEnvelopeVersion = 1;
+constexpr uint8_t kEnvelopeVersion = 2;
 constexpr std::size_t kMaxPlaintextBytes = 16U * 1024U * 1024U;
 std::atomic<uint64_t> g_tmp_seq{0};
 std::atomic<detail::OpenDirFn> g_open_dir_hook{nullptr};
@@ -516,10 +517,11 @@ bool SecretVault::unlockEphemeral(std::string* error) {
     return true;
 }
 
-std::string SecretVault::buildAad(int64_t profile_id, std::string_view field_name) {
+std::string SecretVault::buildAad(uint8_t version, int64_t profile_id, std::string_view field_name) {
     std::string aad;
     aad.reserve(32U + field_name.size());
-    aad.append("spamkiller:vault:v1:");
+    // The v1 prefix is part of the authenticated data for pre-rename credentials.
+    aad.append(version == kLegacyEnvelopeVersion ? "spamkiller:vault:v1:" : "spamsheriff:vault:v2:");
     aad.append(std::to_string(profile_id));
     aad.push_back(':');
     aad.append(field_name);
@@ -553,7 +555,7 @@ std::optional<std::string> SecretVault::encrypt(
         return std::nullopt;
     }
 
-    const std::string aad = buildAad(profile_id, field_name);
+    const std::string aad = buildAad(kEnvelopeVersion, profile_id, field_name);
     std::vector<uint8_t> ciphertext(plaintext.size() + 16U);
     std::array<uint8_t, kTagBytes> tag{};
 
@@ -640,7 +642,7 @@ std::optional<SecureString> SecretVault::decrypt(
         }
         return std::nullopt;
     }
-    if (envelope[0] != kEnvelopeVersion) {
+    if (envelope[0] != kEnvelopeVersion && envelope[0] != kLegacyEnvelopeVersion) {
         if (error != nullptr) {
             *error = "unsupported vault envelope version";
         }
@@ -661,7 +663,7 @@ std::optional<SecureString> SecretVault::decrypt(
         return std::nullopt;
     }
 
-    const std::string aad = buildAad(profile_id, field_name);
+    const std::string aad = buildAad(envelope[0], profile_id, field_name);
     std::vector<char> plaintext(ct_len, '\0');
 
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
@@ -730,4 +732,4 @@ std::optional<SecureString> SecretVault::decrypt(
     return SecureString(std::move(plaintext));
 }
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

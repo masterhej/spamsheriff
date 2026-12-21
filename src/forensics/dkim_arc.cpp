@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 namespace {
 
@@ -1694,4 +1694,4 @@ DkimArcVerifyResult verifyDkimAndArcCrypto(
     return out;
 }
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 // RAII wrapper for sensitive strings backed by guaranteed heap storage (std::vector<char>,
 // avoiding std::string SSO stack residual copies) and scrubbed with OPENSSL_cleanse on
@@ -125,14 +125,14 @@ public:
     [[nodiscard]] KeyMode mode() const noexcept { return mode_; }
 
     // Encrypts plaintext using AES-256-GCM with AAD bound to (profile_id, field_name).
-    // Returns base64-encoded envelope: [1B version=1][12B IV][16B GCM tag][ciphertext].
+    // Returns base64-encoded envelope: [1B version=2][12B IV][16B GCM tag][ciphertext].
     [[nodiscard]] std::optional<std::string> encrypt(
         int64_t profile_id,
         std::string_view field_name,
         std::string_view plaintext,
         std::string* error = nullptr) const;
 
-    // Decrypts and authenticates an envelope produced by encrypt().
+    // Decrypts and authenticates v1 and v2 envelopes.
     // Rejects any tampered IV, tag, ciphertext, or mismatched (profile_id, field_name) AAD.
     [[nodiscard]] std::optional<SecureString> decrypt(
         int64_t profile_id,
@@ -141,11 +141,11 @@ public:
         std::string* error = nullptr) const;
 
 private:
-    static std::string buildAad(int64_t profile_id, std::string_view field_name);
+    static std::string buildAad(uint8_t version, int64_t profile_id, std::string_view field_name);
 
     std::array<uint8_t, kKeyBytes> key_{};
     bool unlocked_ = false;
     KeyMode mode_ = KeyMode::Locked;
 };
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

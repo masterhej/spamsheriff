@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 
 // Binary radix trie providing IPv4/IPv6 longest-prefix-match attribution.
 // Entries are authoritative RIR/RDAP/RWhois cache entries only. Team Cymru BGP
@@ -94,4 +94,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

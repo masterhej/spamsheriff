@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::forensics {
+namespace spamsheriff::forensics {
 
 inline constexpr int64_t kClockSkewBackwardThresholdSeconds = 15 * 60; // 15 minutes
 inline constexpr std::size_t kMinCalibrationSamples = 5U;
@@ -107,4 +107,4 @@ struct MailhostCalibrationResult {
     int64_t calibrated_at_utc = 0,
     std::string label = "Calibrated Direct Ingress");
 
-} // namespace spamkiller::forensics
+} // namespace spamsheriff::forensics

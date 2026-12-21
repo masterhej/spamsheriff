@@ -60,7 +60,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamkiller_net_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_net_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -237,7 +237,7 @@ public:
         answer.value = std::move(value);
         answer.ttl = ttl;
         answer.priority = priority;
-        answers_[spamkiller::core::toLowerAscii(name)].push_back(std::move(answer));
+        answers_[spamsheriff::core::toLowerAscii(name)].push_back(std::move(answer));
     }
 
     void addUdpSilentNoData(std::string name) {
@@ -245,7 +245,7 @@ public:
             name.pop_back();
         }
         std::lock_guard<std::mutex> lock(mu_);
-        udp_silent_nodata_.insert(spamkiller::core::toLowerAscii(name));
+        udp_silent_nodata_.insert(spamsheriff::core::toLowerAscii(name));
     }
 
     [[nodiscard]] int tcpQueryCount(const std::string& key) const {
@@ -497,10 +497,10 @@ private:
 };
 
 void testReactor() {
-    spamkiller::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime();
     const size_t fds_before = countOpenFds();
     {
-        spamkiller::net::NetReactor reactor;
+        spamsheriff::net::NetReactor reactor;
         CHECK(reactor.isRunning());
 
         int pipe_fds[2] = {-1, -1};
@@ -510,7 +510,7 @@ void testReactor() {
         std::atomic<bool> timer_fired{false};
 
         uint64_t watch = 0;
-        watch = reactor.addWatch(pipe_fds[0], spamkiller::net::NetReactor::kEventRead,
+        watch = reactor.addWatch(pipe_fds[0], spamsheriff::net::NetReactor::kEventRead,
             [&](int fd, short) {
                 on_reactor = reactor.isReactorThread();
                 uint8_t byte = 0;
@@ -533,11 +533,11 @@ void testReactor() {
 }
 
 void testCidrTrie() {
-    using spamkiller::core::CidrBlockType;
-    using spamkiller::net::CidrTrie;
+    using spamsheriff::core::CidrBlockType;
+    using spamsheriff::net::CidrTrie;
 
     TempDir temp("cidr");
-    spamkiller::store::Store store;
+    spamsheriff::store::Store store;
     std::string err;
     CHECK(store.open(temp.path, &err));
 
@@ -593,8 +593,8 @@ void testCidrTrie() {
 }
 
 void testDnsStaticsAndCanary() {
-    using spamkiller::core::DnsblStatus;
-    using spamkiller::net::DnsAresClient;
+    using spamsheriff::core::DnsblStatus;
+    using spamsheriff::net::DnsAresClient;
 
     CHECK(DnsAresClient::classifyDnsblAnswers("zen.spamhaus.org", {"127.0.0.2"}) == DnsblStatus::Listed);
     CHECK(DnsAresClient::classifyDnsblAnswers("zen.spamhaus.org", {"127.0.0.2", "127.255.255.254"}) == DnsblStatus::RefusedError);
@@ -606,9 +606,9 @@ void testDnsStaticsAndCanary() {
     CHECK(asn.has_value() && *asn == 15169U);
     CHECK(!DnsAresClient::parseCymruAsnTxt("not an asn").has_value());
 
-    spamkiller::core::DnsResponse mx;
-    spamkiller::core::DnsRecord rec;
-    rec.type = spamkiller::core::DnsRecordType::MX;
+    spamsheriff::core::DnsResponse mx;
+    spamsheriff::core::DnsRecord rec;
+    rec.type = spamsheriff::core::DnsRecordType::MX;
     rec.priority = 0;
     rec.value = ".";
     mx.records.push_back(rec);
@@ -622,29 +622,29 @@ void testDnsStaticsAndCanary() {
     CHECK(DnsAresClient::buildCymruQueryName("192.0.2.1") == "1.2.0.192.origin.asn.cymru.com");
     CHECK(DnsAresClient::buildDnsblQueryName("zen.spamhaus.org", "192.0.2.1") == "1.2.0.192.zen.spamhaus.org");
 
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
-    spamkiller::core::PslLookup psl;
+    spamsheriff::core::PslLookup psl;
     CHECK(psl_path && psl.loadFromFile(*psl_path));
 
-    spamkiller::net::NetReactor reactor;
-    spamkiller::net::DnsAresOptions opts;
+    spamsheriff::net::NetReactor reactor;
+    spamsheriff::net::DnsAresOptions opts;
     opts.servers = {"127.0.0.1:9"};
     opts.psl = &psl;
-    spamkiller::net::DnsAresClient dns(reactor, opts);
+    spamsheriff::net::DnsAresClient dns(reactor, opts);
     CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
     CHECK(dns.ednsPayloadSizeForTest() >= 1232);
     CHECK(dns.tcpFallbackEnabledForTest());
     CHECK(dns.noSearchEnabledForTest());
 
-    auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto promise = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
     auto future = promise->get_future();
-    dns.resolve("averylongrandomtoken1234567890abcdef.example.com", spamkiller::core::DnsRecordType::A,
-        spamkiller::core::OpSecMode::Passive,
-        [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+    dns.resolve("averylongrandomtoken1234567890abcdef.example.com", spamsheriff::core::DnsRecordType::A,
+        spamsheriff::core::OpSecMode::Passive,
+        [promise](spamsheriff::core::DnsResponse response) { promise->set_value(std::move(response)); });
     CHECK(future.wait_for(2s) == std::future_status::ready);
     if (future.wait_for(0s) == std::future_status::ready) {
-        CHECK(future.get().status == spamkiller::core::DnsStatus::SkippedCanaryRisk);
+        CHECK(future.get().status == spamsheriff::core::DnsStatus::SkippedCanaryRisk);
     }
 }
 
@@ -657,63 +657,63 @@ void testDnsAresOfflineServer() {
     server.addAnswer("large.example.test", 16, std::string(900, 'x'), 30);
 
     TempDir temp("dnscache");
-    spamkiller::store::Store store;
+    spamsheriff::store::Store store;
     std::string err;
     CHECK(store.open(temp.path, &err));
 
-    spamkiller::net::NetReactor reactor;
-    spamkiller::net::DnsAresOptions opts;
+    spamsheriff::net::NetReactor reactor;
+    spamsheriff::net::DnsAresOptions opts;
     opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
     opts.timeout_ms = 500;
     opts.tries = 1;
     opts.store = &store;
-    spamkiller::net::DnsAresClient dns(reactor, opts);
+    spamsheriff::net::DnsAresClient dns(reactor, opts);
     CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
 
-    auto wait_response = [&](const std::string& name, spamkiller::core::DnsRecordType type) {
-        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto wait_response = [&](const std::string& name, spamsheriff::core::DnsRecordType type) {
+        auto promise = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
         auto future = promise->get_future();
-        dns.resolve(name, type, spamkiller::core::OpSecMode::Active,
-            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+        dns.resolve(name, type, spamsheriff::core::OpSecMode::Active,
+            [promise](spamsheriff::core::DnsResponse response) { promise->set_value(std::move(response)); });
         if (future.wait_for(4s) != std::future_status::ready) {
-            return spamkiller::core::DnsResponse{};
+            return spamsheriff::core::DnsResponse{};
         }
         return future.get();
     };
 
     // Duplicate in-flight requests are coalesced into one wire query.
-    auto p1 = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
-    auto p2 = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto p1 = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
+    auto p2 = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
     auto f1 = p1->get_future();
     auto f2 = p2->get_future();
-    dns.resolve("www.example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Active,
-        [p1](spamkiller::core::DnsResponse r) { p1->set_value(std::move(r)); });
-    dns.resolve("www.example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Active,
-        [p2](spamkiller::core::DnsResponse r) { p2->set_value(std::move(r)); });
+    dns.resolve("www.example.test", spamsheriff::core::DnsRecordType::A, spamsheriff::core::OpSecMode::Active,
+        [p1](spamsheriff::core::DnsResponse r) { p1->set_value(std::move(r)); });
+    dns.resolve("www.example.test", spamsheriff::core::DnsRecordType::A, spamsheriff::core::OpSecMode::Active,
+        [p2](spamsheriff::core::DnsResponse r) { p2->set_value(std::move(r)); });
     CHECK(f1.wait_for(4s) == std::future_status::ready);
     CHECK(f2.wait_for(4s) == std::future_status::ready);
     if (f1.wait_for(0s) == std::future_status::ready) {
         const auto r = f1.get();
-        CHECK(r.status == spamkiller::core::DnsStatus::Ok);
+        CHECK(r.status == spamsheriff::core::DnsStatus::Ok);
         CHECK(!r.records.empty() && r.records[0].value == "192.0.2.10");
     }
     CHECK(server.queryCount("www.example.test/1") == 1);
 
     // Positive cache hit: no second wire query.
-    const auto cached = wait_response("www.example.test", spamkiller::core::DnsRecordType::A);
-    CHECK(cached.status == spamkiller::core::DnsStatus::Ok);
+    const auto cached = wait_response("www.example.test", spamsheriff::core::DnsRecordType::A);
+    CHECK(cached.status == spamsheriff::core::DnsStatus::Ok);
     CHECK(server.queryCount("www.example.test/1") == 1);
     CHECK(server.observedEdnsPayload() >= 1232);
 
     // RFC 7505 Null MX is parsed from the actual c-ares path.
-    const auto mx = wait_response("nullmx.example.test", spamkiller::core::DnsRecordType::MX);
-    CHECK(spamkiller::net::DnsAresClient::isNullMx(mx));
+    const auto mx = wait_response("nullmx.example.test", spamsheriff::core::DnsRecordType::MX);
+    CHECK(spamsheriff::net::DnsAresClient::isNullMx(mx));
 
     // Team Cymru TXT is parsed from the actual TXT response.
     auto asn_promise = std::make_shared<std::promise<std::optional<uint32_t>>>();
     auto asn_future = asn_promise->get_future();
-    dns.queryBgpAsn("8.8.8.8", spamkiller::core::OpSecMode::Active,
-        [asn_promise](std::optional<uint32_t> asn, spamkiller::core::DnsResponse) { asn_promise->set_value(asn); });
+    dns.queryBgpAsn("8.8.8.8", spamsheriff::core::OpSecMode::Active,
+        [asn_promise](std::optional<uint32_t> asn, spamsheriff::core::DnsResponse) { asn_promise->set_value(asn); });
     CHECK(asn_future.wait_for(4s) == std::future_status::ready);
     if (asn_future.wait_for(0s) == std::future_status::ready) {
         const auto asn = asn_future.get();
@@ -721,21 +721,21 @@ void testDnsAresOfflineServer() {
     }
 
     // Spamhaus refusal code is never classified as a listing.
-    auto bl_promise = std::make_shared<std::promise<spamkiller::core::DnsblResult>>();
+    auto bl_promise = std::make_shared<std::promise<spamsheriff::core::DnsblResult>>();
     auto bl_future = bl_promise->get_future();
-    dns.queryDnsbl("zen.spamhaus.org", "192.0.2.1", spamkiller::core::OpSecMode::Active,
-        [bl_promise](spamkiller::core::DnsblResult r) { bl_promise->set_value(std::move(r)); });
+    dns.queryDnsbl("zen.spamhaus.org", "192.0.2.1", spamsheriff::core::OpSecMode::Active,
+        [bl_promise](spamsheriff::core::DnsblResult r) { bl_promise->set_value(std::move(r)); });
     CHECK(bl_future.wait_for(4s) == std::future_status::ready);
     if (bl_future.wait_for(0s) == std::future_status::ready) {
-        CHECK(bl_future.get().status == spamkiller::core::DnsblStatus::RefusedError);
+        CHECK(bl_future.get().status == spamsheriff::core::DnsblStatus::RefusedError);
     }
 
     // Oversized TXT truncates on UDP and succeeds through automatic TCP fallback.
-    const auto large = wait_response("large.example.test", spamkiller::core::DnsRecordType::TXT);
-    CHECK(large.status == spamkiller::core::DnsStatus::Ok);
+    const auto large = wait_response("large.example.test", spamsheriff::core::DnsRecordType::TXT);
+    CHECK(large.status == spamsheriff::core::DnsStatus::Ok);
     bool found_large = false;
     for (const auto& record : large.records) {
-        if (record.type == spamkiller::core::DnsRecordType::TXT && record.value.size() == 900U) {
+        if (record.type == spamsheriff::core::DnsRecordType::TXT && record.value.size() == 900U) {
             found_large = true;
         }
     }
@@ -743,10 +743,10 @@ void testDnsAresOfflineServer() {
     store.close();
 }
 
-spamkiller::net::WhodisClientOptions mockOptions(const std::filesystem::path& state_dir = {}) {
-    spamkiller::net::WhodisClientOptions options;
-    options.engine_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
-    options.cli_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
+spamsheriff::net::WhodisClientOptions mockOptions(const std::filesystem::path& state_dir = {}) {
+    spamsheriff::net::WhodisClientOptions options;
+    options.engine_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
+    options.cli_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
     options.max_frame_bytes = 1024U * 1024U;
     options.hello_timeout = 2s;
     options.timeout_ms = 3000;
@@ -754,7 +754,7 @@ spamkiller::net::WhodisClientOptions mockOptions(const std::filesystem::path& st
     return options;
 }
 
-using BatchPromise = std::promise<std::vector<spamkiller::core::WhodisResult>>;
+using BatchPromise = std::promise<std::vector<spamsheriff::core::WhodisResult>>;
 
 std::shared_ptr<BatchPromise> makeBatchPromise() {
     return std::make_shared<BatchPromise>();
@@ -769,13 +769,13 @@ void testWhodisBatchingFragmentationAndExtraction() {
     ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", log_path.c_str());
     ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.04");
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
-    spamkiller::net::CidrTrie trie;
+    spamsheriff::net::CidrTrie trie;
     options.cidr_trie = &trie;
-    spamkiller::net::WhodisClient client(reactor, options);
+    spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
-    CHECK(client.transportStateForTest() == spamkiller::net::WhodisTransportState::EngineReady);
+    CHECK(client.transportStateForTest() == spamsheriff::net::WhodisTransportState::EngineReady);
 
     std::vector<std::string> targets;
     for (int i = 0; i < 200; ++i) {
@@ -794,8 +794,8 @@ void testWhodisBatchingFragmentationAndExtraction() {
         }
     });
 
-    client.lookupRegistration(targets, spamkiller::core::OpSecMode::Passive,
-        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    client.lookupRegistration(targets, spamsheriff::core::OpSecMode::Passive,
+        [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
     CHECK(future.wait_for(12s) == std::future_status::ready);
     done.store(true, std::memory_order_release);
     monitor.join();
@@ -811,7 +811,7 @@ void testWhodisBatchingFragmentationAndExtraction() {
     const auto& first = results[0];
     CHECK(first.target == "198.51.100.77");
     CHECK(first.cidr == "198.51.100.0/22");
-    CHECK(first.block_type == spamkiller::core::CidrBlockType::Allocated);
+    CHECK(first.block_type == spamsheriff::core::CidrBlockType::Allocated);
     CHECK(first.asn == 64500U);
     CHECK(std::find(first.abuse_emails.begin(), first.abuse_emails.end(), "abuse@example-operator.test") != first.abuse_emails.end());
     CHECK(std::find(first.abuse_emails.begin(), first.abuse_emails.end(), "raw-abuse@example-operator.test") != first.abuse_emails.end());
@@ -859,17 +859,17 @@ void testWhodisOversizePassiveAndCancel() {
     ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
     ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.02");
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.max_frame_bytes = 4096;
     options.enable_cli_fallback = false;
-    spamkiller::net::WhodisClient client(reactor, options);
+    spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
 
     auto promise = makeBatchPromise();
     auto future = promise->get_future();
-    client.lookupRegistration({"oversized.test"}, spamkiller::core::OpSecMode::Passive,
-        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    client.lookupRegistration({"oversized.test"}, spamsheriff::core::OpSecMode::Passive,
+        [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
     CHECK(future.wait_for(8s) == std::future_status::ready);
     if (future.wait_for(0s) == std::future_status::ready) {
         const auto results = future.get();
@@ -882,8 +882,8 @@ void testWhodisOversizePassiveAndCancel() {
     for (const char* operation : {"diagnose", "investigate"}) {
         auto p = makeBatchPromise();
         auto f = p->get_future();
-        const auto handle = client.runOperation(operation, {"example.test"}, spamkiller::core::OpSecMode::Passive,
-            [p](std::vector<spamkiller::core::WhodisResult> results) { p->set_value(std::move(results)); });
+        const auto handle = client.runOperation(operation, {"example.test"}, spamsheriff::core::OpSecMode::Passive,
+            [p](std::vector<spamsheriff::core::WhodisResult> results) { p->set_value(std::move(results)); });
         CHECK(handle != 0U);
         CHECK(f.wait_for(2s) == std::future_status::ready);
         if (f.wait_for(0s) == std::future_status::ready) {
@@ -906,16 +906,16 @@ void testWhodisCancelAndCrashRestart() {
     const auto state_path = temp.path / "crash-state.txt";
     ScopedEnv state_env("MOCK_WHODIS_STATE_FILE", state_path.c_str());
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.enable_cli_fallback = false;
-    spamkiller::net::WhodisClient client(reactor, options);
+    spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
 
     auto cancel_promise = makeBatchPromise();
     auto cancel_future = cancel_promise->get_future();
-    const auto handle = client.lookupRegistration({"cancel-target.test"}, spamkiller::core::OpSecMode::Passive,
-        [cancel_promise](std::vector<spamkiller::core::WhodisResult> results) { cancel_promise->set_value(std::move(results)); });
+    const auto handle = client.lookupRegistration({"cancel-target.test"}, spamsheriff::core::OpSecMode::Passive,
+        [cancel_promise](std::vector<spamsheriff::core::WhodisResult> results) { cancel_promise->set_value(std::move(results)); });
     CHECK(waitFor([&]() { return client.activeRunCountForTest() > 0U; }, 2s));
     client.cancelRun(handle);
     CHECK(cancel_future.wait_for(4s) == std::future_status::ready);
@@ -935,8 +935,8 @@ void testWhodisCancelAndCrashRestart() {
     auto crash_promise = makeBatchPromise();
     auto crash_future = crash_promise->get_future();
     const auto generation_before = client.generationForTest();
-    client.lookupRegistration({"crash-once.test"}, spamkiller::core::OpSecMode::Passive,
-        [crash_promise](std::vector<spamkiller::core::WhodisResult> results) { crash_promise->set_value(std::move(results)); });
+    client.lookupRegistration({"crash-once.test"}, spamsheriff::core::OpSecMode::Passive,
+        [crash_promise](std::vector<spamsheriff::core::WhodisResult> results) { crash_promise->set_value(std::move(results)); });
     CHECK(crash_future.wait_for(10s) == std::future_status::ready);
     if (crash_future.wait_for(0s) == std::future_status::ready) {
         const auto results = crash_future.get();
@@ -954,18 +954,18 @@ void testWhodisCliFallback() {
     ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
     ScopedEnv oversized("MOCK_WHODIS_OVERSIZED", nullptr);
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = temp.path / "missing-whodis-engine";
-    options.cli_path = SPAMKILLER_MOCK_WHODIS_ENGINE;
-    spamkiller::net::WhodisClient client(reactor, options);
-    CHECK(waitFor([&]() { return client.transportStateForTest() == spamkiller::net::WhodisTransportState::CliFallback; }, 5s));
+    options.cli_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
+    spamsheriff::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.transportStateForTest() == spamsheriff::net::WhodisTransportState::CliFallback; }, 5s));
     CHECK(client.isAvailable());
 
     auto promise = makeBatchPromise();
     auto future = promise->get_future();
-    client.lookupRegistration({"assigned.test"}, spamkiller::core::OpSecMode::Passive,
-        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    client.lookupRegistration({"assigned.test"}, spamsheriff::core::OpSecMode::Passive,
+        [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
     CHECK(future.wait_for(5s) == std::future_status::ready);
     if (future.wait_for(0s) == std::future_status::ready) {
         const auto results = future.get();
@@ -979,8 +979,8 @@ void testWhodisCliFallback() {
     const auto cli_before = client.cliSpawnCountForTest();
     auto bad_promise = makeBatchPromise();
     auto bad_future = bad_promise->get_future();
-    client.lookupRegistration({"-leading-option"}, spamkiller::core::OpSecMode::Passive,
-        [bad_promise](std::vector<spamkiller::core::WhodisResult> results) { bad_promise->set_value(std::move(results)); });
+    client.lookupRegistration({"-leading-option"}, spamsheriff::core::OpSecMode::Passive,
+        [bad_promise](std::vector<spamsheriff::core::WhodisResult> results) { bad_promise->set_value(std::move(results)); });
     CHECK(bad_future.wait_for(2s) == std::future_status::ready);
     if (bad_future.wait_for(0s) == std::future_status::ready) {
         const auto results = bad_future.get();
@@ -998,17 +998,17 @@ void testReviewRegressions() {
         ScopedEnv frag("MOCK_WHODIS_FRAGMENT", nullptr);
         ScopedEnv ooo("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
         ScopedEnv ov("MOCK_WHODIS_OVERSIZED", nullptr);
-        spamkiller::net::NetReactor reactor;
-        spamkiller::net::CidrTrie trie;
+        spamsheriff::net::NetReactor reactor;
+        spamsheriff::net::CidrTrie trie;
         auto options = mockOptions();
         options.cidr_trie = &trie;
-        spamkiller::net::WhodisClient client(reactor, options);
+        spamsheriff::net::WhodisClient client(reactor, options);
         CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
 
         auto p = makeBatchPromise();
         auto f = p->get_future();
-        client.lookupRegistration({"198.51.100.77", "example.test"}, spamkiller::core::OpSecMode::Passive,
-            [p](std::vector<spamkiller::core::WhodisResult> results) { p->set_value(std::move(results)); });
+        client.lookupRegistration({"198.51.100.77", "example.test"}, spamsheriff::core::OpSecMode::Passive,
+            [p](std::vector<spamsheriff::core::WhodisResult> results) { p->set_value(std::move(results)); });
         CHECK(f.wait_for(5s) == std::future_status::ready);
         if (f.wait_for(0s) == std::future_status::ready) {
             const auto results = f.get();
@@ -1022,18 +1022,18 @@ void testReviewRegressions() {
 
     // 2. Unusable c-ares channel must immediately invoke callbacks with ServFail (never hang).
     {
-        spamkiller::net::NetReactor reactor;
-        spamkiller::net::DnsAresOptions dns_opts;
+        spamsheriff::net::NetReactor reactor;
+        spamsheriff::net::DnsAresOptions dns_opts;
         dns_opts.servers = {"not-a-valid-ip-address:::"};
-        spamkiller::net::DnsAresClient dns(reactor, dns_opts);
-        auto p = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        spamsheriff::net::DnsAresClient dns(reactor, dns_opts);
+        auto p = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
         auto f = p->get_future();
-        dns.resolve("example.test", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Passive,
-            [p](spamkiller::core::DnsResponse resp) { p->set_value(std::move(resp)); });
+        dns.resolve("example.test", spamsheriff::core::DnsRecordType::A, spamsheriff::core::OpSecMode::Passive,
+            [p](spamsheriff::core::DnsResponse resp) { p->set_value(std::move(resp)); });
         CHECK(f.wait_for(3s) == std::future_status::ready);
         if (f.wait_for(0s) == std::future_status::ready) {
             const auto resp = f.get();
-            CHECK(resp.status == spamkiller::core::DnsStatus::ServFail);
+            CHECK(resp.status == spamsheriff::core::DnsStatus::ServFail);
         }
     }
 }
@@ -1285,19 +1285,19 @@ for line in sys.stdin:
     }
     CHECK(::chmod(mock_script.c_str(), 0755) == 0);
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = mock_script;
     options.enable_cli_fallback = false;
-    spamkiller::net::WhodisClient client(reactor, options);
+    spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
 
     auto promise = makeBatchPromise();
     auto future = promise->get_future();
     client.lookupRegistration(
         {"198.51.100.42", "203.0.113.55", "nested-domain.example", "198.51.100.77"},
-        spamkiller::core::OpSecMode::Passive,
-        [promise](std::vector<spamkiller::core::WhodisResult> results) {
+        spamsheriff::core::OpSecMode::Passive,
+        [promise](std::vector<spamsheriff::core::WhodisResult> results) {
             promise->set_value(std::move(results));
         });
     CHECK(future.wait_for(5s) == std::future_status::ready);
@@ -1450,19 +1450,19 @@ for line in sys.stdin:
     }
     CHECK(::chmod(mock_script.c_str(), 0755) == 0);
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = mock_script;
     options.enable_cli_fallback = false;
-    spamkiller::net::WhodisClient client(reactor, options);
+    spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
-    CHECK(client.transportStateForTest() == spamkiller::net::WhodisTransportState::EngineReady);
+    CHECK(client.transportStateForTest() == spamsheriff::net::WhodisTransportState::EngineReady);
     CHECK(client.engineRestartCountForTest() == 0U);
 
     auto promise = makeBatchPromise();
     auto future = promise->get_future();
-    client.lookupRegistration({"v6-demo.example", "198.51.100.88"}, spamkiller::core::OpSecMode::Passive,
-        [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+    client.lookupRegistration({"v6-demo.example", "198.51.100.88"}, spamsheriff::core::OpSecMode::Passive,
+        [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
     CHECK(future.wait_for(5s) == std::future_status::ready);
     if (future.wait_for(0s) != std::future_status::ready) {
         return;
@@ -1545,20 +1545,20 @@ sys.exit(1)
     }
     CHECK(::chmod(cli_script.c_str(), 0755) == 0);
 
-    spamkiller::net::NetReactor reactor;
+    spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = temp.path / "missing-whodis-engine";
     options.cli_path = cli_script.string();
     options.enable_cli_fallback = true;
-    spamkiller::net::WhodisClient client(reactor, options);
-    CHECK(waitFor([&]() { return client.transportStateForTest() == spamkiller::net::WhodisTransportState::CliFallback; }, 5s));
+    spamsheriff::net::WhodisClient client(reactor, options);
+    CHECK(waitFor([&]() { return client.transportStateForTest() == spamsheriff::net::WhodisTransportState::CliFallback; }, 5s));
 
     // Case 1: CLI exits 1 with 1 valid domain + 1 error domain (reversed order in JSON)
     {
         auto promise = makeBatchPromise();
         auto future = promise->get_future();
-        client.lookupRegistration({"good-batch.example", "bad-batch.example"}, spamkiller::core::OpSecMode::Passive,
-            [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+        client.lookupRegistration({"good-batch.example", "bad-batch.example"}, spamsheriff::core::OpSecMode::Passive,
+            [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
         CHECK(future.wait_for(5s) == std::future_status::ready);
         if (future.wait_for(0s) == std::future_status::ready) {
             const auto results = future.get();
@@ -1580,8 +1580,8 @@ sys.exit(1)
     {
         auto promise = makeBatchPromise();
         auto future = promise->get_future();
-        client.lookupRegistration({"good-only.example", "omitted-batch.example"}, spamkiller::core::OpSecMode::Passive,
-            [promise](std::vector<spamkiller::core::WhodisResult> results) { promise->set_value(std::move(results)); });
+        client.lookupRegistration({"good-only.example", "omitted-batch.example"}, spamsheriff::core::OpSecMode::Passive,
+            [promise](std::vector<spamsheriff::core::WhodisResult> results) { promise->set_value(std::move(results)); });
         CHECK(future.wait_for(5s) == std::future_status::ready);
         if (future.wait_for(0s) == std::future_status::ready) {
             const auto results = future.get();
@@ -1620,48 +1620,48 @@ void testDnsAresSplitCnameChaseAndLoop() {
     server.addAnswer("alias2.cname-demo.example", 5, "host.cname-demo.example", 30);
     server.addAnswer("host.cname-demo.example", 1, "203.0.113.44", 30);
 
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
-    spamkiller::core::PslLookup psl;
+    spamsheriff::core::PslLookup psl;
     CHECK(psl_path && psl.loadFromFile(*psl_path));
 
     TempDir temp("dnscname");
-    spamkiller::store::Store store;
+    spamsheriff::store::Store store;
     std::string err;
     CHECK(store.open(temp.path, &err));
 
-    spamkiller::net::NetReactor reactor;
-    spamkiller::net::DnsAresOptions opts;
+    spamsheriff::net::NetReactor reactor;
+    spamsheriff::net::DnsAresOptions opts;
     opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
     opts.timeout_ms = 500;
     opts.tries = 1;
     opts.store = &store;
     opts.psl = &psl;
     opts.user_identities = {"recipient@victim.example"};
-    spamkiller::net::DnsAresClient dns(reactor, opts);
+    spamsheriff::net::DnsAresClient dns(reactor, opts);
     CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
 
-    auto wait_response = [&](const std::string& name, spamkiller::core::DnsRecordType type, spamkiller::core::OpSecMode mode) {
-        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+    auto wait_response = [&](const std::string& name, spamsheriff::core::DnsRecordType type, spamsheriff::core::OpSecMode mode) {
+        auto promise = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
         auto future = promise->get_future();
         dns.resolve(name, type, mode,
-            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+            [promise](spamsheriff::core::DnsResponse response) { promise->set_value(std::move(response)); });
         CHECK(future.wait_for(4s) == std::future_status::ready);
         if (future.wait_for(0s) != std::future_status::ready) {
-            return spamkiller::core::DnsResponse{};
+            return spamsheriff::core::DnsResponse{};
         }
         return future.get();
     };
 
     // Confirm the CNAME target itself would be considered high-entropy by canary detection,
     // yet Passive CNAME chasing still succeeds because the initial query passed and no user identity leaked.
-    CHECK(spamkiller::core::detectCanaryDomain(dkim_cname_target, psl, opts.user_identities).is_canary);
+    CHECK(spamsheriff::core::detectCanaryDomain(dkim_cname_target, psl, opts.user_identities).is_canary);
 
-    const auto chased = wait_response(dkim_qname, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
-    CHECK(chased.status == spamkiller::core::DnsStatus::Ok);
+    const auto chased = wait_response(dkim_qname, spamsheriff::core::DnsRecordType::TXT, spamsheriff::core::OpSecMode::Passive);
+    CHECK(chased.status == spamsheriff::core::DnsStatus::Ok);
     bool found_dkim_txt = false;
     for (const auto& rec : chased.records) {
-        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == dkim_txt) {
+        if (rec.type == spamsheriff::core::DnsRecordType::TXT && rec.value == dkim_txt) {
             found_dkim_txt = true;
         }
     }
@@ -1670,35 +1670,35 @@ void testDnsAresSplitCnameChaseAndLoop() {
     CHECK(server.queryCount(dkim_cname_target + "/16") == 1);
 
     // Chased result is cached under the original query key (no second wire query).
-    const auto cached_chased = wait_response(dkim_qname, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
-    CHECK(cached_chased.status == spamkiller::core::DnsStatus::Ok);
+    const auto cached_chased = wait_response(dkim_qname, spamsheriff::core::DnsRecordType::TXT, spamsheriff::core::OpSecMode::Passive);
+    CHECK(cached_chased.status == spamsheriff::core::DnsStatus::Ok);
     CHECK(server.queryCount(dkim_qname + "/16") == 1);
     CHECK(server.queryCount(dkim_cname_target + "/16") == 1);
 
     // Passive mode still blocks a CNAME target containing a user_identities derivative.
     const auto identity_blocked = wait_response(
         "selector2._domainkey.m365-demo.example",
-        spamkiller::core::DnsRecordType::TXT,
-        spamkiller::core::OpSecMode::Passive);
-    CHECK(identity_blocked.status == spamkiller::core::DnsStatus::SkippedCanaryRisk);
+        spamsheriff::core::DnsRecordType::TXT,
+        spamsheriff::core::OpSecMode::Passive);
+    CHECK(identity_blocked.status == spamsheriff::core::DnsStatus::SkippedCanaryRisk);
     CHECK(server.queryCount("recipient.tracker.example/16") == 0);
 
     // Multi-hop A chase succeeds.
-    const auto chased_a = wait_response("alias1.cname-demo.example", spamkiller::core::DnsRecordType::A, spamkiller::core::OpSecMode::Passive);
-    CHECK(chased_a.status == spamkiller::core::DnsStatus::Ok);
+    const auto chased_a = wait_response("alias1.cname-demo.example", spamsheriff::core::DnsRecordType::A, spamsheriff::core::OpSecMode::Passive);
+    CHECK(chased_a.status == spamsheriff::core::DnsStatus::Ok);
     bool found_ip = false;
     for (const auto& rec : chased_a.records) {
-        if (rec.type == spamkiller::core::DnsRecordType::A && rec.value == "203.0.113.44") {
+        if (rec.type == spamsheriff::core::DnsRecordType::A && rec.value == "203.0.113.44") {
             found_ip = true;
         }
     }
     CHECK(found_ip);
 
     // CNAME loop terminates cleanly without hanging and produces no TXT record.
-    const auto looped = wait_response("loop-a.cname-demo.example", spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive);
+    const auto looped = wait_response("loop-a.cname-demo.example", spamsheriff::core::DnsRecordType::TXT, spamsheriff::core::OpSecMode::Passive);
     bool loop_has_txt = false;
     for (const auto& rec : looped.records) {
-        if (rec.type == spamkiller::core::DnsRecordType::TXT) {
+        if (rec.type == spamsheriff::core::DnsRecordType::TXT) {
             loop_has_txt = true;
         }
     }
@@ -1710,37 +1710,37 @@ void testDnsAresSplitCnameChaseAndLoop() {
 }
 
 void testCanaryYyyymmddDateExemption() {
-    const auto psl_path = spamkiller::core::resolveAssetPath("public_suffix_list.dat");
+    const auto psl_path = spamsheriff::core::resolveAssetPath("public_suffix_list.dat");
     CHECK(psl_path.has_value());
-    spamkiller::core::PslLookup psl;
+    spamsheriff::core::PslLookup psl;
     CHECK(psl_path && psl.loadFromFile(*psl_path));
 
     // Valid YYYYMMDD dates (including leap-year Feb 29) are NOT canary.
-    CHECK(!spamkiller::core::detectCanarySubdomain("20260707").is_canary);
-    CHECK(!spamkiller::core::detectCanarySubdomain("20230601").is_canary);
-    CHECK(!spamkiller::core::detectCanarySubdomain("20240229").is_canary);
-    CHECK(!spamkiller::core::detectCanaryDomain("20260707._domainkey.sender.example", psl).is_canary);
-    CHECK(!spamkiller::core::detectCanaryDomain("20230601._domainkey.sender.example", psl).is_canary);
-    CHECK(!spamkiller::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl).is_canary);
+    CHECK(!spamsheriff::core::detectCanarySubdomain("20260707").is_canary);
+    CHECK(!spamsheriff::core::detectCanarySubdomain("20230601").is_canary);
+    CHECK(!spamsheriff::core::detectCanarySubdomain("20240229").is_canary);
+    CHECK(!spamsheriff::core::detectCanaryDomain("20260707._domainkey.sender.example", psl).is_canary);
+    CHECK(!spamsheriff::core::detectCanaryDomain("20230601._domainkey.sender.example", psl).is_canary);
+    CHECK(!spamsheriff::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl).is_canary);
 
     // Random 8+ digit subscriber IDs and invalid calendar dates MUST still be flagged as canary.
-    CHECK(spamkiller::core::detectCanarySubdomain("84920173").is_canary);
-    CHECK(spamkiller::core::detectCanarySubdomain("12345678").is_canary);
-    CHECK(spamkiller::core::detectCanarySubdomain("99999999").is_canary);
-    CHECK(spamkiller::core::detectCanarySubdomain("20261301").is_canary);
-    CHECK(spamkiller::core::detectCanarySubdomain("20261345").is_canary);
-    CHECK(spamkiller::core::detectCanarySubdomain("20250229").is_canary);
-    CHECK(spamkiller::core::detectCanaryDomain("84920173._domainkey.sender.example", psl).is_canary);
-    CHECK(spamkiller::core::detectCanaryDomain("12345678.tracker.example", psl).is_canary);
-    CHECK(spamkiller::core::detectCanaryDomain("20261301.tracker.example", psl).is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("84920173").is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("12345678").is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("99999999").is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("20261301").is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("20261345").is_canary);
+    CHECK(spamsheriff::core::detectCanarySubdomain("20250229").is_canary);
+    CHECK(spamsheriff::core::detectCanaryDomain("84920173._domainkey.sender.example", psl).is_canary);
+    CHECK(spamsheriff::core::detectCanaryDomain("12345678.tracker.example", psl).is_canary);
+    CHECK(spamsheriff::core::detectCanaryDomain("20261301.tracker.example", psl).is_canary);
 
     // user_identities matches MUST still trigger canary detection even alongside a valid YYYYMMDD label.
     const std::vector<std::string> identities = {"tenant-co@victim.example", "alice@recipient.example"};
-    const auto id_match_1 = spamkiller::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl, identities);
+    const auto id_match_1 = spamsheriff::core::detectCanaryDomain("tenant-co.20260707.gappssmtp.example", psl, identities);
     CHECK(id_match_1.is_canary);
     CHECK(std::find(id_match_1.reasons.begin(), id_match_1.reasons.end(), "user_identity_match") != id_match_1.reasons.end());
 
-    const auto id_match_2 = spamkiller::core::detectCanaryDomain("alice.20260707.sender.example", psl, identities);
+    const auto id_match_2 = spamsheriff::core::detectCanaryDomain("alice.20260707.sender.example", psl, identities);
     CHECK(id_match_2.is_canary);
     CHECK(std::find(id_match_2.reasons.begin(), id_match_2.reasons.end(), "user_identity_match") != id_match_2.reasons.end());
 }
@@ -1762,32 +1762,32 @@ void testDnsAresUdpSilentNoDataTcpFallback() {
     server.addAnswer(cname_target, 16, big_dkim_txt, 60);
     server.addUdpSilentNoData(cname_target);
 
-    spamkiller::net::NetReactor reactor;
-    spamkiller::net::DnsAresOptions opts;
+    spamsheriff::net::NetReactor reactor;
+    spamsheriff::net::DnsAresOptions opts;
     opts.servers = {"127.0.0.1:" + std::to_string(server.port())};
     opts.timeout_ms = 500;
     opts.tries = 1;
     opts.tcp_fallback = true;
-    spamkiller::net::DnsAresClient dns(reactor, opts);
+    spamsheriff::net::DnsAresClient dns(reactor, opts);
     CHECK(waitFor([&]() { return dns.channelReadyForTest(); }));
 
     auto wait_txt = [&](const std::string& name) {
-        auto promise = std::make_shared<std::promise<spamkiller::core::DnsResponse>>();
+        auto promise = std::make_shared<std::promise<spamsheriff::core::DnsResponse>>();
         auto future = promise->get_future();
-        dns.resolve(name, spamkiller::core::DnsRecordType::TXT, spamkiller::core::OpSecMode::Passive,
-            [promise](spamkiller::core::DnsResponse response) { promise->set_value(std::move(response)); });
+        dns.resolve(name, spamsheriff::core::DnsRecordType::TXT, spamsheriff::core::OpSecMode::Passive,
+            [promise](spamsheriff::core::DnsResponse response) { promise->set_value(std::move(response)); });
         CHECK(future.wait_for(4s) == std::future_status::ready);
         if (future.wait_for(0s) != std::future_status::ready) {
-            return spamkiller::core::DnsResponse{};
+            return spamsheriff::core::DnsResponse{};
         }
         return future.get();
     };
 
     const auto r1 = wait_txt(direct_qname);
-    CHECK(r1.status == spamkiller::core::DnsStatus::Ok);
+    CHECK(r1.status == spamsheriff::core::DnsStatus::Ok);
     bool got_r1 = false;
     for (const auto& rec : r1.records) {
-        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
+        if (rec.type == spamsheriff::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
             got_r1 = true;
         }
     }
@@ -1795,10 +1795,10 @@ void testDnsAresUdpSilentNoDataTcpFallback() {
     CHECK(server.tcpQueryCount(direct_qname + "/16") == 1);
 
     const auto r2 = wait_txt(cname_qname);
-    CHECK(r2.status == spamkiller::core::DnsStatus::Ok);
+    CHECK(r2.status == spamsheriff::core::DnsStatus::Ok);
     bool got_r2 = false;
     for (const auto& rec : r2.records) {
-        if (rec.type == spamkiller::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
+        if (rec.type == spamsheriff::core::DnsRecordType::TXT && rec.value == big_dkim_txt) {
             got_r2 = true;
         }
     }

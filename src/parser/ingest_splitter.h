@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 inline constexpr std::size_t kMaxRawMessageBytes = 25U * 1024U * 1024U;
 
@@ -49,4 +49,4 @@ struct SplitStats {
     std::string_view raw_paste,
     std::size_t max_message_bytes = kMaxRawMessageBytes);
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

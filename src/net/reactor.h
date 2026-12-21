@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 
 // Dedicated non-blocking plane-2 reactor. It owns a private poll() thread and
 // intentionally has no dependency on (or interaction with) Nuski's UI EventLoop.
@@ -59,4 +59,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

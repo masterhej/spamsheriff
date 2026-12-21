@@ -36,7 +36,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 namespace {
 
@@ -1377,4 +1377,4 @@ void ImapClient::cleanupMessages(
     });
 }
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

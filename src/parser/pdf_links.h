@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 struct PdfLimits {
     // Strictly reject total inflated size >= 1 MiB
@@ -31,4 +31,4 @@ struct PdfExtractResult {
     std::span<const uint8_t> pdf_bytes,
     const PdfLimits& limits = {});
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

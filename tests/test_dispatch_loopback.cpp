@@ -27,7 +27,7 @@
 namespace {
 
 using namespace std::chrono_literals;
-using namespace spamkiller;
+using namespace spamsheriff;
 
 int g_failures = 0;
 
@@ -46,7 +46,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamkiller_dispatch_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_dispatch_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -129,6 +129,7 @@ void testArfBuilderAndWireHardening() {
     CHECK(arf.part1_brief.find(arf.original_sha256) != std::string::npos);
     // Absent fields MUST NOT be fabricated in Part 2!
     CHECK(arf.part2_feedback_report.find("Feedback-Type: abuse\r\n") != std::string::npos);
+    CHECK(arf.part2_feedback_report.find("User-Agent: SpamSheriff/" SPAMSHERIFF_VERSION "\r\n") != std::string::npos);
     CHECK(arf.part2_feedback_report.find("Version: 1\r\n") != std::string::npos);
     CHECK(arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
     CHECK(arf.part2_feedback_report.find("Reporting-MTA:") == std::string::npos);
@@ -313,7 +314,7 @@ void testDualModePrivacyMunger() {
     // 2B: Strict Privacy Munge (auto-selected when no valid DKIM exists):
     // Decodes base64 + quoted-printable MIME parts, scrubs raw, URL-encoded, HTML-entity,
     // base64, base64url, MD5, SHA1, SHA256, VERP/tracking tokens, preserves ESP IDs,
-    // re-encodes to 7-bit safe MIME, and appends X-Spamkiller-Redacted!
+    // re-encodes to 7-bit safe MIME, and appends X-SpamSheriff-Redacted!
     {
         const std::string email = "alice.victim@example.org";
         const std::string b64_email = core::base64Encode(std::span<const uint8_t>(
@@ -371,7 +372,7 @@ void testDualModePrivacyMunger() {
         const auto arf = dispatch::ArfBuilder::build(req);
         CHECK(arf.ok);
         CHECK(arf.effective_munge_mode == core::MungeMode::StrictPrivacy);
-        CHECK(arf.part3_payload.find("X-Spamkiller-Redacted: pii-scrubbed (DKIM invalidated)\r\n") != std::string::npos);
+        CHECK(arf.part3_payload.find("X-SpamSheriff-Redacted: pii-scrubbed (DKIM invalidated)\r\n") != std::string::npos);
         // ESP tenant & queue IDs preserved!
         CHECK(arf.part3_payload.find("X-SG-EID: SG-TENANT-XYZ-9988") != std::string::npos);
         CHECK(arf.part3_payload.find("Feedback-ID: 777:tenant42:marketing:sendgrid") != std::string::npos);
@@ -954,7 +955,7 @@ void testSmtpPoolLoopback() {
         dispatch::SmtpPool pool(reactor, opts);
         dispatch::CanaryGate gate;
         const auto sample_canary = dispatch::CanaryGate::buildBenignCanaryArf("me@test.local", "me@test.local");
-        CHECK(sample_canary.challenge_token.rfind("SK-CANARY-", 0) == 0);
+        CHECK(sample_canary.challenge_token.rfind("SS-CANARY-", 0) == 0);
         CHECK(sample_canary.rfc5322_message.find("GTUBE") == std::string::npos);
 
         auto sendCanary = [&](dispatch::CanaryGate& target) {

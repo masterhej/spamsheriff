@@ -10,7 +10,7 @@
 #include <string>
 #include <utility>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 namespace {
 
 std::string_view trimAscii(std::string_view value) noexcept {
@@ -445,4 +445,4 @@ size_t CidrTrie::nodeCountForTest() const noexcept {
     return impl_->nodes.size();
 }
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

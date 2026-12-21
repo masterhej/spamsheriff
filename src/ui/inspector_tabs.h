@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 // Right-pane 5-tab forensic inspector (opens directly on Report for 1-click workflow):
 //   Tab 0 ("targets"):    1-click recipient checklist, Send Reports (N), privacy toggle, dossier/portal, ARF preview
@@ -172,4 +172,4 @@ private:
     dispatch::WebformDossierExporter::SpawnFn portal_spawn_override_;
 };
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

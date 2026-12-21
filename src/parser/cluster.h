@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 // Computes a 64-bit Charikar SimHash over normalized 5-token shingles (stripping HTML tags if present).
 [[nodiscard]] uint64_t computeSimHash64(std::string_view text);
@@ -145,4 +145,4 @@ private:
     std::unordered_map<uint32_t, AsnTracker> asn_trackers_;
 };
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

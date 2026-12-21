@@ -1,14 +1,14 @@
-# SPAMKILLER Implementation Plan
+# SpamSheriff Implementation Plan
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans, superpowers:subagent-driven-development, or superpowers:agent-teams-development to implement this plan. Ask the user which approach they prefer.
 
-**Goal:** Build SPAMKILLER, a blazing-fast native C++20 desktop application and same-binary CLI performing deep local email forensics, multi-layer spam infrastructure attribution (`c-ares` + Whodis v2), RFC 5965 ARF composition with DKIM-safe / MIME-aware strict privacy munging, cross-batch campaign clustering, and multi-process crash-safe batched SMTP/IMAP execution inside a GPU-accelerated Nuski UI.
+**Goal:** Build SpamSheriff, a blazing-fast native C++20 desktop application and same-binary CLI performing deep local email forensics, multi-layer spam infrastructure attribution (`c-ares` + Whodis v2), RFC 5965 ARF composition with DKIM-safe / MIME-aware strict privacy munging, cross-batch campaign clustering, and multi-process crash-safe batched SMTP/IMAP execution inside a GPU-accelerated Nuski UI.
 
-**Architecture:** One C++20 executable (`spamkiller`, plus optional pure-core `spamkiller-cli` target) structured as an **acyclic DAG** of modular CMake fragments (`core -> store -> {parser, net} -> forensics -> dispatch -> cli -> ui`) across four strict ownership planes: Plane 1 Nuski GPU UI (`<= 30 Hz` lightweight row snapshots, zero blocking I/O), Plane 2 dedicated `poll()`/`epoll` NetIO Reactor driving non-blocking Phase B async DNS (`c-ares`), persistent `whodis-gui-engine` JSON-RPC v5 pipes, opt-in SSRF-pinned `libcurl` `CURLM`, non-blocking OpenSSL SMTP/IMAP, and Linux `inotify` `DirectoryWatcher`, Plane 3A pure-CPU bounded `nuski::ThreadPool` running Phase A (parse/extract/pre-hash) & Phase C (OpenSSL EVP verify/policy/cluster/ARF) without ever blocking on network I/O, and Plane 3B split SQLite WAL lanes (`cache.db` `NORMAL` + `state.db` `FULL` + `dispatch.lock` `flock`).
+**Architecture:** Two C++20 executables (`spamsheriff` and the headless `spamsheriff-cli` target) structured as an **acyclic DAG** of modular CMake fragments (`core -> store -> {parser, net} -> forensics -> dispatch -> cli -> ui`) across four strict ownership planes: Plane 1 Nuski GPU UI (`<= 30 Hz` lightweight row snapshots, zero blocking I/O), Plane 2 dedicated `poll()`/`epoll` NetIO Reactor driving non-blocking Phase B async DNS (`c-ares`), persistent `whodis-gui-engine` JSON-RPC v5 pipes, opt-in SSRF-pinned `libcurl` `CURLM`, non-blocking OpenSSL SMTP/IMAP, and Linux `inotify` `DirectoryWatcher`, Plane 3A pure-CPU bounded `nuski::ThreadPool` running Phase A (parse/extract/pre-hash) & Phase C (OpenSSL EVP verify/policy/cluster/ARF) without ever blocking on network I/O, and Plane 3B split SQLite WAL lanes (`cache.db` `NORMAL` + `state.db` `FULL` + `dispatch.lock` `flock`).
 
 **Tech Stack:** C++20, CMake 3.24 + Ninja, Nuski (`Nuski::core`, `gfx`, `window`, `gpu`, `ui`, `agent`), Whodis v2 (`whodis-gui-engine` optional Go build + non-blocking `whodis` CLI fallback), `c-ares`, `OpenSSL` (`libssl`, `libcrypto`), `libcurl`, `SQLite3` (`>= 3.35.0`, `>= 3.51.3` recommended), `libidn2`, `zlib`, CTest, ASan/UBSan + libFuzzer harnesses.
 
-**Companion Design Spec:** See [2026-12-18-spamkiller-design.md](2026-12-18-spamkiller-design.md) for all invariants, protocol rules, and budgets.
+**Companion Design Spec:** See [2026-12-18-spamsheriff-design.md](2026-12-18-spamsheriff-design.md) for all invariants, protocol rules, and budgets.
 
 ---
 
@@ -49,7 +49,7 @@
 - Include Nuski via `add_subdirectory("${NUSKI_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)` with `NUSKI_BUILD_TESTS=OFF` and `NUSKI_BUILD_GALLERY=OFF`.
 - Locate `sqlite3`, `libcares`, `libcurl`, `openssl`, `libidn2`, `zlib` via `PkgConfig`.
 - Optionally build `whodis-gui-engine` into `${CMAKE_BINARY_DIR}/bin/whodis-gui-engine` when `WHODIS_DIR` is set and `go` is found (gracefully skipped when Go is absent for mock-only CI).
-- Define `spamkiller_core` (zero UI deps), `spamkiller` (GUI + CLI single binary; stub `src/main.cpp` compiles immediately in S0), and optional `spamkiller-cli` linking only `spamkiller_core`.
+- Define `spamsheriff_core` (zero UI deps), `spamsheriff` (GUI + CLI single binary; stub `src/main.cpp` compiles immediately in S0), and `spamsheriff-cli` linking only `spamsheriff_core`.
 - Verify Nuski symbol/API compatibility (`ThreadPool`, `SerialLane`, `EventLoop`, `JsonValue`, `TableView`, `TreeView`, `TextEdit`, `Widget::onFileDrop`) and Whodis protocol v5 field contracts during S0 configure/compile.
 
 **Step 2: Write failing unit tests in `tests/test_store.cpp`**
@@ -60,7 +60,7 @@ Cover:
 - `SecretVault` encrypts/decrypts credentials with OpenSSL AES-256-GCM + AAD `(profile_id, field_name)` + `EVP_PBE_scrypt` (passphrase mode) or `0600` keyfile, rejects tampered AAD/tag, and wipes buffers with `OPENSSL_cleanse`.
 - `BlobStore` enforces `0700` dir / `0600` file permissions, performs atomic temp+`fsync`+`rename` writes, zlib-compresses content-addressed blobs, and bounds RAM LRU to 16 MiB.
 - `Store` opens **`cache.db`** (`WAL`, `synchronous=NORMAL`) and **`state.db`** (`WAL`, `synchronous=FULL`, `foreign_keys=ON`) separately with zero runtime PRAGMA toggling; enforces `cidr_cache` `PRIMARY KEY(prefix_bytes, prefix_len)` + `CHECK(length(prefix_bytes) IN (4, 16))`; enforces `imap_cursors(profile_id, folder_name)`; enforces `outbox_dispatches` partial unique index on `dedup_key` across concurrent `BEGIN IMMEDIATE` claims; acquires `dispatch.lock` `flock` and transitions orphaned `SENDING` rows to `DELIVERY_UNKNOWN` on startup recovery.
-- `resolveAssetPath()` resolves `SPAMKILLER_DATA_DIR` -> `<exe_dir>` -> `<exe_dir>/../share/spamkiller` -> dev fallback cleanly.
+- `resolveAssetPath()` resolves `SPAMSHERIFF_DATA_DIR` -> `<exe_dir>` -> `<exe_dir>/../share/spamsheriff` -> dev fallback cleanly.
 
 **Step 3: Run test to verify failure**
 
@@ -74,7 +74,7 @@ Expected: FAIL.
 
 **Step 5: Run tests under ASan + UBSan and commit**
 
-Run: `cmake --build --preset sanitize --target test_store spamkiller && ctest --preset sanitize -R test_store --output-on-failure`
+Run: `cmake --build --preset sanitize --target test_store spamsheriff && ctest --preset sanitize -R test_store --output-on-failure`
 Expected: PASS (0 leaks, 0 sanitizer errors).
 
 ```bash
@@ -109,7 +109,7 @@ Expected: FAIL.
 **Step 3: Implement `src/parser/*`**
 
 - Linear-time handwritten scanners (zero catastrophic-backtracking regexes on untrusted payloads).
-- Optional libFuzzer harness (`tests/fuzz_parsers.cpp`) gated by `-DSPAMKILLER_BUILD_FUZZERS=ON`.
+- Optional libFuzzer harness (`tests/fuzz_parsers.cpp`) gated by `-DSPAMSHERIFF_BUILD_FUZZERS=ON`.
 
 **Step 4: Run tests under ASan + UBSan and commit**
 
@@ -224,7 +224,7 @@ Cover:
 - **RFC 5965 ARF Builder & Dual-Mode Munger:**
   - Produces valid `multipart/report; report-type=feedback-report` with `Auto-Submitted: auto-generated`, non-colliding random boundary, bare LF/CR normalized to CRLF, zero NUL bytes, and RFC 5321 dot-stuffing blocking `\r\n.\r\n` SMTP smuggling.
   - `DKIM-Safe Munge`: computes union of `h=` across all valid DKIM/ARC signatures, scrubs ALL unsigned PII-bearing headers (`Delivered-To`, `X-Original-To`, `Envelope-To`, `X-Forwarded-To`, `Received ... for`, unsigned `To:`/`Cc:`/`List-Unsubscribe:`/`Authentication-Results:`) + ARF `Original-Rcpt-To`, keeps Part 3 byte-exact so `DkimVerifier` still PASSES, and auto-falls back to `text/rfc822-headers` (never silently folding!) if Part 3 has `> 998`-char lines, NULs, or 8-bit octets on a 7-bit-only relay.
-  - `Strict Privacy Munge`: auto-selected when no valid DKIM exists; decodes `base64` and `quoted-printable` `text/*`/`text/html` MIME parts, scrubs raw + URL-encoded + HTML-entity + base64 + MD5/SHA1/SHA256 forms of `user_identities`/VERP/tracking tokens (0 seeded canary leaks across all 3 parts!), preserves ESP account/queue IDs, re-encodes cleanly, and adds RFC 6590 `X-Spamkiller-Redacted`.
+  - `Strict Privacy Munge`: auto-selected when no valid DKIM exists; decodes `base64` and `quoted-printable` `text/*`/`text/html` MIME parts, scrubs raw + URL-encoded + HTML-entity + base64 + MD5/SHA1/SHA256 forms of `user_identities`/VERP/tracking tokens (0 seeded canary leaks across all 3 parts!), preserves ESP account/queue IDs, re-encodes cleanly, and adds RFC 6590 `X-SpamSheriff-Redacted`.
   - Cooldown & Digest coalescer: emits up to `K = 3` individual ARFs + 1 valid single-Part-3 Campaign Digest (`Incidents: N`) per `(contact, campaign)`/24h, enforces 72h unchanged `(contact, resource)` dedup, and hard-caps `<= 5`/24h globally per `contact`.
 - **Pooled OpenSSL SMTP Client (loopback TLS 1.2+/1.3 & STARTTLS):**
   - Reuses 1 TLS connection across 10 reports (`RSET`), verifies `SSL_VERIFY_PEER` + `SSL_set1_host` + `X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`, sends valid `EHLO`, reissues `EHLO` after `STARTTLS`, discards pre-STARTTLS buffered plaintext, negotiates `BODY=8BITMIME`, uses `>= 60 s` post-DATA timeout, parses multi-line replies + RFC 3463 enhanced status codes (`5.1.x` suppresses recipient while keeping profile alive; `5.7.x`/`550 content rejected` pauses profile & offers `text/rfc822-headers`; `421/451` halves rate), and redacts BOTH `AUTH PLAIN` and `AUTH LOGIN` from live transcripts.
@@ -267,9 +267,9 @@ git commit -m "feat(dispatch): add RFC 5965 ARF builder, MIME-aware dual munger,
 **Step 1: Write failing CLI E2E & 500-email storm benchmark tests**
 
 Cover in `tests/test_cli_e2e.cpp`:
-- Run `spamkiller --analyze --dry-run <fixture-dir> --json --arf-out <out-dir>` with `DISPLAY=` and `WAYLAND_DISPLAY=` explicitly unset -> exits 0, outputs deterministic JSON attribution and `.eml` ARF files with zero GUI initialization.
-- `spamkiller --calibrate-mailhosts <good-mail-dir>` persists calibrated trusted mailhosts into `state.db`.
-- Two concurrent `spamkiller --send` processes racing on the same `state.db` + `dispatch.lock` produce **exactly 1** SMTP delivery on the loopback server.
+- Run `spamsheriff --analyze <fixture-dir> --dry-run --json --arf-out <out-dir>` with `DISPLAY=` and `WAYLAND_DISPLAY=` explicitly unset -> exits 0, outputs deterministic JSON attribution and `.eml` ARF files with zero GUI initialization.
+- `spamsheriff --calibrate-mailhosts <good-mail-dir>` persists calibrated trusted mailhosts into `state.db`.
+- Two concurrent `spamsheriff --send` processes racing on the same `state.db` + `dispatch.lock` produce **exactly 1** SMTP delivery on the loopback server.
 - `DirectoryWatcher` ingests newly written `.eml` files after 250 ms file-size stability, handles `IN_Q_OVERFLOW` rescan, opens via `openat(..., O_NOFOLLOW)` (skipping symlink traps), and handles filename collisions when moving to `processed/`.
 
 Cover in `tests/bench_500_storm.cpp`:

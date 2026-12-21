@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 
 // Password input control that keeps plaintext strictly inside a private core::SecureString
 // (heap-backed and scrubbed with OPENSSL_cleanse) while keeping LineEdit::value strictly equal
@@ -167,4 +167,4 @@ private:
     nuski::ui::FlexBox* whitelist_list_ = nullptr;
 };
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(spamkiller VERSION 0.1.0 LANGUAGES C CXX)
+project(spamsheriff VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,12 +29,12 @@ set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 add_subdirectory("${NUSKI_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)
 
-# Warning flags applied exclusively to SPAMKILLER targets
-add_library(spamkiller_warnings INTERFACE)
+# Warning flags applied exclusively to SpamSheriff targets
+add_library(spamsheriff_warnings INTERFACE)
 if(MSVC)
-  target_compile_options(spamkiller_warnings INTERFACE /W4)
+  target_compile_options(spamsheriff_warnings INTERFACE /W4)
 else()
-  target_compile_options(spamkiller_warnings INTERFACE -Wall -Wextra -Wpedantic)
+  target_compile_options(spamsheriff_warnings INTERFACE -Wall -Wextra -Wpedantic)
 endif()
 
 # System dependencies
@@ -49,7 +49,7 @@ pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
 
 # Optional Whodis v2 Go engine target
 find_program(GO_EXECUTABLE go)
-set(SPAMKILLER_WHODIS_ENGINE_OUTPUT "${CMAKE_BINARY_DIR}/bin/whodis-gui-engine")
+set(SPAMSHERIFF_WHODIS_ENGINE_OUTPUT "${CMAKE_BINARY_DIR}/bin/whodis-gui-engine")
 if(WHODIS_DIR AND EXISTS "${WHODIS_DIR}/v2/cmd/whodis-gui-engine" AND GO_EXECUTABLE)
   file(GLOB_RECURSE _whodis_go_sources CONFIGURE_DEPENDS
     "${WHODIS_DIR}/v2/*.go"
@@ -57,22 +57,22 @@ if(WHODIS_DIR AND EXISTS "${WHODIS_DIR}/v2/cmd/whodis-gui-engine" AND GO_EXECUTA
     "${WHODIS_DIR}/v2/go.sum"
   )
   add_custom_command(
-    OUTPUT "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}"
+    OUTPUT "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-    COMMAND "${GO_EXECUTABLE}" build -trimpath -o "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}" ./cmd/whodis-gui-engine
+    COMMAND "${GO_EXECUTABLE}" build -trimpath -o "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" ./cmd/whodis-gui-engine
     WORKING_DIRECTORY "${WHODIS_DIR}/v2"
     DEPENDS ${_whodis_go_sources}
     COMMENT "Building whodis-gui-engine helper"
     VERBATIM
   )
-  add_custom_target(whodis-gui-engine ALL DEPENDS "${SPAMKILLER_WHODIS_ENGINE_OUTPUT}")
+  add_custom_target(whodis-gui-engine ALL DEPENDS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}")
 else()
   message(STATUS "Skipping whodis-gui-engine build (WHODIS_DIR or go not present)")
 endif()
 
 # Acyclic module DAG fragments: core -> store -> {parser, net} -> forensics -> dispatch -> cli -> ui
-set(SPAMKILLER_CORE_SOURCES "")
-set(SPAMKILLER_UI_SOURCES "")
+set(SPAMSHERIFF_CORE_SOURCES "")
+set(SPAMSHERIFF_UI_SOURCES "")
 
 foreach(_mod IN ITEMS core store parser net forensics dispatch cli)
   set(_frag "${CMAKE_CURRENT_SOURCE_DIR}/src/${_mod}/${_mod}.cmake")
@@ -81,25 +81,25 @@ foreach(_mod IN ITEMS core store parser net forensics dispatch cli)
   endif()
 endforeach()
 
-set(SPAMKILLER_HAS_UI FALSE)
+set(SPAMSHERIFF_HAS_UI FALSE)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ui.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ui.cmake")
-  set(SPAMKILLER_HAS_UI TRUE)
+  set(SPAMSHERIFF_HAS_UI TRUE)
 endif()
 
 # Core library (zero UI dependencies)
-add_library(spamkiller_core STATIC ${SPAMKILLER_CORE_SOURCES})
-target_include_directories(spamkiller_core
+add_library(spamsheriff_core STATIC ${SPAMSHERIFF_CORE_SOURCES})
+target_include_directories(spamsheriff_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_compile_definitions(spamkiller_core
+target_compile_definitions(spamsheriff_core
   PUBLIC
-    SPAMKILLER_VERSION="${PROJECT_VERSION}"
-    SPAMKILLER_DEV_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
-    SPAMKILLER_BUILD_BIN_DIR="${CMAKE_BINARY_DIR}/bin"
+    SPAMSHERIFF_VERSION="${PROJECT_VERSION}"
+    SPAMSHERIFF_DEV_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    SPAMSHERIFF_BUILD_BIN_DIR="${CMAKE_BINARY_DIR}/bin"
 )
-target_link_libraries(spamkiller_core
+target_link_libraries(spamsheriff_core
   PUBLIC
     Nuski::core
     PkgConfig::SQLITE3
@@ -110,43 +110,43 @@ target_link_libraries(spamkiller_core
     PkgConfig::ZLIB
     Threads::Threads
   PRIVATE
-    spamkiller_warnings
+    spamsheriff_warnings
 )
 
 # Primary GUI + CLI single binary
-add_executable(spamkiller
+add_executable(spamsheriff
   src/main.cpp
-  ${SPAMKILLER_UI_SOURCES}
+  ${SPAMSHERIFF_UI_SOURCES}
 )
-target_compile_definitions(spamkiller PRIVATE SPAMKILLER_GUI_ENABLED=1)
-if(SPAMKILLER_HAS_UI)
-  target_compile_definitions(spamkiller PRIVATE SPAMKILLER_HAS_UI_SHELL=1)
+target_compile_definitions(spamsheriff PRIVATE SPAMSHERIFF_GUI_ENABLED=1)
+if(SPAMSHERIFF_HAS_UI)
+  target_compile_definitions(spamsheriff PRIVATE SPAMSHERIFF_HAS_UI_SHELL=1)
 endif()
-target_link_libraries(spamkiller
+target_link_libraries(spamsheriff
   PRIVATE
-    spamkiller_core
+    spamsheriff_core
     Nuski::ui
     Nuski::a11y
     Nuski::gpu
     Nuski::window
     Nuski::gfx
-    spamkiller_warnings
+    spamsheriff_warnings
 )
-set_target_properties(spamkiller PROPERTIES
+set_target_properties(spamsheriff PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
 # Pure-core headless CLI companion binary (zero UI dependencies)
-add_executable(spamkiller-cli
+add_executable(spamsheriff-cli
   src/main.cpp
 )
-target_compile_definitions(spamkiller-cli PRIVATE SPAMKILLER_GUI_ENABLED=0)
-target_link_libraries(spamkiller-cli
+target_compile_definitions(spamsheriff-cli PRIVATE SPAMSHERIFF_GUI_ENABLED=0)
+target_link_libraries(spamsheriff-cli
   PRIVATE
-    spamkiller_core
-    spamkiller_warnings
+    spamsheriff_core
+    spamsheriff_warnings
 )
-set_target_properties(spamkiller-cli PROPERTIES
+set_target_properties(spamsheriff-cli PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
@@ -155,7 +155,7 @@ include(CTest)
 if(BUILD_TESTING)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store.cpp")
     add_executable(test_store tests/test_store.cpp)
-    target_link_libraries(test_store PRIVATE spamkiller_core spamkiller_warnings)
+    target_link_libraries(test_store PRIVATE spamsheriff_core spamsheriff_warnings)
     add_test(NAME test_store COMMAND test_store)
   endif()
   foreach(_tmod IN ITEMS parser net forensics dispatch cli ui)

@@ -39,7 +39,7 @@
 namespace {
 
 using namespace std::chrono_literals;
-using namespace spamkiller;
+using namespace spamsheriff;
 
 int g_failures = 0;
 
@@ -58,7 +58,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamkiller_bench_storm_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_bench_storm_" + tag + "_" + std::to_string(::getpid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -315,7 +315,7 @@ bool isEligibleTargetState(core::DecisionState st) noexcept {
 } // namespace
 
 int main() {
-    spamkiller::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime();
     ScopedEnv fast_mock_delay("MOCK_WHODIS_RUN_DELAY", "0.001");
 
     TempDir tmp("500");
@@ -450,7 +450,7 @@ int main() {
 
     CHECK(storm_messages.size() == 500U);
 
-    SnowshoeWhodisAdapter whodis_adapter(SPAMKILLER_MOCK_WHODIS);
+    SnowshoeWhodisAdapter whodis_adapter(SPAMSHERIFF_MOCK_WHODIS);
 
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
@@ -585,14 +585,14 @@ int main() {
 
     // Strict Release performance gates (guarded so sanitizer instrumentation never flakes).
 #if defined(__has_feature)
-#define SK_HAS_ASAN __has_feature(address_sanitizer)
-#define SK_HAS_UBSAN __has_feature(undefined_behavior_sanitizer)
+#define SPAMSHERIFF_HAS_ASAN __has_feature(address_sanitizer)
+#define SPAMSHERIFF_HAS_UBSAN __has_feature(undefined_behavior_sanitizer)
 #else
-#define SK_HAS_ASAN 0
-#define SK_HAS_UBSAN 0
+#define SPAMSHERIFF_HAS_ASAN 0
+#define SPAMSHERIFF_HAS_UBSAN 0
 #endif
 
-#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__) && !SK_HAS_ASAN && !SK_HAS_UBSAN
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__) && !SPAMSHERIFF_HAS_ASAN && !SPAMSHERIFF_HAS_UBSAN
     CHECK(wall_seconds <= 1.5);
     CHECK(peak_rss_mib <= 180.0);
 #endif

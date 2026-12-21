@@ -12,7 +12,7 @@
 #include <unistd.h>
 #endif
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 namespace {
 
@@ -70,8 +70,8 @@ std::optional<std::filesystem::path> resolveAssetPath(std::string_view relative_
 
     std::vector<std::filesystem::path> candidates;
 
-    // 1. Explicit SPAMKILLER_DATA_DIR override
-    if (const char* env_dir = std::getenv("SPAMKILLER_DATA_DIR");
+    // 1. Explicit SPAMSHERIFF_DATA_DIR override
+    if (const char* env_dir = std::getenv("SPAMSHERIFF_DATA_DIR");
         env_dir != nullptr && env_dir[0] != '\0') {
         const std::filesystem::path base(env_dir);
         candidates.push_back(base / rel_clean);
@@ -82,15 +82,15 @@ std::optional<std::filesystem::path> resolveAssetPath(std::string_view relative_
     if (const auto exe_dir = resolveExecutableDir(); exe_dir.has_value()) {
         candidates.push_back(*exe_dir / rel_clean);
         candidates.push_back(*exe_dir / "data" / rel_clean);
-        const auto share_dir = *exe_dir / ".." / "share" / "spamkiller";
+        const auto share_dir = *exe_dir / ".." / "share" / "spamsheriff";
         candidates.push_back(share_dir / rel_clean);
         candidates.push_back(share_dir / "data" / rel_clean);
     }
 
     // 4. Compile-time dev data directory fallback
-#ifdef SPAMKILLER_DEV_DATA_DIR
+#ifdef SPAMSHERIFF_DEV_DATA_DIR
     {
-        const std::filesystem::path dev_dir(SPAMKILLER_DEV_DATA_DIR);
+        const std::filesystem::path dev_dir(SPAMSHERIFF_DEV_DATA_DIR);
         candidates.push_back(dev_dir / rel_clean);
     }
 #endif
@@ -109,18 +109,18 @@ std::optional<std::filesystem::path> resolveAssetPath(std::string_view relative_
 std::optional<std::filesystem::path> resolveWhodisEnginePath() {
     std::vector<std::filesystem::path> candidates;
 
-    if (const char* env_bin = std::getenv("SPAMKILLER_WHODIS_ENGINE");
+    if (const char* env_bin = std::getenv("SPAMSHERIFF_WHODIS_ENGINE");
         env_bin != nullptr && env_bin[0] != '\0') {
         candidates.emplace_back(env_bin);
     }
 
     if (const auto exe_dir = resolveExecutableDir(); exe_dir.has_value()) {
         candidates.push_back(*exe_dir / "whodis-gui-engine");
-        candidates.push_back(*exe_dir / ".." / "share" / "spamkiller" / "whodis-gui-engine");
+        candidates.push_back(*exe_dir / ".." / "share" / "spamsheriff" / "whodis-gui-engine");
     }
 
-#ifdef SPAMKILLER_BUILD_BIN_DIR
-    candidates.push_back(std::filesystem::path(SPAMKILLER_BUILD_BIN_DIR) / "whodis-gui-engine");
+#ifdef SPAMSHERIFF_BUILD_BIN_DIR
+    candidates.push_back(std::filesystem::path(SPAMSHERIFF_BUILD_BIN_DIR) / "whodis-gui-engine");
 #endif
 
     for (const auto& candidate : candidates) {
@@ -135,18 +135,18 @@ std::optional<std::filesystem::path> resolveWhodisEnginePath() {
 }
 
 std::filesystem::path defaultDataDir() {
-    if (const char* state_dir = std::getenv("SPAMKILLER_STATE_DIR");
+    if (const char* state_dir = std::getenv("SPAMSHERIFF_STATE_DIR");
         state_dir != nullptr && state_dir[0] != '\0') {
         return std::filesystem::path(state_dir);
     }
     if (const char* xdg_data = std::getenv("XDG_DATA_HOME");
         xdg_data != nullptr && xdg_data[0] != '\0') {
-        return std::filesystem::path(xdg_data) / "spamkiller";
+        return std::filesystem::path(xdg_data) / "spamsheriff";
     }
     if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::filesystem::path(home) / ".local" / "share" / "spamkiller";
+        return std::filesystem::path(home) / ".local" / "share" / "spamsheriff";
     }
-    return std::filesystem::current_path() / "spamkiller_data";
+    return std::filesystem::current_path() / "spamsheriff_data";
 }
 
 bool ensureSecureDir(const std::filesystem::path& dir, unsigned int mode) {
@@ -172,4 +172,4 @@ bool ensureSecureDir(const std::filesystem::path& dir, unsigned int mode) {
     return true;
 }
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace spamkiller::net {
+namespace spamsheriff::net {
 
 enum class WhodisTransportState {
     Starting,
@@ -81,4 +81,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::net
+} // namespace spamsheriff::net

@@ -10,7 +10,7 @@
 #include <memory>
 #include <string>
 
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 struct DirectoryWatcherOptions {
     std::filesystem::path watch_dir;
@@ -65,4 +65,4 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli

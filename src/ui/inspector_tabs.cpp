@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <utility>
 
-namespace spamkiller::ui {
+namespace spamsheriff::ui {
 namespace {
 
 std::string formatHex64(uint64_t v) {
@@ -113,7 +113,7 @@ InspectorTabs::InspectorTabs()
     hdr.flexShrink = 0.f;
     header_label_ = &hdr;
 
-    // Optional 1-click inline banner when SPAMKILLER auto-detected the user's inbound MX on first run.
+    // Optional 1-click inline banner when SpamSheriff auto-detected the user's inbound MX on first run.
     auto& mh_bar = emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 4.f);
     mh_bar.semanticId = "inspector/mailhost_banner";
     mh_bar.align = nuski::ui::Align::Center;
@@ -1237,7 +1237,7 @@ void InspectorTabs::onCopyDossier() {
         dispatch::ArfRequest req;
         req.reporter_from = reporter_from_provider_ ? reporter_from_provider_() : std::string{};
         if (req.reporter_from.empty()) {
-            req.reporter_from = "abuse-reporter@spamkiller.local";
+            req.reporter_from = "abuse-reporter@spamsheriff.local";
         }
         req.abuse_to = !t->abuse_contact.empty()
             ? t->abuse_contact
@@ -1306,4 +1306,4 @@ void InspectorTabs::onOpenPortal() {
     statusNotification.emit(ok ? "Opened curated abuse portal." : ("Portal blocked: " + err));
 }
 
-} // namespace spamkiller::ui
+} // namespace spamsheriff::ui

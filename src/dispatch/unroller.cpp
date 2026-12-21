@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::dispatch {
+namespace spamsheriff::dispatch {
 
 namespace {
 
@@ -1230,4 +1230,4 @@ void RedirectUnroller::cancelAll() {
     (void)fut.wait_for(std::chrono::seconds(2));
 }
 
-} // namespace spamkiller::dispatch
+} // namespace spamsheriff::dispatch

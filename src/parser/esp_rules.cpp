@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -925,4 +925,4 @@ std::vector<core::SaasMatch> EspRuleEngine::matchSaas(
     return matches;
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

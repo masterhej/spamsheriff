@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace spamkiller::core {
+namespace spamsheriff::core {
 
 struct PslResult {
     std::string public_suffix;
@@ -178,4 +178,4 @@ public:
     virtual void shutdown() = 0;
 };
 
-} // namespace spamkiller::core
+} // namespace spamsheriff::core

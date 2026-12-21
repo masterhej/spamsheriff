@@ -10,7 +10,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace spamkiller::store {
+namespace spamsheriff::store {
 
 struct BlobStoreStats {
     std::size_t current_cache_bytes = 0;
@@ -80,4 +80,4 @@ private:
     uint64_t cache_evictions_ = 0;
 };
 
-} // namespace spamkiller::store
+} // namespace spamsheriff::store

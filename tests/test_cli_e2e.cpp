@@ -52,7 +52,7 @@ extern char** environ;
 namespace {
 
 using namespace std::chrono_literals;
-using namespace spamkiller;
+using namespace spamsheriff;
 using nuski::core::JsonValue;
 
 int g_failures = 0;
@@ -72,7 +72,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamkiller_cli_e2e_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_cli_e2e_" + tag + "_" + std::to_string(::getpid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -605,6 +605,30 @@ std::string signMessageRsaSha256Relaxed(
     return dkim_prefix + core::base64Encode(sig) + "\r\n" + raw_email;
 }
 
+void testStateDirectories() {
+    TempDir tmp("state_paths");
+    const auto xdg = tmp.path / "xdg";
+    const auto custom = tmp.path / "custom";
+    const auto explicit_dir = tmp.path / "explicit";
+    std::unordered_map<std::string, std::string> env = {
+        {"HOME", tmp.path.string()}, {"XDG_DATA_HOME", xdg.string()}, {"SPAMSHERIFF_STATE_DIR", custom.string()},
+    };
+    const auto override = runHeadlessProcess(
+        SPAMSHERIFF_CLI_BIN, {"--data-dir", explicit_dir.string(), "--json"}, env);
+    CHECK(override.exit_code == 0);
+    CHECK(std::filesystem::exists(explicit_dir / "state.db"));
+    CHECK(!std::filesystem::exists(custom));
+    CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
+    CHECK(std::filesystem::exists(custom / "state.db"));
+    CHECK(!std::filesystem::exists(xdg));
+    env["SPAMSHERIFF_STATE_DIR"] = "";
+    CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
+    CHECK(std::filesystem::exists(xdg / "spamsheriff" / "state.db"));
+    env["XDG_DATA_HOME"] = "";
+    CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
+    CHECK(std::filesystem::exists(tmp.path / ".local" / "share" / "spamsheriff" / "state.db"));
+}
+
 // --- Test (a): Headless CLI & GUI Binaries with DISPLAY & WAYLAND_DISPLAY Unset ---
 void testHeadlessBothBinariesAnalyze() {
     std::cout << "[RUN] testHeadlessBothBinariesAnalyze\n";
@@ -628,15 +652,28 @@ void testHeadlessBothBinariesAnalyze() {
         "Visit https://landing.spam-net.test/promo now!\r\n";
 
     const std::vector<std::pair<std::string, std::string>> binaries = {
-        {"spamkiller-cli", SPAMKILLER_CLI_BIN},
-        {"spamkiller", SPAMKILLER_GUI_BIN},
+        {"spamsheriff-cli", SPAMSHERIFF_CLI_BIN},
+        {"spamsheriff", SPAMSHERIFF_GUI_BIN},
     };
 
     for (const auto& [label, bin_path] : binaries) {
+        const auto help = runHeadlessProcess(bin_path, {"--help"}, {});
+        CHECK(help.exit_code == 0);
+        CHECK(help.stdout_text.starts_with("SpamSheriff " SPAMSHERIFF_VERSION));
+        CHECK(help.stdout_text.find("Usage: " + label + " [options]") != std::string::npos);
+        const auto version = runHeadlessProcess(bin_path, {"--version"}, {});
+        CHECK(version.exit_code == 0);
+        CHECK(version.stdout_text == "SpamSheriff " SPAMSHERIFF_VERSION "\n");
+
         TempDir tmp("headless_" + label);
         const auto data_dir = tmp.path / "data";
         const auto fix_dir = tmp.path / "fixtures";
         const auto arf_dir = tmp.path / "arf_out";
+        const auto invalid_watch = runHeadlessProcess(
+            bin_path, {"--data-dir", data_dir.string(), "--watch-dir", fix_dir.string()}, {});
+        CHECK(invalid_watch.exit_code == 2);
+        CHECK(invalid_watch.stderr_text.find("--watch-dir requires --watch") != std::string::npos);
+        CHECK(!std::filesystem::exists(data_dir));
 
         // Pre-seed DirectIngress mailhost so trust-boundary walk resolves 198.51.100.42 as Class A.
         {
@@ -655,8 +692,8 @@ void testHeadlessBothBinariesAnalyze() {
         writeFileText(fix_dir / "spam_sample.eml", fixture_eml);
 
         std::unordered_map<std::string, std::string> env = {
-            {"SPAMKILLER_WHODIS_ENGINE", SPAMKILLER_MOCK_WHODIS},
-            {"SPAMKILLER_DNS_SERVERS", "127.0.0.1:" + std::to_string(dns.port())},
+            {"SPAMSHERIFF_WHODIS_ENGINE", SPAMSHERIFF_MOCK_WHODIS},
+            {"SPAMSHERIFF_DNS_SERVERS", "127.0.0.1:" + std::to_string(dns.port())},
             {"MOCK_WHODIS_RUN_DELAY", "0.002"},
         };
 
@@ -708,12 +745,15 @@ void testHeadlessBothBinariesAnalyze() {
         }
 
         // Verify .eml ARF draft written to arf_out directory
+        const auto blocked_dir = tmp.path / "blocked";
         std::size_t eml_files = 0;
         bool saw_arf_marker = false;
         std::error_code ec;
         for (const auto& ent : std::filesystem::directory_iterator(arf_dir, ec)) {
             if (ent.is_regular_file(ec) && ent.path().extension() == ".eml") {
                 ++eml_files;
+                // A directory with the draft's filename prevents the next export from opening it.
+                CHECK(std::filesystem::create_directories(blocked_dir / ent.path().filename()));
                 const std::string body = readFileText(ent.path());
                 if (body.find("report-type=feedback-report") != std::string::npos &&
                     body.find("Source-IP: 198.51.100.42") != std::string::npos) {
@@ -723,6 +763,10 @@ void testHeadlessBothBinariesAnalyze() {
         }
         CHECK(eml_files >= 1U);
         CHECK(saw_arf_marker);
+        const auto blocked = runHeadlessProcess(
+            bin_path, {"--data-dir", data_dir.string(), "--arf-out", blocked_dir.string()}, env);
+        CHECK(blocked.exit_code == 1);
+        CHECK(blocked.stderr_text.find("ARF draft export failed") != std::string::npos);
     }
 }
 
@@ -764,7 +808,7 @@ void testEndToEndDkimSafeArfCryptoVerification() {
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
     opts.dns_override = &mock_dns;
-    opts.whodis_engine_path = SPAMKILLER_MOCK_WHODIS;
+    opts.whodis_engine_path = SPAMSHERIFF_MOCK_WHODIS;
     opts.evaluation_time_override = now_ts;
 
     cli::EngineFacade engine(opts);
@@ -877,7 +921,7 @@ void testCalibrateMailhostsCli() {
     }
 
     const auto res = runHeadlessProcess(
-        SPAMKILLER_CLI_BIN,
+        SPAMSHERIFF_CLI_BIN,
         {"--data-dir", data_dir.string(),
          "--calibrate-mailhosts", good_dir.string(),
          "--json"},
@@ -1023,9 +1067,9 @@ void testConcurrentTwoProcessDispatchRace() {
         "--json",
     };
 
-    // Launch TWO concurrent spamkiller-cli --send processes simultaneously!
-    SpawnedChild p1 = spawnHeadlessProcess(SPAMKILLER_CLI_BIN, send_args, {});
-    SpawnedChild p2 = spawnHeadlessProcess(SPAMKILLER_CLI_BIN, send_args, {});
+    // Launch TWO concurrent spamsheriff-cli --send processes simultaneously!
+    SpawnedChild p1 = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, send_args, {});
+    SpawnedChild p2 = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, send_args, {});
     CHECK(p1.pid > 0);
     CHECK(p2.pid > 0);
 
@@ -1041,7 +1085,7 @@ void testConcurrentTwoProcessDispatchRace() {
 
     auto resume_args = send_args;
     resume_args[2] = "--resume";
-    auto retry = spawnHeadlessProcess(SPAMKILLER_CLI_BIN, resume_args, {});
+    auto retry = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, resume_args, {});
     const auto resumed = waitHeadlessProcess(retry);
     CHECK(resumed.exit_code == 0);
     CHECK(resumed.stdout_text.find("quota_exceeded") != std::string::npos);
@@ -1556,7 +1600,7 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
     opts.dns_override = &mock_dns;
-    opts.whodis_engine_path = SPAMKILLER_MOCK_WHODIS;
+    opts.whodis_engine_path = SPAMSHERIFF_MOCK_WHODIS;
     opts.evaluation_time_override = now_ts;
 
     cli::EngineFacade engine(opts);
@@ -3486,14 +3530,14 @@ void testQueueActions() {
     opts.auto_start_whodis = false;
     opts.enable_whodis_cli_fallback = false;
     writeFileText(tmp.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
-    const char* old_dir = std::getenv("SPAMKILLER_DATA_DIR");
+    const char* old_dir = std::getenv("SPAMSHERIFF_DATA_DIR");
     const std::string saved = old_dir ? old_dir : "";
     const bool had_dir = old_dir != nullptr;
     auto initialize = [&](cli::EngineFacade& engine) {
-        ::setenv("SPAMKILLER_DATA_DIR", tmp.path.c_str(), 1);
+        ::setenv("SPAMSHERIFF_DATA_DIR", tmp.path.c_str(), 1);
         CHECK(engine.initialize());
-        if (had_dir) ::setenv("SPAMKILLER_DATA_DIR", saved.c_str(), 1);
-        else ::unsetenv("SPAMKILLER_DATA_DIR");
+        if (had_dir) ::setenv("SPAMSHERIFF_DATA_DIR", saved.c_str(), 1);
+        else ::unsetenv("SPAMSHERIFF_DATA_DIR");
     };
     auto ingest = [](cli::EngineFacade& engine, const std::string& sender, const std::string& subject) {
         const std::string raw =
@@ -3980,9 +4024,10 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
 } // namespace
 
 int main() {
-    spamkiller::core::initProcessRuntime();
+    spamsheriff::core::initProcessRuntime();
 
     testQueueActions();
+    testStateDirectories();
     testHeadlessBothBinariesAnalyze();
     testEndToEndDkimSafeArfCryptoVerification();
     testCalibrateMailhostsCli();

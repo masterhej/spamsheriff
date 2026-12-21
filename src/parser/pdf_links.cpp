@@ -15,7 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 namespace {
 
@@ -510,4 +510,4 @@ PdfExtractResult extractPdfLinks(
     return result;
 }
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

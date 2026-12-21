@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace spamkiller::parser {
+namespace spamsheriff::parser {
 
 inline constexpr std::size_t kMaxExtractedUrls = 1024U;
 inline constexpr std::size_t kMaxPercentDecodeRounds = 3U;
@@ -149,4 +149,4 @@ private:
     std::unordered_set<std::string> benign_domains_;
 };
 
-} // namespace spamkiller::parser
+} // namespace spamsheriff::parser

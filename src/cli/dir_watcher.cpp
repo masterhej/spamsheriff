@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace spamkiller::cli {
+namespace spamsheriff::cli {
 
 namespace {
 
@@ -594,4 +594,4 @@ void DirectoryWatcher::triggerOverflowRescanForTest() {
     });
 }
 
-} // namespace spamkiller::cli
+} // namespace spamsheriff::cli
