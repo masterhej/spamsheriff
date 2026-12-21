@@ -165,6 +165,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_dedup
     ON outbox_dispatches(dedup_key)
     WHERE state IN ('QUEUED', 'SENDING', 'ACCEPTED', 'DELIVERY_UNKNOWN');
 
+CREATE TABLE IF NOT EXISTS whitelists (
+    entry TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('address', 'domain')),
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS suppressions (
     contact_or_domain TEXT PRIMARY KEY,
     kind TEXT NOT NULL,

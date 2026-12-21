@@ -65,6 +65,9 @@ public:
     [[nodiscard]] nuski::ui::SegmentedControl& mungeControl() noexcept { return *munge_seg_; }
     [[nodiscard]] nuski::ui::Button& retryFailedButton() noexcept { return *retry_failed_btn_; }
     [[nodiscard]] nuski::ui::Button& sendReportsButton() noexcept { return *send_reports_btn_; }
+    [[nodiscard]] nuski::ui::Button& ignoreMessageButton() noexcept { return *ignore_msg_btn_; }
+    [[nodiscard]] nuski::ui::Button& whitelistMessageButton() noexcept { return *whitelist_msg_btn_; }
+    [[nodiscard]] nuski::ui::Button& deleteMessageButton() noexcept { return *delete_msg_btn_; }
     [[nodiscard]] nuski::ui::StatusPill& progressBadge() noexcept { return *progress_badge_; }
     [[nodiscard]] nuski::ui::ProgressBar& progressBar() noexcept { return *progress_bar_; }
 
@@ -74,6 +77,10 @@ public:
     nuski::Signal<int64_t> selectNoTargetsRequested;
     nuski::Signal<int64_t> retryMessageFailedRequested;
     nuski::Signal<int64_t> sendMessageReportsRequested;
+    nuski::Signal<int64_t> ignoreMessageRequested;
+    nuski::Signal<int64_t> unignoreMessageRequested;
+    nuski::Signal<int64_t> whitelistMessageRequested;
+    nuski::Signal<int64_t> deleteMessageRequested;
     nuski::Signal<std::string> trustMailhostRequested;
     nuski::Signal<std::string> suppressContactRequested;
     nuski::Signal<int64_t, core::MungeMode> mungeModeChanged;
@@ -116,6 +123,11 @@ private:
     std::vector<ChecklistRowWidgets> checklist_rows_;
     nuski::ui::Button* retry_failed_btn_ = nullptr;
     nuski::ui::Button* send_reports_btn_ = nullptr;
+    nuski::ui::Button* ignore_msg_btn_ = nullptr;
+    nuski::ui::Button* whitelist_msg_btn_ = nullptr;
+    nuski::ui::Button* delete_msg_btn_ = nullptr;
+    nuski::ui::Button* check_all_btn_ = nullptr;
+    nuski::ui::Button* check_none_btn_ = nullptr;
     nuski::ui::Label* target_meta_label_ = nullptr;
     nuski::ui::SegmentedControl* munge_seg_ = nullptr;
     nuski::ui::Label* target_status_label_ = nullptr;

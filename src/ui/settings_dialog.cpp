@@ -289,6 +289,8 @@ SettingsDialog::SettingsDialog(cli::EngineFacade* engine, nuski::EventLoop* loop
     auto& t2 = tabs.addTab("automation", "Automation & OpSec");
     t2.minSize = {136.f, 30.f};
     t2.flexShrink = 0.f;
+    auto& t3 = tabs.addTab("whitelist", "Whitelist");
+    t3.flexShrink = 0.f;
     tab_bar_ = &tabs;
 
     auto& scroll = body.emplace<nuski::ui::ScrollArea>();
@@ -315,6 +317,10 @@ SettingsDialog::SettingsDialog(cli::EngineFacade* engine, nuski::EventLoop* loop
     p2.semanticId = "settings/page_automation";
     buildAutomationTab(p2);
 
+    auto& p3 = stack.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 10.f, 8.f);
+    p3.semanticId = "settings/page_whitelist";
+    buildWhitelistTab(p3);
+
     auto& close_btn = buttonBar.emplace<nuski::ui::Button>("Close", nuski::ui::ButtonVariant::Tonal);
     close_btn.semanticId = "settings_dialog/close";
     close_btn.minSize = {80.f, 32.f};
@@ -330,6 +336,7 @@ SettingsDialog::SettingsDialog(cli::EngineFacade* engine, nuski::EventLoop* loop
                                   if (key == "profiles") self.stack_->active = 0;
                                   else if (key == "mailhosts") self.stack_->active = 1;
                                   else if (key == "automation") self.stack_->active = 2;
+                                  else if (key == "whitelist") self.stack_->active = 3;
                                   if (self.scroll_) self.scroll_->scrollTo(0.f);
                               }));
 
@@ -924,6 +931,98 @@ void SettingsDialog::buildAutomationTab(nuski::ui::FlexBox& page) {
     }
 }
 
+void SettingsDialog::buildWhitelistTab(nuski::ui::FlexBox& page) {
+    auto& input = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+    input.flexShrink = 0.f;
+    auto& entry = input.emplace<nuski::ui::LineEdit>();
+    entry.semanticId = "settings/whitelist/entry";
+    entry.accessibleName = "Sender address or domain";
+    entry.placeholder = "sender@company.example or company.example";
+    entry.flexGrow = 1.f;
+    entry.minSize = {200.f, 34.f};
+    whitelist_entry_ = &entry;
+
+    auto& add = input.emplace<nuski::ui::Button>("Add Whitelist", nuski::ui::ButtonVariant::Primary);
+    add.semanticId = "settings/whitelist/add";
+    add.flexShrink = 0.f;
+    add.states.enabled = engine_ != nullptr;
+    keep(add.clicked.connect(nuski::WeakRef<SettingsDialog>(*this), &SettingsDialog::onAddWhitelist));
+    keep(entry.enterPressed.connect(nuski::WeakRef<SettingsDialog>(*this), &SettingsDialog::onAddWhitelist));
+
+    auto& status = page.emplace<nuski::ui::Label>(
+        "Matching senders are marked OK automatically. Use a full address for freemail.", 13.f, false);
+    status.semanticId = "settings/whitelist/status";
+    status.allowElide = true;
+    whitelist_status_ = &status;
+    auto& summary = page.emplace<nuski::ui::Label>("", 14.f, true);
+    summary.semanticId = "settings/whitelist/summary";
+    whitelist_summary_ = &summary;
+    auto& list = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 6.f, 0.f);
+    list.semanticId = "settings/whitelist/list";
+    list.flexShrink = 0.f;
+    whitelist_list_ = &list;
+}
+
+void SettingsDialog::onAddWhitelist() {
+    if (!engine_) return;
+    const auto entry = trimAscii(whitelist_entry_->text());
+    const bool domain = entry.find('@') == entry.npos;
+    std::string error;
+    if (!engine_->addWhitelist(entry, domain ? "domain" : "address", "Added in Settings", &error)) {
+        whitelist_status_->accessibleName =
+            "Cannot add " + toSafeAsciiLine(error) + (domain ? ". For freemail, enter the full address." : ".");
+        return;
+    }
+    whitelist_entry_->setText("");
+    whitelist_status_->accessibleName = "Whitelisted " + toSafeAsciiLine(entry);
+    rebuildWhitelist();
+    whitelistChanged.emit(domain ? core::canonicalizeDomain(entry).ascii_domain : core::toLowerAscii(entry));
+}
+
+void SettingsDialog::rebuildWhitelist() {
+    if (!engine_) return;
+    // A Remove button can still be emitting clicked while its row is retired.
+    if (auto* ctx = contextPtr()) {
+        for (const auto& row : whitelist_list_->children()) {
+            if (!row->visible) continue;
+            row->semanticId.clear();
+            for (const auto& child : row->children()) child->semanticId.clear();
+            ctx->destroyLater(*row);
+        }
+    } else {
+        while (!whitelist_list_->children().empty()) {
+            (void)whitelist_list_->take(*whitelist_list_->children().back());
+        }
+    }
+
+    const auto records = engine_->listWhitelist();
+    whitelist_summary_->accessibleName = "Whitelisted senders and domains (" + std::to_string(records.size()) + ")";
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& record = records[i];
+        auto& row = whitelist_list_->emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+        row.align = nuski::ui::Align::Center;
+        row.flexShrink = 0.f;
+        auto& label = row.emplace<nuski::ui::Label>(record.kind + "  " + toSafeAsciiLine(record.entry), 13.f, false);
+        label.semanticId = "settings/whitelist/label_" + std::to_string(i);
+        label.flexGrow = 1.f;
+        label.allowElide = true;
+        auto& remove = row.emplace<nuski::ui::Button>("Remove", nuski::ui::ButtonVariant::Danger);
+        remove.semanticId = "settings/whitelist/remove_" + std::to_string(i);
+        remove.flexShrink = 0.f;
+        remove.keep(
+            remove.clicked.connect(nuski::WeakRef<SettingsDialog>(*this), [entry = record.entry](SettingsDialog& self) {
+                std::string error;
+                if (!self.engine_->removeWhitelist(entry, &error)) {
+                    self.whitelist_status_->accessibleName = "Cannot remove entry: " + toSafeAsciiLine(error);
+                    return;
+                }
+                self.whitelist_status_->accessibleName = "Removed " + toSafeAsciiLine(entry);
+                self.rebuildWhitelist();
+                self.whitelistChanged.emit(entry);
+            }));
+    }
+}
+
 void SettingsDialog::selectTab(std::string_view key) {
     if (tab_bar_) {
         (void)tab_bar_->selectKey(key);
@@ -951,6 +1050,7 @@ void SettingsDialog::refreshFromEngine() {
     rebuildProfileSelector();
     refreshMailhostsAndIdentitiesSummary();
     refreshAutomationStatus();
+    rebuildWhitelist();
 }
 
 void SettingsDialog::rebuildProfileSelector() {

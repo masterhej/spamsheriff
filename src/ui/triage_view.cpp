@@ -66,11 +66,13 @@ std::string toSafeAsciiMultiline(std::string_view input, std::size_t max_chars) 
 namespace {
 
 bool isReadyRow(const core::RowSummary& r) noexcept {
+    if (r.state == core::MessageState::Ignored) return false;
     return r.approved_count > 0U ||
            (r.state == core::MessageState::Approved && r.sent_count == 0U);
 }
 
 bool isHoldRow(const core::RowSummary& r) noexcept {
+    if (r.state == core::MessageState::Ignored) return false;
     return r.state == core::MessageState::Held || r.held_count > 0U;
 }
 
@@ -79,10 +81,12 @@ bool isReportedRow(const core::RowSummary& r) noexcept {
 }
 
 bool isFailedRow(const core::RowSummary& r) noexcept {
+    if (r.state == core::MessageState::Ignored) return false;
     return r.state == core::MessageState::Failed || r.failed_count > 0U;
 }
 
 int progressSortRank(const core::RowSummary& r) noexcept {
+    if (r.state == core::MessageState::Ignored) return 8;
     if (r.sending_count > 0U || r.state == core::MessageState::Sending || r.state == core::MessageState::Queued) return 0;
     if (r.failed_count > 0U && r.sent_count == 0U) return 1;
     if (r.sent_count > 0U && r.failed_count > 0U) return 2;
@@ -95,6 +99,7 @@ int progressSortRank(const core::RowSummary& r) noexcept {
 }
 
 std::string formatSendProgressCell(const core::RowSummary& r) {
+    if (r.state == core::MessageState::Ignored) return "IGNORED / OK";
     if (r.sending_count > 0U || r.state == core::MessageState::Sending || r.state == core::MessageState::Queued) {
         if (r.target_count > 0U) {
             return "SENDING " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
@@ -177,6 +182,7 @@ QueueTableView::QueueTableView() {
 
 void QueueTableView::setSummaries(std::vector<core::RowSummary> rows) {
     const auto prev_id = selectedMessageId();
+    const auto prev_row = prev_id ? selectedRow() : 0U;
     rows_ = std::move(rows);
 
     if (active_sort_col_ != kNone && active_sort_order_ != nuski::ui::SortOrder::None) {
@@ -211,35 +217,24 @@ void QueueTableView::setSummaries(std::vector<core::RowSummary> rows) {
         });
     }
 
-    rebindVirtualModel();
-
     suppress_selection_signal_ = true;
-    bool restored = false;
-    if (prev_id.has_value()) {
-        for (std::size_t i = 0; i < rows_.size(); ++i) {
-            if (rows_[i].msg_id == *prev_id) {
-                selectRow(i);
-                restored = true;
-                break;
-            }
-        }
+    rebindVirtualModel();
+    if (rows_.empty()) {
+        clearSelection();
+        suppress_selection_signal_ = false;
+        if (prev_id) selectionCleared.emit();
+        return;
     }
-    if (!restored) {
-        if (!rows_.empty()) {
-            selectRow(0);
-        } else {
-            clearSelection();
-        }
-    }
-    suppress_selection_signal_ = false;
 
-    if (!restored) {
-        if (!rows_.empty()) {
-            messageSelected.emit(rows_[0].msg_id);
-        } else if (prev_id.has_value()) {
-            selectionCleared.emit();
-        }
+    auto next_row = std::min(prev_row, rows_.size() - 1U);
+    if (prev_id) {
+        const auto it =
+            std::find_if(rows_.begin(), rows_.end(), [&](const auto& row) { return row.msg_id == *prev_id; });
+        if (it != rows_.end()) next_row = static_cast<std::size_t>(it - rows_.begin());
     }
+    selectRow(next_row);
+    suppress_selection_signal_ = false;
+    if (rows_[next_row].msg_id != prev_id) messageSelected.emit(rows_[next_row].msg_id);
 }
 
 void QueueTableView::applySort(std::size_t col, nuski::ui::SortOrder order) {
@@ -278,6 +273,7 @@ std::string QueueTableView::formatCell(std::size_t row, std::size_t col) const {
             return ip.empty() ? std::string("-") : ip;
         }
         case 5: {
+            if (r.state == core::MessageState::Ignored) return "IGNORED";
             std::string t = "S:" + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
             if (r.approved_count > 0U) {
                 t += " R:" + std::to_string(r.approved_count);
@@ -340,6 +336,15 @@ bool QueueTableView::onKey(const nuski::window::KeyEvent& e, nuski::ui::UiContex
                 case nuski::window::Key::S:
                     suppressRequested.emit(*sel_id);
                     return true;
+                case nuski::window::Key::I:
+                    if (!e.repeat) ignoreRequested.emit(*sel_id);
+                    return true;
+                case nuski::window::Key::W:
+                    if (!e.repeat) whitelistRequested.emit(*sel_id);
+                    return true;
+                case nuski::window::Key::Delete:
+                    if (!e.repeat) deleteRequested.emit(*sel_id);
+                    return true;
                 case nuski::window::Key::Space:
                     toggleApproveHoldRequested.emit(*sel_id);
                     return true;
@@ -390,10 +395,11 @@ TriageView::TriageView()
     q_hdr.flexGrow = 1.f;
     queue_header_label_ = &q_hdr;
 
-    auto& hint = center_hdr_row.emplace<nuski::ui::Label>("A:Approve H:Hold S:Suppress", 12.f, true);
+    auto& hint =
+        center.emplace<nuski::ui::Label>("A:Approve H:Hold S:Suppress I:OK W:Whitelist Del:Delete", 11.f, true);
     hint.semanticId = "triage/shortcut_hint";
     hint.allowElide = true;
-    hint.flexShrink = 1.f;
+    hint.flexShrink = 0.f;
 
     auto& table = center.emplace<QueueTableView>();
     queue_table_ = &table;
@@ -426,6 +432,12 @@ TriageView::TriageView()
                                          [](TriageView& self, int64_t msg_id) {
                                              self.suppressRequested.emit(msg_id);
                                          }));
+    keep(table.ignoreRequested.connect(nuski::WeakRef<TriageView>(*this),
+                                       [](TriageView& self, int64_t id) { self.ignoreRequested.emit(id); }));
+    keep(table.whitelistRequested.connect(nuski::WeakRef<TriageView>(*this),
+                                          [](TriageView& self, int64_t id) { self.whitelistRequested.emit(id); }));
+    keep(table.deleteRequested.connect(nuski::WeakRef<TriageView>(*this),
+                                       [](TriageView& self, int64_t id) { self.deleteRequested.emit(id); }));
     keep(table.toggleApproveHoldRequested.connect(nuski::WeakRef<TriageView>(*this),
                                                   [](TriageView& self, int64_t msg_id) {
                                                       self.toggleApproveHoldRequested.emit(msg_id);
@@ -464,6 +476,7 @@ std::string TriageView::activeFilterLabel() const {
     if (active_filter_ == kFilterHold) return "Review Hold";
     if (active_filter_ == kFilterReported) return "Sent / Reported";
     if (active_filter_ == kFilterFailed) return "Failed";
+    if (active_filter_ == kFilterIgnored) return "Ignored / OK";
     if (active_filter_.rfind("campaign:", 0) == 0U) {
         return "Campaign " + toSafeAsciiLine(active_filter_.substr(9U), 48U);
     }
@@ -478,11 +491,13 @@ void TriageView::rebuildFilterTree() {
     std::size_t hold_n = 0;
     std::size_t reported_n = 0;
     std::size_t failed_n = 0;
+    std::size_t ignored_n = 0;
     for (const auto& r : all_rows_) {
         if (isReadyRow(r)) ++ready_n;
         if (isHoldRow(r)) ++hold_n;
         if (isReportedRow(r)) ++reported_n;
         if (isFailedRow(r)) ++failed_n;
+        if (r.state == core::MessageState::Ignored) ++ignored_n;
     }
 
     std::vector<nuski::ui::TreeView::Node> roots;
@@ -491,6 +506,7 @@ void TriageView::rebuildFilterTree() {
     roots.push_back({std::string(kFilterHold), "Review Hold", std::to_string(hold_n), {}, false});
     roots.push_back({std::string(kFilterReported), "Sent / Reported", std::to_string(reported_n), {}, false});
     roots.push_back({std::string(kFilterFailed), "Failed", std::to_string(failed_n), {}, false});
+    roots.push_back({std::string(kFilterIgnored), "Ignored / OK", std::to_string(ignored_n), {}, false});
 
     nuski::ui::TreeView::Node camp_root;
     camp_root.id = "campaigns";
@@ -538,6 +554,10 @@ void TriageView::applyFilter() {
     } else if (active_filter_ == kFilterReported) {
         for (const auto& r : all_rows_) {
             if (isReportedRow(r)) filtered.push_back(r);
+        }
+    } else if (active_filter_ == kFilterIgnored) {
+        for (const auto& r : all_rows_) {
+            if (r.state == core::MessageState::Ignored) filtered.push_back(r);
         }
     } else if (active_filter_ == kFilterFailed) {
         for (const auto& r : all_rows_) {

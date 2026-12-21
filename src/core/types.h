@@ -39,6 +39,7 @@ enum class MessageState {
     Sending,
     Reported,
     Failed,
+    Ignored,
 };
 
 enum class TrustClass {
@@ -210,6 +211,7 @@ enum class CidrBlockType {
         case MessageState::Queued: return "QUEUED";
         case MessageState::Sending: return "SENDING";
         case MessageState::Reported: return "REPORTED";
+        case MessageState::Ignored: return "IGNORED";
         case MessageState::Failed: return "FAILED";
     }
     return "INGESTED";
@@ -687,6 +689,7 @@ struct RowSummary {
     uint32_t failed_count = 0;
     bool has_dkim_pass = false;
     bool has_spf_pass = false;
+    std::string from_address;
 };
 
 struct MessageDetail {

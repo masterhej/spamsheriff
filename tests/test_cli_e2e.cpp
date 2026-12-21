@@ -3466,11 +3466,250 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
     engine.shutdown();
 }
 
+void testQueueActions() {
+    using core::DecisionState;
+    using core::MessageState;
+    TempDir tmp("queue_actions");
+    test::MockDnsResolver dns;
+    cli::EngineOptions opts;
+    StubWhodisClient whodis;
+    whodis.addResult("198.51.100.77", makeStubIpWhodis("198.51.100.77", "198.51.100.77/32", 64510U,
+                                                       "Origin Network", "abuse@origin.example"));
+    dns.addMx("origin.example", "mx.origin.example", 10);
+    dns.addA("mx.origin.example", "192.0.2.88");
+    opts.evaluation_time_override = 1766001086;
+    opts.whodis_override = &whodis;
+    opts.data_dir = tmp.path / "state";
+    opts.dns_override = &dns;
+    opts.auto_start_whodis = false;
+    opts.enable_whodis_cli_fallback = false;
+    writeFileText(tmp.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
+    const char* old_dir = std::getenv("SPAMKILLER_DATA_DIR");
+    const std::string saved = old_dir ? old_dir : "";
+    const bool had_dir = old_dir != nullptr;
+    auto initialize = [&](cli::EngineFacade& engine) {
+        ::setenv("SPAMKILLER_DATA_DIR", tmp.path.c_str(), 1);
+        CHECK(engine.initialize());
+        if (had_dir) ::setenv("SPAMKILLER_DATA_DIR", saved.c_str(), 1);
+        else ::unsetenv("SPAMKILLER_DATA_DIR");
+    };
+    auto ingest = [](cli::EngineFacade& engine, const std::string& sender, const std::string& subject) {
+        const std::string raw =
+            "Received: from mx.sender.example ([198.51.100.77]) by mx.inbox.example with ESMTP; " +
+            dispatch::formatRfc5322UtcDate(1766001026) + "\r\nFrom: Sender <" + sender +
+            ">\r\nTo: user@inbox.example\r\nSubject: " + subject + "\r\n\r\nSample\r\n";
+        engine.ingestRawBytes(raw, core::IngestSource::Cli);
+        CHECK(engine.waitUntilIdle(15s));
+        const auto msg = engine.store().getMessageBySha256(core::sha256Hex(raw));
+        CHECK(msg.has_value());
+        return msg ? msg->id : int64_t{0};
+    };
+
+    int64_t corp = 0;
+    int64_t personal = 0;
+    int64_t held_msg = 0;
+    int64_t reported_msg = 0;
+    int64_t held_target = 0;
+    constexpr auto gates = forensics::EligibilityFlags::kAllTenGatesMask;
+    constexpr auto missing_gate8 = gates & ~forensics::EligibilityFlags::kGate8_AntiSelfReport;
+    {
+        cli::EngineFacade engine(opts);
+        initialize(engine);
+        auto& db = engine.store();
+        corp = ingest(engine, "news@info.corp.example", "First");
+        if (!corp) return;
+        auto add = [&](DecisionState state, std::string contact = "desk@reports.example",
+                       uint64_t flags = forensics::EligibilityFlags::kAllTenGatesMask,
+                       core::ContactKind kind = core::ContactKind::EmailArf) {
+            core::TargetRecord t;
+            t.msg_id = corp;
+            t.decision_state = state;
+            t.abuse_contact = std::move(contact);
+            t.eligibility_flags = flags;
+            t.contact_kind = kind;
+            return db.insertTarget(t).value_or(0);
+        };
+        std::vector<std::pair<int64_t, DecisionState>> unsent;
+        for (auto state : {DecisionState::Draft, DecisionState::Approved, DecisionState::ReviewHold,
+                           DecisionState::Deferred, DecisionState::Rejected, DecisionState::Suppressed}) {
+            unsent.emplace_back(add(state), state);
+        }
+        const auto accepted = add(DecisionState::Accepted);
+        const auto unknown = add(DecisionState::DeliveryUnknown);
+        // Skipped without an operator decision uses the same fallback as whitelist ingestion.
+        const auto invalid = add(DecisionState::Skipped, "");
+        const auto blocked = add(DecisionState::Skipped, "desk@blocked.example");
+        const auto self = add(DecisionState::Skipped, "self@reports.example", missing_gate8);
+        const auto web =
+            add(DecisionState::Skipped, "web@reports.example", gates, core::ContactKind::WebformDossier);
+        const auto eligible = add(DecisionState::Skipped);
+        engine.suppressContact("blocked.example", "domain", "blocked");
+        const auto busy = add(DecisionState::Queued);
+        CHECK(!engine.ignoreMessage(corp));
+        CHECK(db.getTargetById(unsent.front().first)->decision_state == DecisionState::Draft);
+        CHECK(db.updateTargetDecision(busy, DecisionState::Sending));
+        CHECK(!engine.whitelistMessage(corp).ok && engine.listWhitelist().empty());
+        CHECK(db.updateTargetDecision(busy, DecisionState::Draft));
+        CHECK(engine.ignoreMessage(corp));
+        for (const auto& [id, original] : unsent) {
+            const auto skipped = db.getTargetById(id);
+            CHECK(skipped && skipped->decision_state == DecisionState::Skipped);
+            CHECK(skipped && skipped->reasons_json.find(core::toString(original)) != std::string::npos);
+        }
+        CHECK(db.getTargetById(accepted)->decision_state == DecisionState::Accepted);
+        CHECK(db.getTargetById(unknown)->decision_state == DecisionState::DeliveryUnknown);
+        CHECK(engine.listRowSummaries().front().state == MessageState::Ignored);
+        CHECK(db.updateTargetDecision(busy, DecisionState::Deferred));
+        CHECK(add(DecisionState::Approved) > 0);
+        CHECK(engine.resumableTargetCount() == 0);
+        std::vector<cli::DispatchItemResult> results;
+        CHECK(engine.sendApprovedBatchSync(0, true, &results));
+        CHECK(engine.resumeFailedBatchSync(0, true, true, &results));
+        CHECK(results.empty());
+        CHECK(engine.writeArfDraftsToDir(tmp.path / "drafts") == 0);
+        CHECK(engine.unignoreMessage(corp));
+        for (const auto& [id, original] : unsent) {
+            const auto restored = db.getTargetById(id);
+            CHECK(restored && restored->decision_state == original);
+            CHECK(restored && restored->reasons_json.find("pre_ignore_decision_state") == std::string::npos);
+            CHECK(restored && restored->reasons_json.find("operator_ignore_reason") == std::string::npos);
+        }
+        for (auto id : {invalid, blocked, self, web}) {
+            const auto held = db.getTargetById(id);
+            CHECK(held && held->decision_state == DecisionState::ReviewHold);
+        }
+        const auto approved = db.getTargetById(eligible);
+        CHECK(approved && approved->decision_state == DecisionState::Approved);
+        CHECK(db.getMessageById(corp)->state == MessageState::Approved);
+        CHECK(engine.ignoreMessage(corp));
+        engine.approveTarget(busy);
+        CHECK(db.getMessageById(corp)->state == MessageState::Approved);
+        const auto other = ingest(engine, "team@Sub.CORP.example.", "Second");
+        personal = ingest(engine, "one@mail.example", "Personal");
+        const auto trusted = engine.whitelistMessage(corp);
+        CHECK(trusted.ok && trusted.entry == "corp.example" && trusted.kind == "domain");
+        CHECK(trusted.ignored_msg_ids.size() == 2);
+        CHECK(db.getMessageById(other)->state == MessageState::Ignored);
+        CHECK(db.getMessageById(personal)->state != MessageState::Ignored);
+        CHECK(!engine.addWhitelist("MAIL.EXAMPLE", "domain"));
+        CHECK(!engine.addWhitelist("sub.mail.example", "domain"));
+        CHECK(!engine.addWhitelist("not-an-address", "address"));
+        CHECK(engine.addWhitelist("sub.team.example", "domain"));
+        CHECK(engine.isSenderWhitelisted("person@deep.sub.team.example", ""));
+        CHECK(engine.isSenderWhitelisted("", "a.b.SUB.Team.example."));
+        CHECK(!engine.isSenderWhitelisted("", "team.example"));
+        CHECK(!engine.isSenderWhitelisted("", "othersub.team.example"));
+        CHECK(engine.removeWhitelist("sub.team.example"));
+        CHECK(engine.addWhitelist("bücher.example", "domain"));
+        CHECK(engine.isSenderWhitelisted("", "news.XN--BCHER-KVA.example."));
+        CHECK(engine.removeWhitelist("xn--bcher-kva.example"));
+
+        // Persist two ignored messages without blobs to exercise auth fallback and undo after restart.
+        core::MessageRecord msg;
+        msg.sha256 = msg.blob_sha256 = core::sha256Hex("held-without-blob");
+        msg.auth_json = R"({"dmarc_domain":"held.example","spf_domain":"relay.example"})";
+        held_msg = db.insertMessage(msg).value_or(0);
+        core::TargetRecord t;
+        t.msg_id = held_msg;
+        t.decision_state = DecisionState::ReviewHold;
+        t.abuse_contact = "self@reports.example";
+        t.eligibility_flags = missing_gate8;
+        t.reasons_json = R"({"why_held":["SELF_REPORT"]})";
+        held_target = db.insertTarget(t).value_or(0);
+        CHECK(held_target && engine.ignoreMessage(held_msg));
+        msg.sha256 = msg.blob_sha256 = core::sha256Hex("reported-without-blob");
+        msg.auth_json = R"({"spf_domain":"relay.example"})";
+        msg.state = MessageState::Reported;
+        reported_msg = db.insertMessage(msg).value_or(0);
+        t.msg_id = reported_msg;
+        t.decision_state = DecisionState::Accepted;
+        CHECK(db.insertTarget(t));
+        t.decision_state = DecisionState::Deferred;
+        CHECK(db.insertTarget(t));
+        CHECK(engine.ignoreMessage(reported_msg));
+    }
+    {
+        cli::EngineFacade engine(opts);
+        initialize(engine);
+        auto& db = engine.store();
+        CHECK(engine.listWhitelist().size() == 1);
+        CHECK(engine.isSenderWhitelisted("person@other.corp.example", "other.corp.example"));
+        CHECK(db.getMessageById(corp)->state == MessageState::Ignored);
+        const auto rows = engine.listRowSummaries();
+        CHECK(std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.msg_id == held_msg && row.from_address.empty() && row.from_domain == "held.example";
+        }));
+        CHECK(std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.msg_id == reported_msg && row.from_address.empty() &&
+                   row.from_domain == "relay.example";
+        }));
+        CHECK(engine.unignoreMessage(held_msg));
+        const auto restored = db.getTargetById(held_target);
+        CHECK(restored && restored->decision_state == DecisionState::ReviewHold);
+        CHECK(restored && restored->reasons_json.find("SELF_REPORT") != std::string::npos);
+        const auto held = db.getMessageById(held_msg);
+        CHECK(held && held->state == MessageState::Held);
+        CHECK(engine.unignoreMessage(reported_msg));
+        const auto reported = db.getMessageById(reported_msg);
+        CHECK(reported && reported->state == MessageState::Reported);
+        CHECK(std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.msg_id == corp && row.state == MessageState::Ignored &&
+                   row.from_address == "news@info.corp.example" && row.from_domain == "info.corp.example";
+        }));
+        const auto target = engine.resolveWhitelistTargetForMessage(personal);
+        CHECK(target.ok && target.kind == "address" && target.entry == "one@mail.example");
+        CHECK(engine.whitelistMessage(personal).ok);
+        CHECK(engine.isSenderWhitelisted("  ONE@MAIL.example\t", ""));
+        CHECK(!engine.isSenderWhitelisted("two@mail.example", "mail.example"));
+        const auto other = ingest(engine, "two@mail.example", "Other");
+        CHECK(db.getMessageById(other)->state != MessageState::Ignored);
+        const auto fresh = ingest(engine, "one@mail.example", "New");
+        CHECK(db.getMessageById(fresh)->state == MessageState::Ignored);
+        const auto fresh_targets = db.listTargetsForMessage(fresh);
+        CHECK(!fresh_targets.empty());
+        for (const auto& t : fresh_targets) {
+            CHECK(t.decision_state == DecisionState::Skipped);
+            CHECK(t.reasons_json.find("WHITELISTED_SENDER") != std::string::npos);
+            CHECK((t.eligibility_flags & forensics::EligibilityFlags::kFlagAutoSendAllowed) == 0);
+        }
+        CHECK(engine.removeWhitelist("ONE@mail.example"));
+        CHECK(!engine.isSenderWhitelisted("one@mail.example", "mail.example"));
+        const auto targets = db.listTargetsForMessage(corp);
+        CHECK(!targets.empty());
+        if (targets.empty()) return;
+        const auto tid = targets.front().id;
+        engine.setTargetMungeMode(tid, core::MungeMode::StrictPrivacy);
+        core::ProfileRecord profile;
+        const auto profile_id = db.insertProfile(profile).value_or(0);
+        core::OutboxDispatchRecord out;
+        out.target_id = tid;
+        out.profile_id = profile_id;
+        out.state = DecisionState::Queued;
+        out.arf_message_id = "<queued@reports.example>";
+        out.dedup_key = "queued";
+        CHECK(!db.enqueueOutbox(out));
+        CHECK(engine.unignoreMessage(corp));
+        const auto oid = db.enqueueOutbox(out);
+        CHECK(oid.has_value());
+        CHECK(!engine.deleteMessage(corp));
+        CHECK(!engine.ignoreMessage(corp));
+        CHECK(engine.targetMungeMode(tid).has_value());
+        CHECK(db.updateOutboxState(oid.value_or(0), DecisionState::Deferred, 0, "deferred", 0));
+        CHECK(engine.deleteMessage(corp));
+        CHECK(!engine.targetMungeMode(tid));
+        CHECK(!db.getMessageById(corp) && !db.getTargetById(tid));
+        CHECK(!engine.resolveWhitelistTargetForMessage(corp).ok);
+        const auto again = ingest(engine, "news@info.corp.example", "First");
+        CHECK(again != corp && db.getMessageById(again)->state == MessageState::Ignored);
+    }
+}
+
 } // namespace
 
 int main() {
     spamkiller::core::initProcessRuntime();
 
+    testQueueActions();
     testHeadlessBothBinariesAnalyze();
     testEndToEndDkimSafeArfCryptoVerification();
     testCalibrateMailhostsCli();

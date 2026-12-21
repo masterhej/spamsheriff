@@ -65,6 +65,14 @@ struct EngineOptions {
     std::optional<int64_t> evaluation_time_override;
 };
 
+struct WhitelistMessageResult {
+    bool ok = false;
+    std::string entry;
+    std::string kind;
+    std::vector<int64_t> ignored_msg_ids;
+    std::string error;
+};
+
 struct BatchDispatchSummary {
     int64_t profile_id = 0;
     std::size_t sent_count = 0;
@@ -123,6 +131,19 @@ public:
     [[nodiscard]] bool waitUntilIdle(std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
     void setObservers(EngineObservers observers);
+
+    [[nodiscard]] bool ignoreMessage(int64_t msg_id, std::string_view reason = "Marked OK",
+                                     std::string* error = nullptr);
+    [[nodiscard]] bool unignoreMessage(int64_t msg_id, std::string* error = nullptr);
+    [[nodiscard]] bool deleteMessage(int64_t msg_id, std::string* error = nullptr);
+    [[nodiscard]] bool addWhitelist(std::string_view entry, std::string_view kind, std::string_view reason = {},
+                                    std::string* error = nullptr);
+    [[nodiscard]] bool removeWhitelist(std::string_view entry, std::string* error = nullptr);
+    [[nodiscard]] std::vector<store::Store::WhitelistRecord> listWhitelist() const;
+    [[nodiscard]] bool isSenderWhitelisted(std::string_view from_address, std::string_view from_domain) const;
+    [[nodiscard]] WhitelistMessageResult resolveWhitelistTargetForMessage(int64_t msg_id) const;
+    [[nodiscard]] WhitelistMessageResult whitelistMessage(int64_t msg_id,
+                                                          std::string_view reason = "Trusted sender");
 
     // core::IEngineFacade implementation
     void ingestFiles(std::vector<std::filesystem::path> paths, core::IngestSource source) override;
@@ -333,6 +354,7 @@ private:
 
     struct CachedAuthMeta {
         core::AuthSummary auth;
+        std::string from_address;
         std::string from_domain;
         uint32_t origin_asn = 0;
         std::string queue_id;
@@ -385,6 +407,11 @@ private:
     [[nodiscard]] std::vector<std::string> snapshotUserIdentityStrings() const;
     [[nodiscard]] std::unordered_set<std::string> snapshotSuppressionSet() const;
     void refreshConfigCachesFromStore();
+    bool ignoreMessageImpl(int64_t msg_id, std::string_view reason, std::string* error,
+                           const WhitelistMessageResult* whitelist);
+    [[nodiscard]] CachedAuthMeta senderFor(const core::MessageRecord& msg) const;
+    [[nodiscard]] bool canDispatchMessage(int64_t msg_id) const;
+    [[nodiscard]] bool isFreemail(std::string_view domain) const;
     void hydrateStateFromStore();
 
     void updateRowSummaryForMessage(int64_t msg_id);

@@ -168,11 +168,13 @@ InspectorTabs::InspectorTabs()
         all_btn.semanticId = "inspector/targets/check_all";
         all_btn.minSize = {44.f, 28.f};
         all_btn.flexShrink = 0.f;
+        check_all_btn_ = &all_btn;
 
         auto& none_btn = list_hdr.emplace<nuski::ui::Button>("None", nuski::ui::ButtonVariant::Ghost);
         none_btn.semanticId = "inspector/targets/check_none";
         none_btn.minSize = {52.f, 28.f};
         none_btn.flexShrink = 0.f;
+        check_none_btn_ = &none_btn;
 
         auto& prog_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
         prog_row.semanticId = "inspector/targets/progress_row";
@@ -223,15 +225,34 @@ InspectorTabs::InspectorTabs()
         send_btn.flexShrink = 0.f;
         send_reports_btn_ = &send_btn;
 
-        auto& retry = primary_row.emplace<nuski::ui::Button>("Retry Failed", nuski::ui::ButtonVariant::Tonal);
-        retry.semanticId = "inspector/targets/retry_failed";
-        retry.visible = false;
-        retry.flexShrink = 0.f;
-        retry_failed_btn_ = &retry;
-        keep(retry.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
-            if (self.detail_) {
-                self.retryMessageFailedRequested.emit(self.detail_->message.id);
+        auto& ignore = primary_row.emplace<nuski::ui::Button>("Ignore / OK");
+        ignore.semanticId = "inspector/targets/ignore_msg";
+        ignore.flexShrink = 0.f;
+        ignore_msg_btn_ = &ignore;
+        keep(ignore.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
+            if (!self.detail_) return;
+            const auto& msg = self.detail_->message;
+            if (msg.state == core::MessageState::Ignored) {
+                self.unignoreMessageRequested.emit(msg.id);
+            } else {
+                self.ignoreMessageRequested.emit(msg.id);
             }
+        }));
+
+        auto& whitelist = primary_row.emplace<nuski::ui::Button>("Whitelist");
+        whitelist.semanticId = "inspector/targets/whitelist_msg";
+        whitelist.flexShrink = 0.f;
+        whitelist_msg_btn_ = &whitelist;
+        keep(whitelist.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
+            if (self.detail_) self.whitelistMessageRequested.emit(self.detail_->message.id);
+        }));
+
+        auto& del = primary_row.emplace<nuski::ui::Button>("Delete", nuski::ui::ButtonVariant::Danger);
+        del.semanticId = "inspector/targets/delete_msg";
+        del.flexShrink = 0.f;
+        delete_msg_btn_ = &del;
+        keep(del.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
+            if (self.detail_) self.deleteMessageRequested.emit(self.detail_->message.id);
         }));
 
         auto& tools = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
@@ -254,6 +275,17 @@ InspectorTabs::InspectorTabs()
         suppress_btn.semanticId = "inspector/targets/suppress";
         suppress_btn.minSize = {82.f, 30.f};
         suppress_btn.flexShrink = 0.f;
+
+        auto& retry = tools.emplace<nuski::ui::Button>("Retry Failed", nuski::ui::ButtonVariant::Tonal);
+        retry.semanticId = "inspector/targets/retry_failed";
+        retry.visible = false;
+        retry.flexShrink = 0.f;
+        retry_failed_btn_ = &retry;
+        keep(retry.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
+            if (self.detail_) {
+                self.retryMessageFailedRequested.emit(self.detail_->message.id);
+            }
+        }));
 
         auto& munge_row = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
         munge_row.semanticId = "inspector/targets/munge_row";
@@ -608,6 +640,14 @@ void InspectorTabs::rebuildChecklist() {
         return;
     }
 
+    const bool ignored = detail_ && detail_->message.state == core::MessageState::Ignored;
+    ignore_msg_btn_->accessibleName = ignored ? "Restore" : "Ignore / OK";
+    ignore_msg_btn_->states.enabled = detail_.has_value();
+    whitelist_msg_btn_->states.enabled = detail_.has_value();
+    delete_msg_btn_->states.enabled = detail_.has_value();
+    check_all_btn_->states.enabled = check_none_btn_->states.enabled = !ignored;
+    send_reports_btn_->states.enabled = !ignored;
+
     const std::size_t approved = approvedTargetCount();
     const std::size_t total = detail_.has_value() ? detail_->targets.size() : 0U;
     std::size_t sent_n = 0U;
@@ -640,6 +680,8 @@ void InspectorTabs::rebuildChecklist() {
     if (recipients_header_label_) {
         if (!detail_.has_value()) {
             recipients_header_label_->accessibleName = "Paste or drop spam to identify abuse desks:";
+        } else if (ignored) {
+            recipients_header_label_->accessibleName = "Marked OK / Ignored - will not be reported:";
         } else if (total == 0U) {
             recipients_header_label_->accessibleName = "No abuse desks resolved for this email:";
         } else if (sent_n == total) {
@@ -657,7 +699,12 @@ void InspectorTabs::rebuildChecklist() {
     }
 
     if (progress_badge_ && progress_bar_ && progress_text_) {
-        if (!detail_.has_value() || total == 0U) {
+        if (ignored) {
+            progress_badge_->accessibleName = "IGNORED / OK";
+            progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
+            progress_bar_->setProgress(0.f);
+            progress_text_->accessibleName = "Marked OK (will not report)";
+        } else if (!detail_.has_value() || total == 0U) {
             progress_badge_->accessibleName = "NO TARGETS";
             progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
             progress_bar_->setProgress(0.f);
@@ -693,14 +740,16 @@ void InspectorTabs::rebuildChecklist() {
         }
     }
 
-    if (detail_ && resumable_count_provider_) {
+    if (!ignored && detail_ && resumable_count_provider_) {
         resumable = resumable_count_provider_(detail_->message.id);
     }
-    retry_failed_btn_->visible = resumable > 0;
+    retry_failed_btn_->visible = !ignored && resumable > 0;
     retry_failed_btn_->accessibleName = "Retry Failed (" + std::to_string(resumable) + ")";
 
     if (send_reports_btn_) {
-        if (sending_n > 0U) {
+        if (ignored) {
+            send_reports_btn_->accessibleName = "Ignored (OK)";
+        } else if (sending_n > 0U) {
             send_reports_btn_->accessibleName = "Sending...";
         } else if (approved > 0U) {
             send_reports_btn_->accessibleName = "Send Reports (" + std::to_string(approved) + ")";
@@ -734,7 +783,7 @@ void InspectorTabs::rebuildChecklist() {
                 const auto& t = detail_->targets[i];
                 if (auto* cb = checklist_rows_[i].check) {
                     cb->states.checked = isTargetCheckedInChecklist(t);
-                    cb->states.enabled = isTargetCheckable(t);
+                    cb->states.enabled = !ignored && isTargetCheckable(t);
                 }
                 if (auto* btn = checklist_rows_[i].select_btn) {
                     btn->accessibleName = formatChecklistRowLabel(t);
@@ -802,7 +851,7 @@ void InspectorTabs::rebuildChecklist() {
         cb.minSize = {28.f, 28.f};
         cb.preferred = {28.f, 28.f};
         cb.flexShrink = 0.f;
-        cb.states.enabled = isTargetCheckable(t);
+        cb.states.enabled = !ignored && isTargetCheckable(t);
 
         cb.keep(cb.toggled.connect(nuski::WeakRef<InspectorTabs>(*this),
                                    [tid](InspectorTabs& self, bool checked) {

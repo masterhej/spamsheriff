@@ -121,7 +121,7 @@ void AppShell::registerActions() {
         [this]() { loop_.quit(); },
     });
 
-    // Triage actions intentionally have Key::Unknown here: bare A/H/S/Space are handled
+    // Triage actions intentionally have Key::Unknown here: bare shortcuts are handled
     // strictly inside QueueTableView::onKey when the queue has keyboard focus.
     actions_.registerAction({
         "triage.approve",
@@ -174,9 +174,32 @@ void AppShell::registerActions() {
         },
     });
 
+    const auto registerQueueAction = [this](std::string id, std::string label, std::string hint,
+                                            void (AppShell::*handler)(int64_t)) {
+        actions_.registerAction({
+            std::move(id),
+            std::move(label),
+            std::move(hint),
+            {},
+            nuski::window::Key::Unknown,
+            nuski::window::ModNone,
+            true,
+            false,
+            false,
+            [this, handler]() {
+                if (const auto selected = triage_->queueTable().selectedMessageId()) {
+                    (this->*handler)(*selected);
+                }
+            },
+        });
+    };
+    registerQueueAction("triage.ignore", "Ignore / Mark OK", "I (Queue)", &AppShell::toggleIgnoreMessage);
+    registerQueueAction("triage.whitelist", "Whitelist Sender", "W (Queue)", &AppShell::whitelistMessage);
+    registerQueueAction("triage.delete", "Delete Message", "Del (Queue)", &AppShell::deleteMessage);
+
     actions_.registerAction({
         "triage.undo_suppress",
-        "Undo Last Suppression",
+        "Undo Last Action",
         "Ctrl+Z",
         {},
         nuski::window::Key::Z,
@@ -184,7 +207,7 @@ void AppShell::registerActions() {
         true,
         false,
         false,
-        [this]() { (void)undoLastSuppression(); },
+        [this]() { (void)undoLastAction(); },
     });
 
     actions_.registerAction({
@@ -277,8 +300,8 @@ void AppShell::buildChrome() {
     menubar.addMenu("file", "File",
                     {"file.paste_clipboard", "file.paste", "file.open", "file.settings", "", "file.quit"});
     menubar.addMenu("triage", "Triage",
-                    {"triage.approve", "triage.hold", "triage.suppress", "triage.undo_suppress", "",
-                     "dispatch.send_batch", "dispatch.resume_failed"});
+                    {"triage.approve", "triage.hold", "triage.suppress", "triage.ignore", "triage.whitelist",
+                     "triage.delete", "triage.undo_suppress", "", "dispatch.send_batch", "dispatch.resume_failed"});
     menubar.addMenu("view", "View", {"view.command_palette", "view.toggle_theme", "view.refresh"});
     menubar.addMenu("tools", "Tools", {"tools.settings"});
     menu_bar_ = &menubar;
@@ -384,7 +407,7 @@ void AppShell::buildChrome() {
                                        self.updateStatusBar();
                                    }));
 
-    // 3. Dedicated non-overlapping Undo Suppression banner (hidden when idle)
+    // 3. Dedicated non-overlapping Undo banner (hidden when idle)
     auto& undo_bar = main_col.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 6.f);
     undo_bar.semanticId = "shell/undo_banner";
     undo_bar.align = nuski::ui::Align::Center;
@@ -398,10 +421,9 @@ void AppShell::buildChrome() {
     undo_lbl.flexGrow = 1.f;
     undo_banner_label_ = &undo_lbl;
 
-    auto& undo_btn = undo_bar.emplace<nuski::ui::Button>(
-        "Undo Suppression", nuski::ui::ButtonVariant::Primary);
+    auto& undo_btn = undo_bar.emplace<nuski::ui::Button>("Undo", nuski::ui::ButtonVariant::Primary);
     undo_btn.semanticId = "shell/undo_banner/undo";
-    undo_btn.minSize = {136.f, 28.f};
+    undo_btn.minSize = {80.f, 28.f};
     undo_btn.flexShrink = 0.f;
 
     auto& dismiss_btn = undo_bar.emplace<nuski::ui::Button>("Dismiss", nuski::ui::ButtonVariant::Ghost);
@@ -409,8 +431,8 @@ void AppShell::buildChrome() {
     dismiss_btn.minSize = {72.f, 28.f};
     dismiss_btn.flexShrink = 0.f;
 
-    keep(undo_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
-                                  [](AppShell& self) { (void)self.undoLastSuppression(); }));
+    keep(
+        undo_btn.clicked.connect(nuski::WeakRef<AppShell>(*this), [](AppShell& self) { (void)self.undoLastAction(); }));
     keep(dismiss_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
                                      [](AppShell& self) { self.dismissUndoBanner(); }));
 
@@ -472,6 +494,14 @@ void AppShell::buildChrome() {
                                           [](AppShell& self, int64_t msg_id) {
                                               self.handleSuppressMessage(msg_id);
                                           }));
+    const auto shell = nuski::WeakRef<AppShell>(*this);
+    keep(triage.ignoreRequested.connect(shell, &AppShell::toggleIgnoreMessage));
+    keep(triage.whitelistRequested.connect(shell, &AppShell::whitelistMessage));
+    keep(triage.deleteRequested.connect(shell, &AppShell::deleteMessage));
+    keep(inspector.ignoreMessageRequested.connect(shell, &AppShell::ignoreMessage));
+    keep(inspector.unignoreMessageRequested.connect(shell, &AppShell::unignoreMessage));
+    keep(inspector.whitelistMessageRequested.connect(shell, &AppShell::whitelistMessage));
+    keep(inspector.deleteMessageRequested.connect(shell, &AppShell::deleteMessage));
     keep(triage.toggleApproveHoldRequested.connect(nuski::WeakRef<AppShell>(*this),
                                                    [](AppShell& self, int64_t msg_id) {
                                                        self.handleToggleApproveHoldMessage(msg_id);
@@ -748,6 +778,9 @@ void AppShell::onSelectionCleared() {
 }
 
 void AppShell::handleApproveMessage(int64_t msg_id) {
+    // Approving skipped targets directly would bypass Restore and invalidate Undo.
+    const auto selected = triage_->queueTable().selectedSummary();
+    if (selected && selected->msg_id == msg_id && selected->state == core::MessageState::Ignored) return;
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
         using core::DecisionState;
@@ -824,53 +857,129 @@ void AppShell::handleSuppressContact(std::string contact) {
     }
 
     engine_.suppressContact(contact, "operator", "Suppressed via operator triage");
+    last_action_ = UndoSuppressionState{contact, std::move(prior)};
     last_suppressed_contact_ = contact;
-    last_suppression_undo_ = UndoSuppressionState{contact, std::move(prior)};
-
-    if (undo_banner_label_) {
-        undo_banner_label_->accessibleName =
-            "Suppressed " + toSafeAsciiLine(contact, 64U) +
-            " (click Undo Suppression or press Ctrl+Z to revert).";
-    }
-    if (undo_banner_) {
-        undo_banner_->visible = true;
-    }
-    showToast(
-        "Contact Suppressed",
-        "Suppressed " + toSafeAsciiLine(contact, 64U) + ". Press Ctrl+Z to Undo.",
-        nuski::ui::ToastSeverity::Warning,
-        3500);
+    showUndoBanner("Suppressed " + toSafeAsciiLine(contact, 64U));
+    showToast("Contact Suppressed", toSafeAsciiLine(contact, 64U), nuski::ui::ToastSeverity::Warning);
     refreshNow();
+}
+
+void AppShell::toggleIgnoreMessage(int64_t msg_id) {
+    const auto selected = triage_->queueTable().selectedSummary();
+    if (!selected || selected->msg_id != msg_id) return;
+    if (selected->state == core::MessageState::Ignored) {
+        unignoreMessage(msg_id);
+    } else {
+        ignoreMessage(msg_id);
+    }
+}
+
+void AppShell::ignoreMessage(int64_t msg_id) {
+    std::string error;
+    if (!engine_.ignoreMessage(msg_id, "Marked OK", &error)) {
+        showToast("Cannot mark OK", error, nuski::ui::ToastSeverity::Error);
+        return;
+    }
+    last_action_ = UndoMessages{{msg_id}, {}, {}};
+    showUndoBanner("Marked message #" + std::to_string(msg_id) + " OK. It will not be reported.");
+    refreshNow();
+}
+
+void AppShell::unignoreMessage(int64_t msg_id) {
+    std::string error;
+    if (!engine_.unignoreMessage(msg_id, &error)) {
+        showToast("Cannot restore message", error, nuski::ui::ToastSeverity::Error);
+        return;
+    }
+    forgetIgnoredMessage(msg_id);
+    refreshNow();
+}
+
+void AppShell::whitelistMessage(int64_t msg_id) {
+    const auto existing = engine_.listWhitelist();
+    auto result = engine_.whitelistMessage(msg_id);
+    if (!result.ok) {
+        showToast("Cannot whitelist sender", result.error, nuski::ui::ToastSeverity::Error);
+        return;
+    }
+    UndoMessages undo{std::move(result.ignored_msg_ids), result.entry, {}};
+    for (const auto& record : existing) {
+        if (record.entry == result.entry) {
+            undo.previous = record;
+            break;
+        }
+    }
+    last_action_ = std::move(undo);
+    showUndoBanner("Whitelisted " + result.kind + " " + toSafeAsciiLine(result.entry));
+    refreshNow();
+}
+
+void AppShell::deleteMessage(int64_t msg_id) {
+    std::string error;
+    if (!engine_.deleteMessage(msg_id, &error)) {
+        showToast("Cannot delete message", error, nuski::ui::ToastSeverity::Error);
+        return;
+    }
+    forgetIgnoredMessage(msg_id);
+    refreshNow();
+    showToast("Message deleted", "Removed message #" + std::to_string(msg_id));
+}
+
+void AppShell::forgetIgnoredMessage(int64_t msg_id) {
+    if (auto* undo = std::get_if<UndoMessages>(&last_action_)) {
+        std::erase(undo->ids, msg_id);
+        if (undo->ids.empty() && undo->whitelist_entry.empty()) dismissUndoBanner();
+    }
 }
 
 bool AppShell::undoLastSuppression() {
-    if (!last_suppression_undo_.has_value()) {
+    return std::holds_alternative<UndoSuppressionState>(last_action_) && undoLastAction();
+}
+
+bool AppShell::undoLastAction() {
+    std::string error;
+    bool ok = true;
+    if (const auto* suppression = std::get_if<UndoSuppressionState>(&last_action_)) {
+        const auto& prior = suppression->previous;
+        ok = prior ? engine_.store().addSuppression(prior->contact_or_domain, prior->kind, prior->reason,
+                                                    prior->created_at, &error)
+                   : engine_.removeSuppression(suppression->contact, &error);
+    } else if (auto* undo = std::get_if<UndoMessages>(&last_action_)) {
+        if (!undo->whitelist_entry.empty()) {
+            const auto& prior = undo->previous;
+            ok = prior
+                     ? engine_.store().addWhitelist(prior->entry, prior->kind, prior->reason, prior->created_at, &error)
+                     : engine_.removeWhitelist(undo->whitelist_entry, &error);
+            if (ok) undo->whitelist_entry.clear();
+        }
+        // Keep only the remaining work if a database write fails partway through Undo.
+        while (ok && !undo->ids.empty()) {
+            ok = engine_.unignoreMessage(undo->ids.back(), &error);
+            if (ok) undo->ids.pop_back();
+        }
+    } else {
         return false;
     }
-    UndoSuppressionState undo = std::move(*last_suppression_undo_);
-    last_suppression_undo_.reset();
-    last_suppressed_contact_.clear();
-
-    if (undo.previous.has_value()) {
-        // Restore exact pre-existing suppression record (kind, reason, timestamp).
-        (void)engine_.store().addSuppression(
-            undo.previous->contact_or_domain,
-            undo.previous->kind,
-            undo.previous->reason,
-            undo.previous->created_at);
+    if (ok) {
+        dismissUndoBanner();
+        clearToasts();
     } else {
-        (void)engine_.removeSuppression(undo.contact);
+        showToast("Undo failed", error, nuski::ui::ToastSeverity::Error);
     }
-    dismissUndoBanner();
-    clearToasts();
     refreshNow();
-    return true;
+    return ok;
+}
+
+void AppShell::showUndoBanner(std::string text) {
+    if (!std::holds_alternative<UndoSuppressionState>(last_action_)) last_suppressed_contact_.clear();
+    undo_banner_label_->accessibleName = std::move(text) + "  (Ctrl+Z to undo)";
+    undo_banner_->visible = true;
 }
 
 void AppShell::dismissUndoBanner() {
-    if (undo_banner_) {
-        undo_banner_->visible = false;
-    }
+    last_action_ = std::monostate{};
+    last_suppressed_contact_.clear();
+    undo_banner_->visible = false;
 }
 
 void AppShell::pasteFromClipboard() {
@@ -925,6 +1034,11 @@ SettingsDialog* AppShell::openSettingsDialog(std::string_view initial_tab) {
     }
     dlg->keep(dlg->profilesChanged.connect(nuski::WeakRef<AppShell>(*this),
                                            [](AppShell& self) { self.refreshSmtpProfiles(); }));
+    dlg->keep(
+        dlg->whitelistChanged.connect(nuski::WeakRef<AppShell>(*this), [](AppShell& self, const std::string& entry) {
+            const auto* undo = std::get_if<UndoMessages>(&self.last_action_);
+            if (undo && undo->whitelist_entry == entry) self.dismissUndoBanner();
+        }));
     dlg->keep(dlg->opsecModeChanged.connect(nuski::WeakRef<AppShell>(*this),
                                             [](AppShell& self, core::OpSecMode) {
                                                 self.syncOpSecBadge();
@@ -1000,8 +1114,11 @@ void AppShell::triggerSendBatch() {
                 4500);
             return;
         }
-        const auto ready_targets = engine_.listTargetsByState(core::DecisionState::Approved);
-        if (ready_targets.empty()) {
+        std::size_t ready_count = 0;
+        for (const auto& row : engine_.listRowSummaries()) {
+            if (row.state != core::MessageState::Ignored) ready_count += row.approved_count;
+        }
+        if (ready_count == 0U) {
             showToast(
                 "No Reports Selected",
                 "Paste spam or check at least one abuse desk in the Report tab first.",
@@ -1009,11 +1126,8 @@ void AppShell::triggerSendBatch() {
                 3500);
             return;
         }
-        showToast(
-            "Sending Reports",
-            "Dispatching " + std::to_string(ready_targets.size()) + " abuse report(s)...",
-            nuski::ui::ToastSeverity::Info,
-            3000);
+        showToast("Sending Reports", "Dispatching " + std::to_string(ready_count) + " abuse report(s)...",
+                  nuski::ui::ToastSeverity::Info, 3000);
     }
     engine_.sendApprovedBatch(smtp_pid, dry_run_dispatch_);
     updateStatusBar();
@@ -1313,12 +1427,17 @@ void AppShell::updateStatusBar() {
     std::size_t sent_targets_total = 0;
     std::size_t sending_targets_total = 0;
     std::size_t failed_targets_total = 0;
+    std::size_t ignored_messages = 0;
     if (triage_) {
         const auto& rows = triage_->allSummaries();
         total = rows.size();
         for (const auto& r : rows) {
-            ready_targets_total += r.approved_count;
             sent_targets_total += r.sent_count;
+            if (r.state == core::MessageState::Ignored) {
+                ++ignored_messages;
+                continue;
+            }
+            ready_targets_total += r.approved_count;
             sending_targets_total += r.sending_count;
             failed_targets_total += r.failed_count;
         }
@@ -1345,6 +1464,9 @@ void AppShell::updateStatusBar() {
     }
     if (failed_targets_total > 0U) {
         queue_seg += " | Failed: " + std::to_string(failed_targets_total);
+    }
+    if (ignored_messages > 0U) {
+        queue_seg += " | Ignored: " + std::to_string(ignored_messages);
     }
     status_bar_->setSegment("queue", std::move(queue_seg), false);
     status_bar_->setSegment(

@@ -826,6 +826,58 @@ void testBlobStore() {
     CHECK(BlobStore::kDefaultMaxCacheBytes == 16U * 1024U * 1024U);
 }
 
+void testWhitelistSchemaUpgrade() {
+    using namespace spamkiller::core;
+    TempDir dir("whitelist_upgrade");
+    spamkiller::store::Store store;
+    CHECK(store.open(dir.path));
+    MessageRecord msg;
+    msg.sha256 = msg.blob_sha256 = sha256Hex("existing-message");
+    const auto id = store.insertMessage(msg);
+    CHECK(id.has_value());
+    store.close();
+
+    // Recreate the previous schema while retaining a real message.
+    sqlite3* db = nullptr;
+    const int rc = sqlite3_open_v2((dir.path / "state.db").c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
+    CHECK(rc == SQLITE_OK);
+    if (rc == SQLITE_OK) {
+        CHECK(sqlite3_exec(db, "DROP TABLE whitelists", nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    CHECK(store.open(dir.path));
+    const auto existing = store.getMessageById(id.value_or(0));
+    CHECK(existing && existing->sha256 == msg.sha256);
+    CHECK(store.addWhitelist("trusted.example", "domain", "upgraded", 123));
+    CHECK(store.isWhitelistedEntry("trusted.example"));
+}
+
+void testDeleteDigestMember() {
+    using namespace spamkiller::core;
+    TempDir dir("digest_member");
+    spamkiller::store::Store store;
+    CHECK(store.open(dir.path));
+    for (const auto active : {DecisionState::Queued, DecisionState::Sending}) {
+        MessageRecord msg;
+        msg.sha256 = msg.blob_sha256 = sha256Hex(toString(active));
+        TargetRecord target;
+        target.msg_id = store.insertMessage(msg).value_or(0);
+        target.abuse_contact = "desk@reports.example";
+        target.decision_state = active;
+        const auto tid = store.insertTarget(target).value_or(0);
+        CHECK(tid && store.listOutboxForTarget(tid).empty());
+        std::string error;
+        CHECK(!store.deleteMessage(target.msg_id, &error) && !error.empty());
+        const auto retained = store.getTargetById(tid);
+        CHECK(retained && retained->decision_state == active);
+        const auto done = active == DecisionState::Queued ? DecisionState::Deferred : DecisionState::Accepted;
+        CHECK(store.updateTargetDecision(tid, done));
+        CHECK(store.deleteMessage(target.msg_id));
+        CHECK(!store.getTargetById(tid));
+    }
+}
+
 void testSplitSqliteStoreAndDispatchLock() {
     using namespace spamkiller::core;
     using namespace spamkiller::store;
@@ -1039,6 +1091,45 @@ void testSplitSqliteStoreAndDispatchLock() {
         CHECK(store.getSmtpQuota(*smtp_id, "hour", 1700000000) == 3);
     }
 
+    CHECK(store.addWhitelist("Trusted.Example", "domain", "first", 101, &err));
+    CHECK(store.addWhitelist("trusted.example", "domain", "second", 102, &err));
+    CHECK(store.isWhitelistedEntry("TRUSTED.EXAMPLE"));
+    CHECK(!store.addWhitelist("trusted.example", "address", "", 103, &err));
+    CHECK(!store.addWhitelist("trusted.example", "unsupported", "", 103, &err));
+    const auto entries = store.listWhitelist();
+    CHECK(entries.size() == 1 && entries.front().entry == "trusted.example" &&
+          entries.front().reason == "second" && entries.front().created_at == 102);
+    CHECK(store.removeWhitelist("Trusted.Example", &err));
+    CHECK(!store.isWhitelistedEntry("trusted.example"));
+
+    {
+        CampaignSummary campaign;
+        campaign.cluster_id = campaign.canonical_cluster_id = "delete-campaign";
+        campaign.msg_count = 2;
+        CHECK(store.upsertCampaign(campaign));
+        MessageRecord sample;
+        sample.cluster_id = campaign.cluster_id;
+        sample.sha256 = sample.blob_sha256 = sha256Hex("delete-one");
+        const auto first = store.insertMessage(sample).value_or(0);
+        sample.sha256 = sample.blob_sha256 = sha256Hex("delete-two");
+        const auto second = store.insertMessage(sample).value_or(0);
+        TargetRecord child;
+        child.msg_id = first;
+        child.abuse_contact = "desk@trusted.example";
+        const auto child_id = store.insertTarget(child).value_or(0);
+        CHECK(first && second && child_id);
+        CHECK(store.updateMessageState(first, MessageState::Ignored));
+        CHECK(store.getMessageById(first)->state == MessageState::Ignored);
+        CHECK(store.deleteMessage(first, &err));
+        CHECK(!store.getTargetById(child_id));
+        CHECK(!store.deleteMessage(first, &err) && !err.empty());
+        CHECK(!store.updateMessageState(first, MessageState::Approved));
+        const auto remaining = store.listCampaigns();
+        CHECK(remaining.size() == 1 && remaining.front().msg_count == 1);
+        CHECK(store.deleteMessage(second));
+        CHECK(store.listCampaigns().empty());
+    }
+
     // Messages + Targets + Outbox partial unique index + concurrent BEGIN IMMEDIATE claim
     MessageRecord msg;
     msg.sha256 = sha256Hex("sample-spam-1");
@@ -1220,6 +1311,8 @@ void testSplitSqliteStoreAndDispatchLock() {
         pending.redacted_transcript = "queued";
         const auto pending_id = store.enqueueOutbox(pending, &err);
         CHECK(pending_id.has_value());
+        CHECK(!store.deleteMessage(tgt.msg_id, &err) && !err.empty());
+        CHECK(store.getTargetById(*target_id).has_value());
         DispatchLock unlocked(store.dispatchLockPath());
         std::vector<int64_t> deferred_ids;
         CHECK(!store.deferQueuedOutboxForProfile(*smtp_id, unlocked, "quota", &deferred_ids, &err));
@@ -1238,6 +1331,7 @@ void testSplitSqliteStoreAndDispatchLock() {
 
         // Claim o1 (Queued -> Sending) then transition Sending -> Rejected -> same dedup_key may now be enqueued again
         const auto c_o1 = store.claimNextOutbox(*smtp_id, lock1, &err);
+        CHECK(!store.deleteMessage(tgt.msg_id, &err) && !err.empty());
         CHECK(c_o1.has_value() && o1_id.has_value() && c_o1->id == *o1_id);
         CHECK(o1_id.has_value() && store.updateOutboxState(*o1_id, DecisionState::Rejected, 550, "550 nope", 1700001010, &err));
         const auto o2_id = store.enqueueOutbox(o_dup, &err);
@@ -1990,6 +2084,8 @@ int main() {
     testDomainCanonicalizationPslAndCanary();
     testSecretVault();
     testBlobStore();
+    testWhitelistSchemaUpgrade();
+    testDeleteDigestMember();
     testSplitSqliteStoreAndDispatchLock();
     testMultiProcessDispatchLockAndClaim();
 

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -225,10 +226,9 @@ struct TestHarness {
     std::unique_ptr<nuski::ui::UiContext> ctx;
     std::unique_ptr<ui::AppShell> shell;
 
-    explicit TestHarness(
-        const std::string& tag,
-        const nuski::gfx::FontFace& font,
-        std::optional<dispatch::TlsClientConfig> smtp_tls_override = std::nullopt)
+    explicit TestHarness(const std::string& tag, const nuski::gfx::FontFace& font,
+                         std::optional<dispatch::TlsClientConfig> smtp_tls_override = std::nullopt,
+                         bool synthetic_freemail = false)
         : dir(tag) {
         dns.addMx("origin-isp.example", "mx.origin-isp.example");
         dns.addA("mx.origin-isp.example", "192.0.2.10");
@@ -248,7 +248,18 @@ struct TestHarness {
 
         engine = std::make_unique<cli::EngineFacade>(std::move(opts));
         std::string err;
+        const char* data_dir = std::getenv("SPAMKILLER_DATA_DIR");
+        const std::string saved_dir = data_dir ? data_dir : "";
+        const bool had_dir = data_dir != nullptr;
+        if (synthetic_freemail) {
+            writeFile(dir.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
+            CHECK(::setenv("SPAMKILLER_DATA_DIR", dir.path.c_str(), 1) == 0);
+        }
         const bool ok = engine->initialize(&err);
+        if (synthetic_freemail) {
+            if (had_dir) CHECK(::setenv("SPAMKILLER_DATA_DIR", saved_dir.c_str(), 1) == 0);
+            else CHECK(::unsetenv("SPAMKILLER_DATA_DIR") == 0);
+        }
         if (!ok) {
             std::cerr << "Engine initialize failed: " << err << "\n";
         }
@@ -421,7 +432,17 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
     }
     const auto initial_state = initial_targets.front().decision_state;
 
-    // 1. Typing "ahs " inside PasteDrawer TextEdit MUST NOT fire triage shortcuts
+    const auto typeMessageShortcuts = [&] {
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::I, nuski::window::ModNone, "i");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::W, nuski::window::ModNone, "w");
+        sendKey(*h.ctx, *h.shell, nuski::window::Key::Delete);
+        const auto msg = h.engine->store().getMessageById(*msg_id);
+        CHECK(msg && msg->state != core::MessageState::Ignored);
+        CHECK(h.engine->listWhitelist().empty());
+        CHECK(!h.shell->isUndoBannerVisible());
+    };
+
+    // 1. Typing "ahs iw" inside PasteDrawer TextEdit MUST NOT fire triage shortcuts
     auto* drawer = h.shell->openPasteDrawer();
     CHECK(drawer != nullptr);
     if (drawer != nullptr) {
@@ -432,14 +453,15 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
         sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
-        CHECK(drawer->editor().text() == "ahs ");
+        typeMessageShortcuts();
+        CHECK(drawer->editor().text() == "ahs iw");
         drawer->reject();
         h.ctx->flushDeferred();
     }
     CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == initial_state);
     CHECK(h.engine->listSuppressions().empty());
 
-    // 2. Typing "ahs " inside SettingsDialog LineEdit MUST NOT fire triage shortcuts
+    // 2. Typing "ahs iw" inside SettingsDialog LineEdit MUST NOT fire triage shortcuts
     auto* dlg = h.shell->openSettingsDialog();
     CHECK(dlg != nullptr);
     if (dlg != nullptr) {
@@ -450,14 +472,15 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
         sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
-        CHECK(dlg->profileLabelEdit().text() == "ahs ");
+        typeMessageShortcuts();
+        CHECK(dlg->profileLabelEdit().text() == "ahs iw");
         dlg->reject();
         h.ctx->flushDeferred();
     }
     CHECK(h.engine->listTargetsForMessage(*msg_id).front().decision_state == initial_state);
     CHECK(h.engine->listSuppressions().empty());
 
-    // 3. Ctrl+K opens CommandPalette; typing "ahs " in filter MUST NOT fire triage shortcuts
+    // 3. Ctrl+K opens CommandPalette; typing "ahs iw" in filter MUST NOT fire triage shortcuts
     sendKey(*h.ctx, *h.shell, nuski::window::Key::K, nuski::window::ModCtrl);
     auto* palette = dynamic_cast<nuski::ui::CommandPalette*>(h.shell->find("command_palette"));
     CHECK(palette != nullptr);
@@ -468,7 +491,8 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
         sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::Space, nuski::window::ModNone, " ");
-        CHECK(palette->filter().text() == "ahs ");
+        typeMessageShortcuts();
+        CHECK(palette->filter().text() == "ahs iw");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::Escape, nuski::window::ModNone);
         h.ctx->flushDeferred();
     }
@@ -514,6 +538,222 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
     h.ctx->focus(nullptr);
     sendKey(*h.ctx, *h.shell, nuski::window::Key::Return, nuski::window::ModCtrl);
     CHECK(h.shell->sendBatchInvocationCount() == sends_before + 1U);
+}
+
+void testIgnoreAndDelete(const nuski::gfx::FontFace& font) {
+    using core::DecisionState;
+    using core::MessageState;
+    using nuski::window::Key;
+    TestHarness h("ignore_delete", font);
+    auto& shell = *h.shell;
+    auto& triage = shell.triageView();
+    auto& table = triage.queueTable();
+    auto& inspector = shell.inspectorTabs();
+    auto& store = h.engine->store();
+    auto& ignore = inspector.ignoreMessageButton();
+    auto& del = inspector.deleteMessageButton();
+    const auto checkEmpty = [&] {
+        CHECK(table.visibleSummaries().empty());
+        CHECK(!shell.selectedMessageId());
+        CHECK(!ignore.states.enabled && !del.states.enabled && !inspector.whitelistMessageButton().states.enabled);
+    };
+    checkEmpty();
+    for (const char* action : {"triage.ignore", "triage.whitelist", "triage.delete"}) {
+        const auto* item = shell.actionRegistry().find(action);
+        CHECK(item && item->key == Key::Unknown);
+    }
+
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(60, "Ignore"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop);
+    const auto target = inspector.selectedTarget();
+    CHECK(target);
+    if (!target) return;
+    const auto id = target->msg_id;
+    h.engine->approveTarget(target->id);
+    shell.refreshNow();
+    auto* report = shell.find("toolbar/send_batch");
+    auto* undo = shell.find("shell/undo_banner/undo");
+    CHECK(report && undo);
+    if (!report || !undo) return;
+    CHECK(report->accessibleName == "Report All (1)");
+    clickWidget(*h.ctx, shell, ignore);
+    CHECK(shell.isUndoBannerVisible());
+    CHECK(table.cellText(0, 1) == "IGNORED / OK");
+    CHECK(table.cellText(0, 5) == "IGNORED");
+    CHECK(ignore.accessibleName == "Restore");
+    CHECK(inspector.progressBadge().accessibleName == "IGNORED / OK");
+    CHECK(!inspector.sendReportsButton().states.enabled && !inspector.retryFailedButton().visible);
+    CHECK(report->accessibleName == "Report All");
+    const auto ignored = store.getMessageById(id);
+    CHECK(ignored && ignored->state == MessageState::Ignored);
+
+    // Even protected or stale target counts must never override the message state.
+    auto stale = h.engine->listRowSummaries();
+    CHECK(stale.size() == 1U);
+    if (stale.empty()) return;
+    stale.front().approved_count = stale.front().failed_count = stale.front().held_count = 1;
+    shell.enqueueRowSnapshot(std::move(stale));
+    pumpHeadless(h.loop);
+    const auto status = shell.statusBar().segmentText("queue");
+    CHECK(status.find("Ignored: 1") != status.npos && status.find("Ready: 0") != status.npos);
+    CHECK(status.find("Failed:") == status.npos && report->accessibleName == "Report All");
+    for (auto filter : {triage.kFilterReady, triage.kFilterFailed, triage.kFilterHold}) {
+        triage.setActiveFilter(std::string(filter));
+        checkEmpty();
+    }
+    triage.setActiveFilter(std::string(triage.kFilterIgnored));
+    CHECK(triage.activeFilterLabel() == "Ignored / OK");
+    CHECK(table.selectedMessageId() == id && table.cellText(0, 1) == "IGNORED / OK");
+    const auto& roots = triage.filterTree().roots();
+    CHECK(std::any_of(roots.begin(), roots.end(), [](const auto& node) {
+        return node.id == ui::TriageView::kFilterIgnored && node.detail == "1";
+    }));
+    clickWidget(*h.ctx, shell, *undo);
+    checkEmpty();
+    triage.setActiveFilter(std::string(triage.kFilterAll));
+    CHECK(report->accessibleName == "Report All (1)" && !shell.isUndoBannerVisible());
+    CHECK(ignore.accessibleName == "Ignore / OK" && inspector.sendReportsButton().states.enabled);
+
+    CHECK(store.updateTargetDecision(target->id, DecisionState::Deferred));
+    shell.refreshNow();
+    CHECK(shell.resumeFailedButton().visible && inspector.retryFailedButton().visible);
+    h.ctx->focus(&table);
+    for (const auto key : {Key::Delete, Key::I, Key::W}) sendKey(*h.ctx, shell, key, nuski::window::ModShift);
+    CHECK(table.selectedMessageId() == id && !shell.isUndoBannerVisible());
+    sendKey(*h.ctx, shell, Key::I);
+    CHECK(ignore.accessibleName == "Restore" && shell.isUndoBannerVisible());
+    CHECK(!shell.resumeFailedButton().visible && !inspector.retryFailedButton().visible);
+    sendKey(*h.ctx, shell, Key::Space);
+    CHECK(table.cellText(0, 1) == "IGNORED / OK");
+    sendKey(*h.ctx, shell, Key::I);
+    CHECK(!shell.isUndoBannerVisible() && shell.resumeFailedButton().visible);
+    CHECK(table.cellText(0, 1).starts_with("FAILED"));
+    sendKey(*h.ctx, shell, Key::I);
+    clickWidget(*h.ctx, shell, ignore);
+    CHECK(!shell.isUndoBannerVisible() && inspector.retryFailedButton().visible);
+    CHECK(table.cellText(0, 1).starts_with("FAILED"));
+
+    for (int i : {61, 62}) {
+        h.engine->ingestRawBytes(buildSyntheticSpamEmail(i, "Delete"), core::IngestSource::Cli);
+    }
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop);
+    const auto rows = table.visibleSummaries();
+    CHECK(rows.size() == 3U);
+    if (rows.size() != 3U) return;
+    table.selectMessageId(rows[1].msg_id);
+    clickWidget(*h.ctx, shell, del);
+    CHECK(!store.getMessageById(rows[1].msg_id));
+    CHECK(table.visibleSummaries().size() == 2U && shell.selectedMessageId() == rows[2].msg_id);
+    CHECK(shell.toastHost().count() > 0U);
+    h.ctx->focus(&table);
+    sendKey(*h.ctx, shell, Key::Delete);
+    CHECK(!store.getMessageById(rows[2].msg_id));
+    CHECK(table.visibleSummaries().size() == 1U && shell.selectedMessageId() == id);
+    for (const auto state : {DecisionState::Queued, DecisionState::Sending}) {
+        CHECK(store.updateTargetDecision(target->id, state));
+        shell.clearToasts();
+        sendKey(*h.ctx, shell, Key::Delete);
+        CHECK(store.getMessageById(id) && shell.selectedMessageId() == id);
+        CHECK(shell.toastHost().count() > 0U);
+    }
+    CHECK(store.updateTargetDecision(target->id, DecisionState::Deferred));
+    sendKey(*h.ctx, shell, Key::Delete);
+    pumpHeadless(h.loop);
+    checkEmpty();
+    CHECK(!store.getMessageById(id) && !shell.resumeFailedButton().visible);
+    CHECK(shell.statusBar().segmentText("queue").starts_with("Msgs: 0"));
+}
+
+void testWhitelistActionsAndSettings(const nuski::gfx::FontFace& font) {
+    using nuski::window::Key;
+    TestHarness h("whitelist", font, std::nullopt, true);
+    auto& shell = *h.shell;
+    auto& table = shell.triageView().queueTable();
+    auto& store = h.engine->store();
+    const auto ingest = [&](int i, std::string sender) {
+        auto raw = buildSyntheticSpamEmail(i, "Whitelist");
+        const auto pos = raw.find("From: ") + 6U;
+        raw.replace(pos, raw.find("\r\n", pos) - pos, sender);
+        h.engine->ingestRawBytes(std::move(raw), core::IngestSource::Cli);
+        CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+        pumpHeadless(h.loop);
+    };
+    ingest(70, "first@news.corp.example");
+    ingest(71, "second@corp.example");
+    ingest(72, "friend@mail.example");
+    ingest(73, "other@mail.example");
+    const auto rows = table.visibleSummaries();
+    CHECK(rows.size() == 4U);
+    if (rows.size() != 4U) return;
+    const auto isIgnored = [&](std::size_t index) {
+        const auto msg = store.getMessageById(rows[index].msg_id);
+        return msg && msg->state == core::MessageState::Ignored;
+    };
+    table.selectMessageId(rows[0].msg_id);
+    clickWidget(*h.ctx, shell, shell.inspectorTabs().whitelistMessageButton());
+    auto entries = h.engine->listWhitelist();
+    CHECK(entries.size() == 1U && entries.front().kind == "domain" && entries.front().entry == "corp.example");
+    CHECK(shell.isUndoBannerVisible() && isIgnored(0) && isIgnored(1) && !isIgnored(2));
+    auto* undo = shell.find("shell/undo_banner/undo");
+    CHECK(undo);
+    if (!undo) return;
+    clickWidget(*h.ctx, shell, *undo);
+    CHECK(!isIgnored(0) && !isIgnored(1) && h.engine->listWhitelist().empty());
+
+    CHECK(store.addWhitelist("corp.example", "domain", "original", kTestBaseUtc));
+    h.ctx->focus(&table);
+    sendKey(*h.ctx, shell, Key::W);
+    CHECK(isIgnored(0) && isIgnored(1));
+    sendKey(*h.ctx, shell, Key::Z, nuski::window::ModCtrl);
+    entries = h.engine->listWhitelist();
+    CHECK(entries.size() == 1U && entries.front().reason == "original" && entries.front().created_at == kTestBaseUtc);
+    CHECK(!isIgnored(0) && !isIgnored(1) && !shell.isUndoBannerVisible());
+    CHECK(h.engine->removeWhitelist(" Corp.EXAMPLE. "));
+    CHECK(h.engine->addWhitelist("xn--bcher-kva.example", "domain"));
+    CHECK(h.engine->removeWhitelist("bücher.example."));
+    CHECK(h.engine->listWhitelist().empty());
+
+    table.selectMessageId(rows[2].msg_id);
+    sendKey(*h.ctx, shell, Key::W);
+    entries = h.engine->listWhitelist();
+    CHECK(entries.size() == 1U && entries.front().entry == "friend@mail.example" && entries.front().kind == "address");
+    CHECK(isIgnored(2) && !isIgnored(3));
+    CHECK(shell.undoLastAction());
+    CHECK(!isIgnored(2) && h.engine->listWhitelist().empty());
+
+    auto* dlg = shell.openSettingsDialog("whitelist");
+    CHECK(dlg && dlg->currentTabKey() == "whitelist");
+    if (!dlg) return;
+    auto* edit = dynamic_cast<nuski::ui::LineEdit*>(dlg->find("settings/whitelist/entry"));
+    auto* add = dlg->find("settings/whitelist/add");
+    auto* status = dlg->find("settings/whitelist/status");
+    auto* summary = dlg->find("settings/whitelist/summary");
+    CHECK(edit && add && status && summary && dlg->find("settings/whitelist/list"));
+    if (!edit || !add || !status || !summary) return;
+    edit->setText("mail.example");
+    clickWidget(*h.ctx, shell, *add);
+    CHECK(h.engine->listWhitelist().empty() && status->accessibleName.find("freemail") != std::string::npos);
+    edit->setText("Corp.Example.");
+    clickWidget(*h.ctx, shell, *add);
+    edit->setText("friend@mail.example");
+    clickWidget(*h.ctx, shell, *add);
+    entries = h.engine->listWhitelist();
+    CHECK(entries.size() == 2U && entries[0].kind == "domain" && entries[1].kind == "address");
+    CHECK(summary->accessibleName.find("(2)") != std::string::npos);
+    CHECK(dlg->find("settings/whitelist/remove_1"));
+    for (const char* expected : {"corp.example", "friend@mail.example"}) {
+        auto* label = dlg->find("settings/whitelist/label_0");
+        CHECK(label && label->accessibleName.find(expected) != std::string::npos);
+        auto* remove = dlg->find("settings/whitelist/remove_0");
+        CHECK(remove);
+        if (remove) clickWidget(*h.ctx, shell, *remove);
+    }
+    CHECK(h.engine->listWhitelist().empty() && !dlg->find("settings/whitelist/remove_0"));
+    CHECK(summary->accessibleName.find("(0)") != std::string::npos);
+    dlg->accept();
+    h.ctx->flushDeferred();
 }
 
 void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
@@ -984,10 +1224,12 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
     pumpHeadless(h.loop, 60);
 
+    CHECK(h.engine->addWhitelist("audit.example", "domain"));
+    CHECK(h.engine->addWhitelist("person@mail.example", "address"));
     const std::pair<unsigned, unsigned> sizes[] = {{1024U, 680U}, {1280U, 800U}, {1920U, 1080U}};
     const char* inspector_tabs[] = {"targets", "hops", "campaign", "raw", "transcript"};
 
-    for (const auto [w, hgt] : sizes) {
+    for (const auto& [w, hgt] : sizes) {
         // Main cockpit across all 5 inspector tabs (Midnight theme)
         h.shell->setTheme(nuski::Theme::Midnight);
         for (const char* tab : inspector_tabs) {
@@ -995,6 +1237,19 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
             const std::string label = std::string("cockpit/") + tab;
             assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
         }
+
+        const auto id = h.shell->selectedMessageId();
+        CHECK(id);
+        if (!id) return;
+        h.shell->ignoreMessage(*id);
+        CHECK(h.shell->isUndoBannerVisible());
+        CHECK(h.shell->inspectorTabs().progressBadge().accessibleName == "IGNORED / OK");
+        for (const char* tab : inspector_tabs) {
+            h.shell->inspectorTabs().selectTab(tab);
+            const std::string label = std::string("cockpit/ignored/") + tab;
+            assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
+        }
+        CHECK(h.shell->undoLastAction());
 
         // Also audit Report tab with the inline Trust Mailhost banner visible!
         h.shell->inspectorTabs().selectTab("targets");
@@ -1017,13 +1272,14 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
             h.ctx->flushDeferred();
         }
 
-        // SettingsDialog open across all 3 tabs
+        // SettingsDialog open across all 4 tabs
         auto* dlg = h.shell->openSettingsDialog();
         CHECK(dlg != nullptr);
         if (dlg != nullptr) {
-            const char* stabs[] = {"profiles", "mailhosts", "automation"};
+            const char* stabs[] = {"profiles", "mailhosts", "automation", "whitelist"};
             for (const char* stab : stabs) {
                 dlg->selectTab(stab);
+                CHECK(dlg->currentTabKey() == stab);
                 const std::string label = std::string("settings/") + stab;
                 assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
             }
@@ -1264,6 +1520,8 @@ int main() {
     testFileDropAndPasteIngest(*font);
     testCoalescing500And5000Rows(*font);
     testFocusScopedShortcutsUndoAndGlobals(*font);
+    testIgnoreAndDelete(*font);
+    testWhitelistActionsAndSettings(*font);
     testInspectorTabsAndPortals(*font);
     testSettingsSecretIsolationAndCrud(*font);
     testUiEngineIntegrationFixes(*font);
@@ -1275,6 +1533,6 @@ int main() {
         std::cerr << "test_ui_agent FAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "test_ui_agent PASSED (all headless UI, secret isolation, and 9x nuski_agent audits clean).\n";
+    std::cout << "test_ui_agent PASSED (all headless UI, secret isolation, and nuski_agent audits clean).\n";
     return 0;
 }

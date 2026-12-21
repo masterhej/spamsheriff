@@ -284,6 +284,13 @@ std::string serializeAuthSummary(const core::AuthSummary& auth) {
     return JsonValue(std::move(root)).serialize();
 }
 
+JsonValue::Object targetReasons(std::string_view json) {
+    if (auto parsed = JsonValue::parse(json)) {
+        if (auto* obj = parsed->getIf<JsonValue::Object>()) return std::move(*obj);
+    }
+    return {};
+}
+
 core::AuthSummary deserializeAuthSummary(std::string_view json_text) {
     core::AuthSummary out;
     const auto parsed = JsonValue::parse(json_text);
@@ -3816,6 +3823,21 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     }
 
     // 6. Determine message state & persist atomically to Plane 3B Store
+    const bool whitelisted = isSenderWhitelisted(ctx->parsed.from_address, ctx->parsed.from_domain);
+    if (whitelisted) {
+        for (auto& et : policy_out.targets) {
+            et.record.decision_state = core::DecisionState::Skipped;
+            et.auto_send_allowed = false;
+            et.record.eligibility_flags &= ~forensics::EligibilityFlags::kFlagAutoSendAllowed;
+            auto reasons = targetReasons(et.record.reasons_json);
+            et.why_held.emplace_back("WHITELISTED_SENDER");
+            JsonValue::Array holds;
+            for (const auto& hold : et.why_held) holds.emplace_back(hold);
+            reasons["why_held"] = JsonValue(std::move(holds));
+            reasons["auto_send_allowed"] = JsonValue(false);
+            et.record.reasons_json = JsonValue(std::move(reasons)).serialize();
+        }
+    }
     bool any_approved = false;
     bool any_draft = false;
     bool any_held = false;
@@ -3839,7 +3861,9 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     msg_rec.blob_sha256 = ctx->blob_sha256;
     msg_rec.ingest_source = ctx->source;
     msg_rec.ingest_origin_trust = ctx->trust;
-    if (any_approved) {
+    if (whitelisted) {
+        msg_rec.state = core::MessageState::Ignored;
+    } else if (any_approved) {
         msg_rec.state = core::MessageState::Approved;
     } else if (any_draft) {
         msg_rec.state = core::MessageState::Analyzed;
@@ -3885,6 +3909,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         row.cluster_id = msg_rec.cluster_id;
         row.arrived_at = msg_rec.arrived_at;
         row.subject_utf8 = msg_rec.subject_utf8;
+        row.from_address = ctx->parsed.from_address;
         row.from_domain = ctx->parsed.from_domain;
         row.injection_ip = msg_rec.injection_ip;
         row.origin_asn = origin_asn;
@@ -3900,6 +3925,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             row_summaries_[msg_id] = std::move(row);
             CachedAuthMeta meta;
             meta.auth = std::move(auth);
+            meta.from_address = ctx->parsed.from_address;
             meta.from_domain = ctx->parsed.from_domain;
             meta.origin_asn = origin_asn;
             meta.queue_id = ctx->received_chain.injection_queue_id;
@@ -3968,6 +3994,287 @@ bool EngineFacade::hasProtectedOutbox(int64_t target_id) const {
     return false;
 }
 
+static bool validMailbox(std::string_view address) {
+    const auto at = address.find('@');
+    if (at == 0 || at == address.npos || address.rfind('@') != at ||
+        address.find_first_of(" \t\r\n<>,;") != address.npos || address.find(char{}) != address.npos) {
+        return false;
+    }
+    if (std::any_of(address.begin(), address.end(), [](unsigned char c) { return c < 32 || c == 127; }) ||
+        !core::isValidUtf8(address))
+        return false;
+    const auto domain = address.substr(at + 1);
+    return domain.find('.') != domain.npos && core::canonicalizeDomain(domain).valid;
+}
+
+bool EngineFacade::canDispatchMessage(int64_t msg_id) const {
+    const auto msg = store_.getMessageById(msg_id);
+    return msg && msg->state != core::MessageState::Ignored;
+}
+
+bool EngineFacade::ignoreMessage(int64_t msg_id, std::string_view reason, std::string* error) {
+    return ignoreMessageImpl(msg_id, reason, error, nullptr);
+}
+
+bool EngineFacade::ignoreMessageImpl(int64_t msg_id, std::string_view reason, std::string* error,
+                                     const WhitelistMessageResult* whitelist) {
+    using core::DecisionState;
+    std::vector<int64_t> skipped;
+    if (!store_.stateTransaction(
+            [&] {
+                for (const auto& t : store_.listTargetsForMessage(msg_id)) {
+                    bool active =
+                        t.decision_state == DecisionState::Queued || t.decision_state == DecisionState::Sending;
+                    bool protect = protectedDecision(t.decision_state);
+                    for (const auto& out : store_.listOutboxForTarget(t.id)) {
+                        active |= out.state == DecisionState::Queued || out.state == DecisionState::Sending;
+                        protect |= protectedDecision(out.state);
+                    }
+                    if (active) {
+                        if (error) *error = "message has queued or sending targets";
+                        return false;
+                    }
+                    if (protect || t.decision_state == DecisionState::Skipped) continue;
+                    auto reasons = targetReasons(t.reasons_json);
+                    reasons["pre_ignore_decision_state"] = JsonValue(core::toString(t.decision_state));
+                    reasons["operator_ignore_reason"] = JsonValue(core::sanitizeUtf8(reason));
+                    reasons["auto_send_allowed"] = JsonValue(false);
+                    const auto json = JsonValue(std::move(reasons)).serialize();
+                    if (!store_.updateTargetDecision(t.id, DecisionState::Skipped, json, error)) return false;
+                    skipped.push_back(t.id);
+                }
+                if (whitelist && !addWhitelist(whitelist->entry, whitelist->kind, reason, error)) return false;
+                return store_.updateMessageState(msg_id, core::MessageState::Ignored, error);
+            },
+            error))
+        return false;
+    {
+        std::lock_guard lock(cooldown_mu_);
+        for (auto id : skipped) retry_targets_.erase(id);
+    }
+    updateRowSummaryForMessage(msg_id);
+    notifyRowsChanged();
+    return true;
+}
+
+static core::DecisionState savedIgnoreDecision(const JsonValue& value) {
+    using core::DecisionState;
+    if (const auto* saved = value.getIf<std::string>()) {
+        for (auto state : {DecisionState::Draft, DecisionState::ReviewHold, DecisionState::Approved,
+                           DecisionState::Deferred, DecisionState::Rejected, DecisionState::Suppressed}) {
+            if (*saved == core::toString(state)) return state;
+        }
+    }
+    return DecisionState::ReviewHold;
+}
+
+bool EngineFacade::unignoreMessage(int64_t msg_id, std::string* error) {
+    using core::DecisionState;
+    using core::MessageState;
+    if (!store_.stateTransaction(
+            [&] {
+                const auto msg = store_.getMessageById(msg_id);
+                if (!msg || msg->state != MessageState::Ignored) {
+                    if (error) *error = "message is missing or not ignored";
+                    return false;
+                }
+                bool accepted = false;
+                bool approved = false;
+                bool failed = false;
+                bool held = false;
+                for (const auto& t : store_.listTargetsForMessage(msg_id)) {
+                    auto state = t.decision_state;
+                    if (state == DecisionState::Skipped && !hasProtectedOutbox(t.id)) {
+                        auto reasons = targetReasons(t.reasons_json);
+                        const auto saved = reasons.find("pre_ignore_decision_state");
+                        if (saved != reasons.end()) {
+                            state = savedIgnoreDecision(saved->second);
+                            reasons.erase(saved);
+                        } else {
+                            constexpr auto gates = forensics::EligibilityFlags::kAllTenGatesMask;
+                            const bool eligible = (t.eligibility_flags & gates) == gates &&
+                                                  t.contact_kind != core::ContactKind::WebformDossier &&
+                                                  validMailbox(t.abuse_contact) &&
+                                                  !isContactPermanentlySuppressed(t.abuse_contact);
+                            state = eligible ? DecisionState::Approved : DecisionState::ReviewHold;
+                        }
+                        reasons.erase("operator_ignore_reason");
+                        const auto json = JsonValue(std::move(reasons)).serialize();
+                        if (!store_.updateTargetDecision(t.id, state, json, error)) return false;
+                    }
+                    accepted |= state == DecisionState::Accepted;
+                    approved |= state == DecisionState::Approved;
+                    failed |= state == DecisionState::Deferred || state == DecisionState::Rejected ||
+                              state == DecisionState::DeliveryUnknown;
+                    held |= state == DecisionState::ReviewHold || state == DecisionState::Suppressed;
+                }
+                auto restored = MessageState::Analyzed;
+                if (approved) {
+                    restored = MessageState::Approved;
+                } else if (accepted) {
+                    restored = MessageState::Reported;
+                } else if (failed) {
+                    restored = MessageState::Failed;
+                } else if (held) {
+                    restored = MessageState::Held;
+                }
+                return store_.updateMessageState(msg_id, restored, error);
+            },
+            error))
+        return false;
+    updateRowSummaryForMessage(msg_id);
+    notifyRowsChanged();
+    return true;
+}
+
+bool EngineFacade::deleteMessage(int64_t msg_id, std::string* error) {
+    const auto msg = store_.getMessageById(msg_id);
+    const auto targets = store_.listTargetsForMessage(msg_id);
+    if (!store_.deleteMessage(msg_id, error)) return false;
+    {
+        std::scoped_lock lock(rows_mu_, dedup_mu_, cooldown_mu_, config_mu_);
+        row_summaries_.erase(msg_id);
+        auth_meta_cache_.erase(msg_id);
+        if (msg) known_sha256s_.erase(msg->sha256);
+        for (const auto& t : targets) {
+            retry_targets_.erase(t.id);
+            target_munge_overrides_.erase(t.id);
+        }
+    }
+    notifyRowsChanged();
+    return true;
+}
+
+EngineFacade::CachedAuthMeta EngineFacade::senderFor(const core::MessageRecord& msg) const {
+    {
+        std::lock_guard lock(rows_mu_);
+        const auto it = auth_meta_cache_.find(msg.id);
+        if (it != auth_meta_cache_.end() && !it->second.from_address.empty()) return it->second;
+    }
+    CachedAuthMeta sender;
+    if (!blob_store_) return sender;
+    const auto raw = blob_store_->get(msg.blob_sha256);
+    if (!raw) return sender;
+    parser::ParseOptions opts;
+    opts.compute_hashes = opts.extract_urls = opts.extract_pdf_links = opts.run_esp_saas_rules = false;
+    auto header = std::string_view(*raw).substr(0, opts.limits.max_header_block_bytes);
+    header = header.substr(0, std::min(header.find("\r\n\r\n"), header.find("\n\n")));
+    const auto parsed = mime_parser_.parse(header, opts);
+    sender.from_address = parsed.from_address;
+    sender.from_domain = parsed.from_domain;
+    return sender;
+}
+
+bool EngineFacade::isFreemail(std::string_view domain) const {
+    return policy_engine_.isFreemailDomain(domain) ||
+           policy_engine_.isFreemailDomain(psl_.registrableDomain(domain, true));
+}
+
+bool EngineFacade::addWhitelist(std::string_view entry, std::string_view kind, std::string_view reason,
+                                std::string* error) {
+    auto key = core::toLowerAscii(trimAscii(entry));
+    if (kind == "domain") {
+        const auto domain = core::canonicalizeDomain(key);
+        if (!domain.valid || key.find(char{}) != key.npos || key.find('@') != key.npos ||
+            psl_.registrableDomain(domain.ascii_domain, true).empty() || isFreemail(domain.ascii_domain)) {
+            if (error) *error = "invalid, public suffix or freemail domain";
+            return false;
+        }
+        key = domain.ascii_domain;
+    } else if (kind != "address" || !validMailbox(key)) {
+        if (error) *error = "invalid whitelist address or kind";
+        return false;
+    }
+    return store_.addWhitelist(key, kind, reason, effectiveNowUtc(), error);
+}
+
+bool EngineFacade::removeWhitelist(std::string_view entry, std::string* error) {
+    auto key = core::toLowerAscii(trimAscii(entry));
+    if (key.find('@') == key.npos) {
+        const auto domain = core::canonicalizeDomain(key);
+        if (!domain.valid || key.find(char{}) != key.npos) {
+            if (error) *error = "invalid whitelist domain";
+            return false;
+        }
+        key = domain.ascii_domain;
+    }
+    return store_.removeWhitelist(key, error);
+}
+
+std::vector<store::Store::WhitelistRecord> EngineFacade::listWhitelist() const { return store_.listWhitelist(); }
+
+static core::DomainCanonicalResult canonicalSenderDomain(std::string_view address, std::string_view domain) {
+    return core::canonicalizeDomain(trimAscii(domain).empty() ? contactDomain(address) : domain);
+}
+
+bool EngineFacade::isSenderWhitelisted(std::string_view from_address, std::string_view from_domain) const {
+    const auto address = core::toLowerAscii(trimAscii(from_address));
+    if (validMailbox(address) && store_.isWhitelistedEntry(address)) return true;
+    const auto domain = canonicalSenderDomain(address, from_domain);
+    if (!domain.valid || isFreemail(domain.ascii_domain)) return false;
+    const auto reg = psl_.registrableDomain(domain.ascii_domain, true);
+    if (reg.empty()) return false;
+    std::string_view candidate = domain.ascii_domain;
+    while (candidate.size() >= reg.size()) {
+        if (store_.isWhitelistedEntry(candidate)) return true;
+        if (candidate == reg) break;
+        const auto dot = candidate.find('.');
+        if (dot == candidate.npos) break;
+        candidate.remove_prefix(dot + 1);
+    }
+    return false;
+}
+
+WhitelistMessageResult EngineFacade::resolveWhitelistTargetForMessage(int64_t msg_id) const {
+    WhitelistMessageResult result;
+    const auto msg = store_.getMessageById(msg_id);
+    if (!msg) {
+        result.error = "message not found";
+        return result;
+    }
+    const auto sender = senderFor(*msg);
+    const auto address = core::toLowerAscii(trimAscii(sender.from_address));
+    const auto domain = canonicalSenderDomain(address, sender.from_domain);
+    if (domain.valid && validMailbox(address)) {
+        const bool exact = isFreemail(domain.ascii_domain);
+        result.kind = exact ? "address" : "domain";
+        result.entry = exact ? address : psl_.registrableDomain(domain.ascii_domain, true);
+    }
+    result.ok = !result.entry.empty();
+    if (!result.ok) result.error = "cannot resolve a safe From address or domain";
+    return result;
+}
+
+WhitelistMessageResult EngineFacade::whitelistMessage(int64_t msg_id, std::string_view reason) {
+    auto result = resolveWhitelistTargetForMessage(msg_id);
+    if (!result.ok) return result;
+    result.ok = false;
+    if (!ignoreMessageImpl(msg_id, reason, &result.error, &result)) return result;
+    result.ignored_msg_ids.push_back(msg_id);
+    for (const auto& msg : store_.listMessages(INT64_MAX)) {
+        if (msg.id == msg_id || msg.state == core::MessageState::Ignored ||
+            msg.state == core::MessageState::Reported)
+            continue;
+        const auto sender = senderFor(msg);
+        if (result.kind == "address") {
+            if (core::toLowerAscii(trimAscii(sender.from_address)) != result.entry) continue;
+        } else {
+            const auto domain = canonicalSenderDomain(sender.from_address, sender.from_domain);
+            if (!domain.valid || isFreemail(domain.ascii_domain) ||
+                psl_.registrableDomain(domain.ascii_domain, true) != result.entry)
+                continue;
+        }
+        const auto targets = store_.listTargetsForMessage(msg.id);
+        if (!targets.empty() && std::all_of(targets.begin(), targets.end(), [](const auto& t) {
+                return protectedDecision(t.decision_state) || t.decision_state == core::DecisionState::Skipped;
+            }))
+            continue;
+        if (ignoreMessage(msg.id, reason)) result.ignored_msg_ids.push_back(msg.id);
+    }
+    result.ok = true;
+    return result;
+}
+
 std::vector<core::TargetRecord> EngineFacade::resumableTargets(
     std::optional<int64_t> filter_msg_id, bool include_rejected) const {
     using core::DecisionState;
@@ -3975,7 +4282,8 @@ std::vector<core::TargetRecord> EngineFacade::resumableTargets(
     for (auto state : {DecisionState::Deferred, DecisionState::Rejected, DecisionState::Suppressed}) {
         if (!include_rejected && state == DecisionState::Rejected) continue;
         for (auto& t : store_.listTargetsByState(state)) {
-            if ((filter_msg_id && t.msg_id != *filter_msg_id) || t.abuse_contact.empty() ||
+            if ((filter_msg_id && t.msg_id != *filter_msg_id) || !canDispatchMessage(t.msg_id) ||
+                t.abuse_contact.empty() ||
                 t.contact_kind == core::ContactKind::WebformDossier ||
                 isContactPermanentlySuppressed(t.abuse_contact) || hasProtectedOutbox(t.id)) continue;
             targets.push_back(std::move(t));
@@ -4002,7 +4310,14 @@ void EngineFacade::approveTarget(int64_t target_id) {
         if (!domain.empty()) (void)store_.removeSuppression(domain);
         refreshConfigCachesFromStore();
     }
-    if (store_.updateTargetDecision(target_id, DecisionState::Approved)) {
+    if (store_.stateTransaction([&] {
+            const auto msg = store_.getMessageById(target->msg_id);
+            if (!msg || hasProtectedOutbox(target_id) ||
+                !store_.updateTargetDecision(target_id, DecisionState::Approved))
+                return false;
+            return msg->state != core::MessageState::Ignored ||
+                   store_.updateMessageState(target->msg_id, core::MessageState::Approved);
+        })) {
         if (state == DecisionState::Suppressed || state == DecisionState::Deferred ||
             state == DecisionState::Rejected) {
             std::lock_guard<std::mutex> guard(cooldown_mu_);
@@ -4323,6 +4638,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
     std::size_t written = 0U;
     const auto messages = store_.listMessages(5000);
     for (const auto& msg : messages) {
+        if (msg.state == core::MessageState::Ignored) continue;
         const auto targets = store_.listTargetsForMessage(msg.id);
         for (const auto& t : targets) {
             if (!isEligibleForArfDraft(t.decision_state)) {
@@ -4395,7 +4711,7 @@ bool EngineFacade::dispatchBatchSync(
                 }),
                 list.end());
         }
-        std::erase_if(list, [&](const auto& t) { return hasProtectedOutbox(t.id); });
+        std::erase_if(list, [&](const auto& t) { return !canDispatchMessage(t.msg_id) || hasProtectedOutbox(t.id); });
         if (resume && dry_run) {
             const auto retries = resumableTargets(filter_msg_id, include_rejected);
             list.insert(list.end(), retries.begin(), retries.end());
@@ -4492,7 +4808,21 @@ bool EngineFacade::dispatchBatchSync(
     if (resume) {
         smtp_pool_->resumeProfile(profile->id, true);
         for (const auto& t : resumableTargets(filter_msg_id, include_rejected)) {
-            if (!store_.updateTargetDecision(t.id, core::DecisionState::Approved, std::nullopt, error)) return false;
+            bool restored = false;
+            if (!store_.stateTransaction(
+                    [&] {
+                        const auto current = store_.getTargetById(t.id);
+                        if (!current || current->decision_state != t.decision_state ||
+                            !canDispatchMessage(t.msg_id)) {
+                            return true;
+                        }
+                        restored =
+                            store_.updateTargetDecision(t.id, core::DecisionState::Approved, std::nullopt, error);
+                        return restored;
+                    },
+                    error))
+                return false;
+            if (!restored) continue;
             updateRowSummaryForMessage(t.msg_id);
             std::lock_guard<std::mutex> guard(cooldown_mu_);
             retry_targets_.insert(t.id);
@@ -4665,8 +4995,24 @@ bool EngineFacade::dispatchBatchSync(
         out_rec.created_at = now_utc;
 
         std::string enq_err;
-        const auto outbox_id = store_.enqueueOutbox(out_rec, &enq_err);
-        if (!outbox_id.has_value()) {
+        // All digest members must still be sendable when the representative enters the outbox.
+        std::optional<int64_t> outbox_id;
+        if (!store_.stateTransaction(
+                [&] {
+                    for (const auto& t : group.targets) {
+                        if (!canDispatchMessage(t.msg_id)) {
+                            enq_err = "digest member deleted or ignored";
+                            return false;
+                        }
+                        if (!store_.updateTargetDecision(t.id, core::DecisionState::Queued, std::nullopt,
+                                                         &enq_err)) {
+                            return false;
+                        }
+                    }
+                    outbox_id = store_.enqueueOutbox(out_rec, &enq_err);
+                    return outbox_id.has_value();
+                },
+                &enq_err)) {
             for (const auto& t : group.targets) {
                 appendSkippedResult(t, "digest outbox enqueue failed: " + enq_err);
             }
@@ -4682,7 +5028,6 @@ bool EngineFacade::dispatchBatchSync(
         prepared_arfs[*outbox_id] = digest_arf;
         targets_by_outbox[*outbox_id] = group.targets;
         for (const auto& t : group.targets) {
-            (void)store_.updateTargetDecision(t.id, core::DecisionState::Queued);
             updateRowSummaryForMessage(t.msg_id);
         }
     }
@@ -5572,6 +5917,7 @@ void EngineFacade::hydrateStateFromStore() {
 
     const auto messages = store_.listMessages(5000);
     std::unordered_set<std::string> shas;
+    std::unordered_map<int64_t, CachedAuthMeta> metadata;
     std::unordered_map<int64_t, core::RowSummary> rows;
     for (const auto& msg : messages) {
         shas.insert(msg.sha256);
@@ -5583,7 +5929,14 @@ void EngineFacade::hydrateStateFromStore() {
         row.cluster_id = msg.cluster_id;
         row.arrived_at = msg.arrived_at;
         row.subject_utf8 = msg.subject_utf8;
-        row.from_domain = !auth.dmarc_domain.empty() ? auth.dmarc_domain : auth.spf_domain;
+        auto sender = senderFor(msg);
+        if (sender.from_domain.empty()) {
+            sender.from_domain = !auth.dmarc_domain.empty() ? auth.dmarc_domain : auth.spf_domain;
+        }
+        row.from_address = sender.from_address;
+        row.from_domain = sender.from_domain;
+        sender.auth = auth;
+        metadata.emplace(msg.id, std::move(sender));
         row.injection_ip = msg.injection_ip;
         row.state = msg.state;
         row.target_count = static_cast<uint32_t>(targets.size());
@@ -5624,12 +5977,13 @@ void EngineFacade::hydrateStateFromStore() {
     {
         std::lock_guard<std::mutex> lock(rows_mu_);
         row_summaries_ = std::move(rows);
+        auth_meta_cache_ = std::move(metadata);
     }
 }
 
 void EngineFacade::persistMessageStateAfterDispatch(int64_t msg_id) {
     auto msg = store_.getMessageById(msg_id);
-    if (!msg.has_value()) {
+    if (!msg || msg->state == core::MessageState::Ignored) {
         return;
     }
     const auto targets = store_.listTargetsForMessage(msg_id);
@@ -5667,8 +6021,9 @@ void EngineFacade::persistMessageStateAfterDispatch(int64_t msg_id) {
         next_state = core::MessageState::Failed;
     }
     if (next_state != msg->state) {
-        msg->state = next_state;
-        (void)store_.updateMessageAnalysis(*msg);
+        (void)store_.stateTransaction([&] {
+            return canDispatchMessage(msg_id) && store_.updateMessageState(msg_id, next_state);
+        });
     }
 }
 
@@ -5722,7 +6077,9 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     row.sent_count = sent_count;
     row.sending_count = sending_count;
     row.failed_count = failed_count;
-    if (sending_count > 0U) {
+    if (msg->state == core::MessageState::Ignored) {
+        row.state = msg->state;
+    } else if (sending_count > 0U) {
         row.state = core::MessageState::Sending;
     } else if (sent_count > 0U && approved_count == 0U) {
         row.state = core::MessageState::Reported;

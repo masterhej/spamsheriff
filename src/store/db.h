@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -184,6 +185,25 @@ public:
         std::string* error = nullptr);
     [[nodiscard]] bool deleteUserIdentity(int64_t identity_id, std::string* error = nullptr);
     [[nodiscard]] std::vector<core::UserIdentityRecord> listUserIdentities();
+
+    struct WhitelistRecord {
+        std::string entry;
+        std::string kind;
+        std::string reason;
+        int64_t created_at = 0;
+    };
+
+    [[nodiscard]] bool addWhitelist(std::string_view entry, std::string_view kind, std::string_view reason,
+                                    int64_t created_at, std::string* error = nullptr);
+    [[nodiscard]] bool removeWhitelist(std::string_view entry, std::string* error = nullptr);
+    [[nodiscard]] bool isWhitelistedEntry(std::string_view entry);
+    [[nodiscard]] std::vector<WhitelistRecord> listWhitelist();
+    [[nodiscard]] bool updateMessageState(int64_t msg_id, core::MessageState state, std::string* error = nullptr);
+    [[nodiscard]] bool deleteMessage(int64_t msg_id, std::string* error = nullptr);
+
+    // Non-reentrant. The callback may use synchronous state-lane operations, but must
+    // neither start another transaction nor acquire application locks.
+    [[nodiscard]] bool stateTransaction(const std::function<bool()>& operation, std::string* error = nullptr);
 
     struct SuppressionRecord {
         std::string contact_or_domain;

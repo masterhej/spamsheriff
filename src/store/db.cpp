@@ -172,6 +172,7 @@ core::MessageState parseMessageState(std::string_view s) noexcept {
     if (s == "APPROVED") return core::MessageState::Approved;
     if (s == "QUEUED") return core::MessageState::Queued;
     if (s == "SENDING") return core::MessageState::Sending;
+    if (s == "IGNORED") return core::MessageState::Ignored;
     if (s == "REPORTED") return core::MessageState::Reported;
     return core::MessageState::Failed;
 }
@@ -1458,6 +1459,148 @@ std::vector<core::UserIdentityRecord> Store::listUserIdentities() {
     });
 }
 
+bool Store::stateTransaction(const std::function<bool()>& operation, std::string* error) {
+    clearError(error);
+    return runOnStateLane(
+        [&] {
+            if (!execSql(state_db_, "BEGIN IMMEDIATE", error)) return false;
+            struct Rollback {
+                sqlite3* db;
+                ~Rollback() {
+                    if (db) (void)execSql(db, "ROLLBACK", nullptr);
+                }
+            } rollback{state_db_};
+            if (!operation() || !execSql(state_db_, "COMMIT", error)) return false;
+            rollback.db = nullptr;
+            return true;
+        },
+        error);
+}
+
+static bool finishWrite(sqlite3* db, sqlite3_stmt* stmt, std::string* error) {
+    if (sqlite3_step(stmt) == SQLITE_DONE) return true;
+    setError(error, sqlite3_errmsg(db));
+    return false;
+}
+
+bool Store::updateMessageState(int64_t msg_id, core::MessageState state, std::string* error) {
+    clearError(error);
+    return runOnStateLane(
+        [&] {
+            auto stmt = prepareStmt(state_db_, "UPDATE messages SET state=?1 WHERE id=?2", error);
+            if (!stmt) return false;
+            const auto value = core::toString(state);
+            sqlite3_bind_text(stmt.get(), 1, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt.get(), 2, msg_id);
+            if (!finishWrite(state_db_, stmt.get(), error)) return false;
+            if (sqlite3_changes(state_db_)) return true;
+            setError(error, "message not found");
+            return false;
+        },
+        error);
+}
+
+bool Store::deleteMessage(int64_t msg_id, std::string* error) {
+    return stateTransaction(
+        [&] {
+            const auto msg = getMessageById(msg_id);
+            if (!msg) {
+                setError(error, "message not found");
+                return false;
+            }
+            // Only the representative target of a coalesced digest owns an outbox row.
+            auto del =
+                prepareStmt(state_db_,
+                            "DELETE FROM messages WHERE id=?1 AND NOT EXISTS ("
+                            "SELECT 1 FROM targets t LEFT JOIN outbox_dispatches o ON o.target_id=t.id "
+                            "WHERE t.msg_id=?1 AND (t.decision_state IN ('QUEUED','SENDING') "
+                            "OR o.state IN ('QUEUED','SENDING')))",
+                            error);
+            if (!del) return false;
+            sqlite3_bind_int64(del.get(), 1, msg_id);
+            if (!finishWrite(state_db_, del.get(), error)) return false;
+            if (!sqlite3_changes(state_db_)) {
+                setError(error, "message has queued or sending dispatches");
+                return false;
+            }
+            if (msg->cluster_id.empty()) return true;
+            for (const char* sql :
+                 {"UPDATE campaigns SET msg_count=(SELECT COUNT(*) FROM messages WHERE cluster_id=?1) "
+                  "WHERE cluster_id=?1",
+                  "DELETE FROM campaigns WHERE cluster_id=?1 AND msg_count=0"}) {
+                auto stmt = prepareStmt(state_db_, sql, error);
+                if (!stmt) return false;
+                sqlite3_bind_text(stmt.get(), 1, msg->cluster_id.c_str(), -1, SQLITE_TRANSIENT);
+                if (!finishWrite(state_db_, stmt.get(), error)) return false;
+            }
+            return true;
+        },
+        error);
+}
+
+bool Store::addWhitelist(std::string_view entry, std::string_view kind, std::string_view reason,
+                         int64_t created_at, std::string* error) {
+    clearError(error);
+    if (entry.empty() || entry.find(char{}) != entry.npos || (kind != "address" && kind != "domain") ||
+        (kind == "address") != (entry.find('@') != entry.npos)) {
+        setError(error, "invalid whitelist entry or kind");
+        return false;
+    }
+    return runOnStateLane(
+        [&] {
+            auto stmt = prepareStmt(state_db_,
+                                    "INSERT INTO whitelists(entry,kind,reason,created_at) VALUES(?1,?2,?3,?4) "
+                                    "ON CONFLICT(entry) DO UPDATE SET kind=excluded.kind,reason=excluded.reason,"
+                                    "created_at=excluded.created_at",
+                                    error);
+            if (!stmt) return false;
+            const auto key = core::toLowerAscii(entry);
+            const auto safe = core::sanitizeUtf8(reason);
+            sqlite3_bind_text(stmt.get(), 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 2, kind.data(), static_cast<int>(kind.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 3, safe.c_str(), static_cast<int>(safe.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt.get(), 4, created_at);
+            return finishWrite(state_db_, stmt.get(), error);
+        },
+        error);
+}
+
+bool Store::removeWhitelist(std::string_view entry, std::string* error) {
+    clearError(error);
+    return runOnStateLane(
+        [&] {
+            auto stmt = prepareStmt(state_db_, "DELETE FROM whitelists WHERE entry=?1", error);
+            if (!stmt) return false;
+            const auto key = core::toLowerAscii(entry);
+            sqlite3_bind_text(stmt.get(), 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+            return finishWrite(state_db_, stmt.get(), error);
+        },
+        error);
+}
+
+bool Store::isWhitelistedEntry(std::string_view entry) {
+    return runOnStateLane([&] {
+        auto stmt = prepareStmt(state_db_, "SELECT 1 FROM whitelists WHERE entry=?1", nullptr);
+        if (!stmt) return false;
+        const auto key = core::toLowerAscii(entry);
+        sqlite3_bind_text(stmt.get(), 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+        return sqlite3_step(stmt.get()) == SQLITE_ROW;
+    });
+}
+
+std::vector<Store::WhitelistRecord> Store::listWhitelist() {
+    return runOnStateLane([&] {
+        std::vector<WhitelistRecord> rows;
+        auto stmt =
+            prepareStmt(state_db_, "SELECT entry,kind,reason,created_at FROM whitelists ORDER BY entry", nullptr);
+        while (stmt && sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            rows.push_back({colText(stmt.get(), 0), colText(stmt.get(), 1), colText(stmt.get(), 2),
+                            sqlite3_column_int64(stmt.get(), 3)});
+        }
+        return rows;
+    });
+}
+
 bool Store::addSuppression(
     std::string_view contact_or_domain,
     std::string_view kind,
@@ -1607,7 +1750,9 @@ std::optional<int64_t> Store::enqueueOutbox(
             "INSERT INTO outbox_dispatches "
             "(target_id, profile_id, arf_message_id, dedup_key, state, attempts, "
             " last_smtp_code, redacted_transcript, created_at, sent_at) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE NOT EXISTS ("
+            "SELECT 1 FROM targets t JOIN messages m ON m.id=t.msg_id "
+            "WHERE t.id=?1 AND m.state='IGNORED' AND ?5='QUEUED');",
             &local_err);
         if (!stmt) {
             return std::nullopt;
@@ -1628,6 +1773,10 @@ std::optional<int64_t> Store::enqueueOutbox(
 
         if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
             local_err = sqlite3_errmsg(state_db_);
+            return std::nullopt;
+        }
+        if (!sqlite3_changes(state_db_)) {
+            local_err = "message is ignored";
             return std::nullopt;
         }
         return sqlite3_last_insert_rowid(state_db_);

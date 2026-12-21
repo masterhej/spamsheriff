@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace spamkiller::ui {
@@ -53,6 +54,11 @@ public:
     void triggerResumeFailedBatch();
     void triggerResumeMessageFailed(int64_t msg_id);
     void triggerSendMessageReports(int64_t msg_id);
+    void ignoreMessage(int64_t msg_id);
+    void unignoreMessage(int64_t msg_id);
+    void whitelistMessage(int64_t msg_id);
+    void deleteMessage(int64_t msg_id);
+    bool undoLastAction();
     bool undoLastSuppression();
     void toggleTheme();
     void setTheme(nuski::Theme theme);
@@ -127,7 +133,10 @@ private:
     void syncAutoSendToggle();
     void syncInferredMailhostHint(const std::optional<core::MessageDetail>& detail);
     void updateStatusBar();
+    void toggleIgnoreMessage(int64_t msg_id);
+    void showUndoBanner(std::string text);
     void dismissUndoBanner();
+    void forgetIgnoredMessage(int64_t msg_id);
 
     cli::EngineFacade& engine_;
     nuski::EventLoop& loop_;
@@ -156,13 +165,19 @@ private:
         std::optional<store::Store::SuppressionRecord> previous;
     };
 
+    struct UndoMessages {
+        std::vector<int64_t> ids;
+        std::string whitelist_entry;
+        std::optional<store::Store::WhitelistRecord> previous;
+    };
+
     std::vector<int64_t> smtp_profile_ids_;
     std::size_t resumable_targets_total_ = 0;
     std::size_t selected_smtp_index_ = 0;
     std::optional<int64_t> selected_msg_id_;
     std::optional<core::RowSummary> last_inspected_summary_;
     std::string last_suppressed_contact_;
-    std::optional<UndoSuppressionState> last_suppression_undo_;
+    std::variant<std::monostate, UndoSuppressionState, UndoMessages> last_action_;
     bool syncing_auto_send_ = false;
     bool dry_run_dispatch_ = false;
     bool select_newest_on_next_snapshot_ = false;

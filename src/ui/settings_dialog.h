@@ -47,10 +47,11 @@ private:
     core::SecureString secret_;
 };
 
-// 3-tab modal Settings dialog inside a ScrollArea:
+// 4-tab modal Settings dialog inside a ScrollArea:
 //   Tab 0 ("profiles"):   SMTP / IMAP profile CRUD with SecretLineEdit
 //   Tab 1 ("mailhosts"):  User identities, Trusted mailhosts, Auto-Calibrate
 //   Tab 2 ("automation"): Canary Gate, Watch Folder, OpSec Mode & socks5h:// Proxy
+//   Tab 3 ("whitelist"):  Trusted sender addresses and domains
 class SettingsDialog : public nuski::ui::ModalDialog {
 public:
     explicit SettingsDialog(cli::EngineFacade* engine, nuski::EventLoop* loop = nullptr);
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] std::string canaryStatusText() const;
 
     nuski::Signal<> profilesChanged;
+    nuski::Signal<std::string> whitelistChanged;
     nuski::Signal<core::OpSecMode> opsecModeChanged;
     nuski::Signal<bool> autoSendEligibilityChanged;
     nuski::Signal<std::string> statusMessage;
@@ -82,6 +84,10 @@ private:
     void buildProfilesTab(nuski::ui::FlexBox& page);
     void buildMailhostsTab(nuski::ui::FlexBox& page);
     void buildAutomationTab(nuski::ui::FlexBox& page);
+
+    void buildWhitelistTab(nuski::ui::FlexBox& page);
+    void onAddWhitelist();
+    void rebuildWhitelist();
 
     void rebuildProfileSelector();
     void loadProfileIntoForm(std::optional<int64_t> profile_id);
@@ -153,6 +159,12 @@ private:
     nuski::ui::LineEdit* proxy_edit_ = nullptr;
     nuski::ui::Label* auto_status_ = nullptr;
     std::string configured_proxy_url_;
+
+    // Tab 3: Whitelist
+    nuski::ui::LineEdit* whitelist_entry_ = nullptr;
+    nuski::ui::Label* whitelist_status_ = nullptr;
+    nuski::ui::Label* whitelist_summary_ = nullptr;
+    nuski::ui::FlexBox* whitelist_list_ = nullptr;
 };
 
 } // namespace spamkiller::ui

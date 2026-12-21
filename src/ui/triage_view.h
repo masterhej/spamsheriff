@@ -21,7 +21,7 @@ namespace spamkiller::ui {
 [[nodiscard]] std::string toSafeAsciiMultiline(std::string_view input, std::size_t max_chars = 65536U);
 
 // Virtualized queue table backed by lightweight RowSummary snapshots.
-// Bare triage shortcuts (A, H, S, Space) fire ONLY when this widget has keyboard focus
+// Bare triage shortcuts (A, H, S, I, W, Delete, Space) fire ONLY when this widget has keyboard focus
 // and no modifier keys are held.
 class QueueTableView : public nuski::ui::TableView {
 public:
@@ -44,6 +44,9 @@ public:
     nuski::Signal<int64_t> approveRequested;
     nuski::Signal<int64_t> holdRequested;
     nuski::Signal<int64_t> suppressRequested;
+    nuski::Signal<int64_t> ignoreRequested;
+    nuski::Signal<int64_t> whitelistRequested;
+    nuski::Signal<int64_t> deleteRequested;
     nuski::Signal<int64_t> toggleApproveHoldRequested;
 
     bool onKey(const nuski::window::KeyEvent& e, nuski::ui::UiContext& c) override;
@@ -67,6 +70,7 @@ public:
     static constexpr std::string_view kFilterHold = "filter:hold";
     static constexpr std::string_view kFilterReported = "filter:reported";
     static constexpr std::string_view kFilterFailed = "filter:failed";
+    static constexpr std::string_view kFilterIgnored = "filter:ignored";
 
     TriageView();
 
@@ -90,6 +94,9 @@ public:
     nuski::Signal<int64_t> approveRequested;
     nuski::Signal<int64_t> holdRequested;
     nuski::Signal<int64_t> suppressRequested;
+    nuski::Signal<int64_t> ignoreRequested;
+    nuski::Signal<int64_t> whitelistRequested;
+    nuski::Signal<int64_t> deleteRequested;
     nuski::Signal<int64_t> toggleApproveHoldRequested;
     nuski::Signal<std::string> filterChanged;
 
