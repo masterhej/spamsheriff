@@ -64,6 +64,7 @@ void printCliUsage(std::ostream& out) {
         << "Options:\n"
         << "  --analyze <path>              Analyze .eml/.mbox file or directory\n"
         << "  --dry-run                     Analyze and compose reports without sending SMTP\n"
+        << "  --resume                      Retry eligible reports and send approved reports\n"
         << "  --send                        Dispatch approved reports via configured SMTP profile\n"
         << "  --imap-pull                   Pull messages from configured IMAP profile\n"
         << "  --watch                       Monitor configured watch folder\n"
@@ -72,7 +73,7 @@ void printCliUsage(std::ostream& out) {
         << "  --data-dir <dir>              Override runtime state directory\n"
         << "  --json                        Emit machine-readable JSON output\n"
         << "  --opsec <passive|active>      Set OpSec mode (default: passive)\n"
-        << "  --smtp-profile <id>           Select SMTP profile ID for --send\n"
+        << "  --smtp-profile <id>           Select SMTP profile ID for --send or --resume\n"
         << "  --imap-profile <id>           Select IMAP profile ID for --imap-pull\n"
         << "  --imap-folder <name>          IMAP folder name for --imap-pull (default: INBOX)\n"
         << "  --watch-dir <dir>             Directory to watch for --watch\n"
@@ -89,6 +90,7 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
     parser.addFlag("dry-run");
     parser.addFlag("json");
     parser.addFlag("send");
+    parser.addFlag("resume");
     parser.addFlag("imap-pull");
     parser.addFlag("watch");
 
@@ -121,6 +123,7 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
     opts.dry_run = parsed.has("dry-run");
     opts.json_output = parsed.has("json");
     opts.send = parsed.has("send");
+    opts.resume = parsed.has("resume");
     opts.imap_pull = parsed.has("imap-pull");
     opts.watch = parsed.has("watch");
 
@@ -303,11 +306,24 @@ int runCli(
         }
     }
 
-    // 5. Optional SMTP dispatch (--send)
-    if (exit_code == 0 && opts.send) {
+    // 5. Optional SMTP dispatch
+    BatchDispatchSummary batch;
+    std::string resume_hint;
+    if (exit_code == 0 && (opts.send || opts.resume)) {
+        EngineObservers observers;
+        observers.on_batch_complete = [&](const BatchDispatchSummary& result) { batch = result; };
+        engine.setObservers(std::move(observers));
         std::string send_err;
-        const bool ok = engine.sendApprovedBatchSync(
-            opts.smtp_profile_id, opts.dry_run, &dispatch_results, &send_err);
+        const bool ok = opts.resume
+            ? engine.resumeFailedBatchSync(opts.smtp_profile_id, opts.dry_run, true, &dispatch_results, &send_err)
+            : engine.sendApprovedBatchSync(opts.smtp_profile_id, opts.dry_run, &dispatch_results, &send_err);
+        engine.setObservers({});
+        if (batch.quota_exceeded || batch.profile_paused) {
+            resume_hint = batch.quota_exceeded
+                ? "After the quota resets, run --resume --smtp-profile "
+                : "After reviewing the SMTP rejection, run --resume --smtp-profile ";
+            resume_hint += std::to_string(batch.profile_id);
+        }
         if (!ok) {
             stderr_stream << "Error: dispatch failed: " << send_err << "\n";
             exit_code = 1;
@@ -427,12 +443,20 @@ int runCli(
             do_obj.emplace("abuse_contact", core::sanitizeUtf8(d.abuse_contact));
             do_obj.emplace("dry_run", d.dry_run);
             do_obj.emplace("final_state", std::string(core::toString(d.smtp_result.final_state)));
+            do_obj.emplace("quota_exceeded", d.smtp_result.quota_exceeded);
+            do_obj.emplace("retry_after_seconds", d.smtp_result.retry_after_seconds);
             do_obj.emplace("smtp_code", static_cast<int64_t>(d.smtp_result.smtp_code));
             do_obj.emplace("enhanced_code", core::sanitizeUtf8(d.smtp_result.enhanced_code));
             do_obj.emplace("error_detail", core::sanitizeUtf8(d.smtp_result.error_detail));
             disp_arr.emplace_back(std::move(do_obj));
         }
         root.emplace("dispatches", std::move(disp_arr));
+        root.emplace("quota_exceeded", batch.quota_exceeded);
+        root.emplace("profile_paused", batch.profile_paused);
+        root.emplace("retry_after_seconds", batch.retry_after_seconds);
+        root.emplace("deferred_count", static_cast<int64_t>(batch.deferred_count));
+        root.emplace("pause_or_quota_detail", core::sanitizeUtf8(batch.pause_or_quota_detail));
+        if (!resume_hint.empty()) root.emplace("resume_hint", resume_hint);
 
         JsonValue::Object wm;
         wm.emplace("total_ip_lookups", static_cast<int64_t>(metrics.total_ip_lookups));
@@ -446,7 +470,16 @@ int runCli(
         stdout_stream << "SPAMKILLER " << SPAMKILLER_VERSION
                       << " | messages=" << rows.size()
                       << " | arf_written=" << arf_written
-                      << " | dispatches=" << dispatch_results.size() << "\n";
+                      << " | dispatches=" << dispatch_results.size();
+        if (opts.send || opts.resume) {
+            stdout_stream << " | quota_exceeded=" << (batch.quota_exceeded ? "true" : "false")
+                          << " | retry_after_seconds=" << batch.retry_after_seconds
+                          << " | deferred=" << batch.deferred_count;
+        }
+        stdout_stream << "\n";
+        if (!resume_hint.empty()) {
+            stdout_stream << batch.pause_or_quota_detail << "\n" << resume_hint << "\n";
+        }
     }
 
     engine.shutdown();

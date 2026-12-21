@@ -35,6 +35,7 @@ struct CliOptions {
 
     std::vector<std::filesystem::path> positional_paths;
     std::string parse_error;
+    bool resume = false;
 
     [[nodiscard]] bool ok() const noexcept { return parse_error.empty(); }
 
@@ -43,7 +44,7 @@ struct CliOptions {
                calibrate_mailhosts_dir.has_value() ||
                arf_out_dir.has_value() ||
                watch_dir.has_value() ||
-               dry_run || send || imap_pull || watch || json_output ||
+               dry_run || send || resume || imap_pull || watch || json_output ||
                !positional_paths.empty();
     }
 };

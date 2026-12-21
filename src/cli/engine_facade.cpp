@@ -985,6 +985,7 @@ bool EngineFacade::initialize(std::string* error) {
 
     {
         dispatch::SmtpPoolOptions sopts;
+        sopts.now_fn = [this] { return effectiveNowUtc(); };
         if (options_.smtp_tls_override.has_value()) {
             sopts.tls = *options_.smtp_tls_override;
         }
@@ -3934,12 +3935,79 @@ void EngineFacade::completeMessageWork(const std::string& sha256) {
     idle_cv_.notify_all();
 }
 
+bool EngineFacade::isSmtpProfilePaused(int64_t profile_id) const {
+    return smtp_pool_ && smtp_pool_->isProfilePaused(profile_id);
+}
+
+dispatch::SmtpRateLimit EngineFacade::effectiveSmtpRateLimit(int64_t profile_id) const {
+    const auto profile = store_.getProfile(profile_id);
+    if (!profile || !smtp_pool_) return {};
+    return smtp_pool_->effectiveRateLimit(profile_id, profile->rate_preset);
+}
+
+static std::string_view contactDomain(std::string_view contact) {
+    const auto at = contact.rfind('@');
+    return at == std::string_view::npos ? std::string_view{} : contact.substr(at + 1);
+}
+
+bool EngineFacade::isContactPermanentlySuppressed(std::string_view contact) const {
+    const auto domain = contactDomain(contact);
+    return store_.isSuppressed(contact) || (!domain.empty() && store_.isSuppressed(domain));
+}
+
+static bool protectedDecision(core::DecisionState state) {
+    using core::DecisionState;
+    return state == DecisionState::Accepted || state == DecisionState::DeliveryUnknown ||
+           state == DecisionState::Queued || state == DecisionState::Sending;
+}
+
+bool EngineFacade::hasProtectedOutbox(int64_t target_id) const {
+    for (const auto& row : store_.listOutboxForTarget(target_id)) {
+        if (protectedDecision(row.state)) return true;
+    }
+    return false;
+}
+
+std::vector<core::TargetRecord> EngineFacade::resumableTargets(
+    std::optional<int64_t> filter_msg_id, bool include_rejected) const {
+    using core::DecisionState;
+    std::vector<core::TargetRecord> targets;
+    for (auto state : {DecisionState::Deferred, DecisionState::Rejected, DecisionState::Suppressed}) {
+        if (!include_rejected && state == DecisionState::Rejected) continue;
+        for (auto& t : store_.listTargetsByState(state)) {
+            if ((filter_msg_id && t.msg_id != *filter_msg_id) || t.abuse_contact.empty() ||
+                t.contact_kind == core::ContactKind::WebformDossier ||
+                isContactPermanentlySuppressed(t.abuse_contact) || hasProtectedOutbox(t.id)) continue;
+            targets.push_back(std::move(t));
+        }
+    }
+    return targets;
+}
+
+std::size_t EngineFacade::resumableTargetCount(std::optional<int64_t> filter_msg_id) const {
+    return resumableTargets(filter_msg_id, true).size();
+}
+
 void EngineFacade::approveTarget(int64_t target_id) {
     const auto target = store_.getTargetById(target_id);
     if (!target.has_value()) {
         return;
     }
-    if (store_.updateTargetDecision(target_id, core::DecisionState::Approved)) {
+    using core::DecisionState;
+    const auto state = target->decision_state;
+    if (protectedDecision(state) || hasProtectedOutbox(target_id)) return;
+    if (state == DecisionState::Suppressed && isContactPermanentlySuppressed(target->abuse_contact)) {
+        const auto domain = contactDomain(target->abuse_contact);
+        (void)store_.removeSuppression(target->abuse_contact);
+        if (!domain.empty()) (void)store_.removeSuppression(domain);
+        refreshConfigCachesFromStore();
+    }
+    if (store_.updateTargetDecision(target_id, DecisionState::Approved)) {
+        if (state == DecisionState::Suppressed || state == DecisionState::Deferred ||
+            state == DecisionState::Rejected) {
+            std::lock_guard<std::mutex> guard(cooldown_mu_);
+            retry_targets_.insert(target_id);
+        }
         updateRowSummaryForMessage(target->msg_id);
         notifyRowsChanged();
     }
@@ -3972,47 +4040,36 @@ void EngineFacade::suppressContact(
 }
 
 void EngineFacade::sendApprovedBatch(int64_t smtp_profile_id, bool dry_run) {
-    if (!initialized_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (!dispatch_lane_) {
-        return;
-    }
-    try {
-        (void)dispatch_lane_->submit([this, smtp_profile_id, dry_run]() {
-            if (!shutting_down_.load(std::memory_order_acquire)) {
-                (void)sendApprovedBatchSync(smtp_profile_id, dry_run);
-            }
-        });
-    } catch (const std::length_error&) {
-        auto alive = alive_flag_;
-        (void)reactor_.callAfter(std::chrono::milliseconds(25), [this, alive, smtp_profile_id, dry_run]() {
-            if (alive->load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
-                sendApprovedBatch(smtp_profile_id, dry_run);
-            }
-        });
-    } catch (...) {
-    }
+    scheduleBatch(smtp_profile_id, dry_run, std::nullopt, false, false);
 }
 
 void EngineFacade::sendApprovedForMessage(int64_t msg_id, int64_t smtp_profile_id, bool dry_run) {
-    if (!initialized_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (!dispatch_lane_) {
-        return;
-    }
+    scheduleBatch(smtp_profile_id, dry_run, msg_id, false, false);
+}
+
+void EngineFacade::resumeFailedBatch(int64_t smtp_profile_id, bool dry_run, bool include_rejected) {
+    scheduleBatch(smtp_profile_id, dry_run, std::nullopt, true, include_rejected);
+}
+
+void EngineFacade::resumeFailedForMessage(
+    int64_t msg_id, int64_t smtp_profile_id, bool dry_run, bool include_rejected) {
+    scheduleBatch(smtp_profile_id, dry_run, msg_id, true, include_rejected);
+}
+
+void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
+                                 bool resume, bool include_rejected) {
+    if (!initialized_.load() || shutting_down_.load() || !dispatch_lane_) return;
     try {
-        (void)dispatch_lane_->submit([this, msg_id, smtp_profile_id, dry_run]() {
-            if (!shutting_down_.load(std::memory_order_acquire)) {
-                (void)sendApprovedBatchSync(smtp_profile_id, dry_run, nullptr, nullptr, msg_id);
+        (void)dispatch_lane_->submit([=, this] {
+            if (!shutting_down_.load()) {
+                (void)dispatchBatchSync(profile_id, dry_run, nullptr, nullptr, filter_msg_id, resume, include_rejected);
             }
         });
     } catch (const std::length_error&) {
         auto alive = alive_flag_;
-        (void)reactor_.callAfter(std::chrono::milliseconds(25), [this, alive, msg_id, smtp_profile_id, dry_run]() {
-            if (alive->load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
-                sendApprovedForMessage(msg_id, smtp_profile_id, dry_run);
+        (void)reactor_.callAfter(std::chrono::milliseconds(25), [=, this] {
+            if (alive->load() && !shutting_down_.load()) {
+                scheduleBatch(profile_id, dry_run, filter_msg_id, resume, include_rejected);
             }
         });
     } catch (...) {
@@ -4298,12 +4355,35 @@ bool EngineFacade::sendApprovedBatchSync(
     std::vector<DispatchItemResult>* results_out,
     std::string* error,
     std::optional<int64_t> filter_msg_id) {
+    return dispatchBatchSync(profile_id, dry_run, results_out, error, filter_msg_id, false, false);
+}
+
+bool EngineFacade::resumeFailedBatchSync(
+    int64_t profile_id, bool dry_run, bool include_rejected,
+    std::vector<DispatchItemResult>* results_out, std::string* error, std::optional<int64_t> filter_msg_id) {
+    return dispatchBatchSync(profile_id, dry_run, results_out, error, filter_msg_id, true, include_rejected);
+}
+
+bool EngineFacade::dispatchBatchSync(
+    int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
+    std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected) {
     if (!initialized_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
             *error = "engine is not initialized";
         }
         return false;
     }
+
+    BatchDispatchSummary summary;
+    summary.profile_id = profile_id;
+    auto complete = [&] {
+        decltype(EngineObservers::on_batch_complete) cb;
+        {
+            std::lock_guard<std::mutex> guard(observers_mu_);
+            cb = observers_.on_batch_complete;
+        }
+        if (cb) cb(summary);
+    };
 
     auto collectApprovedTargets = [&]() {
         auto list = store_.listTargetsByState(core::DecisionState::Approved);
@@ -4315,10 +4395,16 @@ bool EngineFacade::sendApprovedBatchSync(
                 }),
                 list.end());
         }
+        std::erase_if(list, [&](const auto& t) { return hasProtectedOutbox(t.id); });
+        if (resume && dry_run) {
+            const auto retries = resumableTargets(filter_msg_id, include_rejected);
+            list.insert(list.end(), retries.begin(), retries.end());
+        }
         return list;
     };
 
     auto appendSkippedResult = [&](const core::TargetRecord& target, std::string detail) {
+        ++summary.skipped_count;
         if (results_out == nullptr) {
             return;
         }
@@ -4338,6 +4424,7 @@ bool EngineFacade::sendApprovedBatchSync(
         const auto approved = collectApprovedTargets();
         for (const auto& t : approved) {
             if (t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty()) {
+                ++summary.skipped_count;
                 continue;
             }
             const auto arf = buildArfForTarget(t.id, std::nullopt, true, false, profile_id);
@@ -4350,6 +4437,8 @@ bool EngineFacade::sendApprovedBatchSync(
             item.smtp_result.redacted_transcript = arf.ok
                 ? ("dry-run: composed ARF " + arf.arf_message_id)
                 : ("dry-run: ARF build failed: " + arf.error);
+            if (arf.ok) ++summary.skipped_count;
+            else ++summary.deferred_count;
             if (!arf.ok) {
                 item.smtp_result.error_detail = arf.error;
             }
@@ -4357,6 +4446,7 @@ bool EngineFacade::sendApprovedBatchSync(
                 results_out->push_back(std::move(item));
             }
         }
+        complete();
         return true;
     }
 
@@ -4397,7 +4487,17 @@ bool EngineFacade::sendApprovedBatchSync(
     }
 
     // Recover any crash-orphaned SENDING rows under the held lock.
-    (void)store_.recoverOrphanedSending(lock);
+    if (!store_.recoverOrphanedSending(lock, error)) return false;
+    summary.profile_id = profile->id;
+    if (resume) {
+        smtp_pool_->resumeProfile(profile->id, true);
+        for (const auto& t : resumableTargets(filter_msg_id, include_rejected)) {
+            if (!store_.updateTargetDecision(t.id, core::DecisionState::Approved, std::nullopt, error)) return false;
+            updateRowSummaryForMessage(t.msg_id);
+            std::lock_guard<std::mutex> guard(cooldown_mu_);
+            retry_targets_.insert(t.id);
+        }
+    }
 
     struct DigestGroup {
         std::string abuse_contact;
@@ -4417,9 +4517,10 @@ bool EngineFacade::sendApprovedBatchSync(
 
     for (const auto& t : approved) {
         if (t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty()) {
+            ++summary.skipped_count;
             continue;
         }
-        if (store_.isSuppressed(t.abuse_contact)) {
+        if (isContactPermanentlySuppressed(t.abuse_contact)) {
             if (store_.updateTargetDecision(t.id, core::DecisionState::Suppressed)) {
                 updateRowSummaryForMessage(t.msg_id);
             }
@@ -4455,13 +4556,17 @@ bool EngineFacade::sendApprovedBatchSync(
         dispatch::CooldownCoalescer::Decision cd;
         {
             std::lock_guard<std::mutex> cd_lock(cooldown_mu_);
-            cd = cooldown_.evaluateAndRecord(
-                t.abuse_contact,
-                campaign_id,
-                t.abuse_contact + "|" + std::string(core::toString(t.role)) + "|" + std::to_string(t.msg_id),
-                t.frozen_evidence_sha256.empty() ? std::to_string(t.id) : t.frozen_evidence_sha256,
-                now_utc,
-                sample);
+            if (retry_targets_.contains(t.id)) {
+                cd.action = dispatch::CooldownCoalescer::Action::SendIndividual;
+            } else {
+                cd = cooldown_.evaluateAndRecord(
+                    t.abuse_contact,
+                    campaign_id,
+                    t.abuse_contact + "|" + std::string(core::toString(t.role)) + "|" + std::to_string(t.msg_id),
+                    t.frozen_evidence_sha256.empty() ? std::to_string(t.id) : t.frozen_evidence_sha256,
+                    now_utc,
+                    sample);
+            }
         }
 
         if (cd.action == dispatch::CooldownCoalescer::Action::Suppress) {
@@ -4641,6 +4746,13 @@ bool EngineFacade::sendApprovedBatchSync(
             });
 
         auto [outbox_id, smtp_res] = fut.get();
+        summary.profile_paused = smtp_res.profile_paused || smtp_pool_->isProfilePaused(profile->id);
+        summary.quota_exceeded = smtp_res.quota_exceeded;
+        if (summary.profile_paused || summary.quota_exceeded) {
+            summary.retry_after_seconds = smtp_res.retry_after_seconds;
+            summary.pause_or_quota_detail = smtp_res.error_detail.empty()
+                ? "SMTP profile paused" : smtp_res.error_detail;
+        }
         if (!outbox_id.has_value()) {
             break;
         }
@@ -4669,6 +4781,19 @@ bool EngineFacade::sendApprovedBatchSync(
         const core::DecisionState final_state = smtp_res.delivery_unknown
             ? core::DecisionState::DeliveryUnknown
             : smtp_res.final_state;
+
+        const auto count = std::max<std::size_t>(1, affected_targets.size());
+        switch (final_state) {
+            case core::DecisionState::Accepted: summary.sent_count += count; break;
+            case core::DecisionState::Deferred: summary.deferred_count += count; break;
+            case core::DecisionState::Rejected: summary.rejected_count += count; break;
+            case core::DecisionState::DeliveryUnknown: summary.delivery_unknown_count += count; break;
+            default: summary.skipped_count += count; break;
+        }
+        {
+            std::lock_guard<std::mutex> guard(cooldown_mu_);
+            for (const auto& t : affected_targets) retry_targets_.erase(t.id);
+        }
 
         std::vector<int64_t> affected_msg_ids;
         for (const auto& target : affected_targets) {
@@ -4711,13 +4836,39 @@ bool EngineFacade::sendApprovedBatchSync(
             results_out->push_back(std::move(item));
         }
 
-        if (smtp_pool_->isProfilePaused(profile->id)) {
-            break;
-        }
+        if (summary.quota_exceeded || summary.profile_paused) break;
     }
 
+    if (summary.quota_exceeded || summary.profile_paused) {
+        std::vector<int64_t> deferred;
+        if (!store_.deferQueuedOutboxForProfile(
+                profile->id, lock, summary.pause_or_quota_detail, &deferred, error)) return false;
+
+        // Only the representative of a digest has an outbox row.
+        std::unordered_set<int64_t> ids(deferred.begin(), deferred.end());
+        for (const auto& [outbox_id, members] : targets_by_outbox) {
+            (void)outbox_id;
+            if (!members.empty() && ids.contains(members.front().id)) {
+                for (const auto& member : members) ids.insert(member.id);
+            }
+        }
+        std::unordered_set<int64_t> messages;
+        for (auto id : ids) {
+            const auto t = store_.getTargetById(id);
+            if (!t || t->decision_state == core::DecisionState::Accepted ||
+                t->decision_state == core::DecisionState::DeliveryUnknown) continue;
+            if (!store_.updateTargetDecision(id, core::DecisionState::Deferred, std::nullopt, error)) return false;
+            messages.insert(t->msg_id);
+            ++summary.deferred_count;
+        }
+        for (auto msg_id : messages) {
+            persistMessageStateAfterDispatch(msg_id);
+            updateRowSummaryForMessage(msg_id);
+        }
+    }
     notifyRowsChanged();
     lock.release();
+    complete();
     return true;
 }
 

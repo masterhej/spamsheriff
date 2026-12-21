@@ -61,9 +61,9 @@ struct SmtpReply {
 [[nodiscard]] SmtpReply tryParseSmtpReply(std::string& buffer);
 
 struct SmtpRateLimit {
-    int64_t per_minute = 6;
-    int64_t per_hour = 30;
-    int64_t per_day = 150;
+    int64_t per_minute = 20;
+    int64_t per_hour = 150;
+    int64_t per_day = 600;
 };
 
 [[nodiscard]] SmtpRateLimit rateLimitForPreset(std::string_view preset) noexcept;
@@ -130,6 +130,8 @@ struct SmtpSendResult {
     bool profile_paused = false;
     bool suggest_headers_only_fallback = false;
     std::size_t discarded_pre_tls_bytes = 0;
+    bool quota_exceeded = false;
+    int64_t retry_after_seconds = 0;
 };
 
 // Non-blocking OpenSSL TLS 1.2+/1.3 pooled SMTP client driven strictly on net::NetReactor.
@@ -166,7 +168,7 @@ public:
 
     // Profile pause & adaptive rate-halving state inspection / management.
     [[nodiscard]] bool isProfilePaused(int64_t profile_id) const;
-    void resumeProfile(int64_t profile_id);
+    void resumeProfile(int64_t profile_id, bool reset_rate_backoff = false);
     [[nodiscard]] SmtpRateLimit effectiveRateLimit(int64_t profile_id, std::string_view preset) const;
     [[nodiscard]] std::chrono::milliseconds postDataTimeout() const noexcept;
 

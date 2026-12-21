@@ -1039,6 +1039,14 @@ void testConcurrentTwoProcessDispatchRace() {
     CHECK(JsonValue::parse(r1.stdout_text).has_value());
     CHECK(JsonValue::parse(r2.stdout_text).has_value());
 
+    auto resume_args = send_args;
+    resume_args[2] = "--resume";
+    auto retry = spawnHeadlessProcess(SPAMKILLER_CLI_BIN, resume_args, {});
+    const auto resumed = waitHeadlessProcess(retry);
+    CHECK(resumed.exit_code == 0);
+    CHECK(resumed.stdout_text.find("quota_exceeded") != std::string::npos);
+    CHECK(resumed.stdout_text.find("retry_after_seconds") != std::string::npos);
+
     // Exactly ONE SMTP delivery must have occurred across both racing processes!
     const auto delivered = smtp_server.receivedMessages();
     CHECK(delivered.size() == 1U);
@@ -1159,6 +1167,8 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     CHECK(target_ids.size() == 4U);
 
     cli::EngineOptions opts;
+    constexpr int64_t quota_now = 1766001026;
+    opts.evaluation_time_override = quota_now;
     opts.data_dir = data_dir;
     opts.auto_start_whodis = false;
     dispatch::TlsClientConfig tls_cfg;
@@ -1221,6 +1231,70 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
         CHECK(part3_count == 1U);
     }
     CHECK(found_digest_delivery);
+
+    auto& db = engine.store();
+    engine.approveTarget(target_ids.front());
+    CHECK(db.getTargetById(target_ids.front())->decision_state == core::DecisionState::Accepted);
+    auto seed = *db.getTargetById(target_ids.front());
+    auto add_target = [&](std::string contact, core::DecisionState state) {
+        seed.id = 0;
+        seed.abuse_contact = std::move(contact);
+        seed.decision_state = state;
+        seed.frozen_evidence_sha256 = core::sha256Hex(seed.abuse_contact);
+        return db.insertTarget(seed).value_or(0);
+    };
+    const auto first = add_target("one@quota.example", core::DecisionState::Approved);
+    const auto second = add_target("two@quota.example", core::DecisionState::Approved);
+    CHECK(db.incrementSmtpQuota(profile1_id, "minute", quota_now / 60, 60));
+    cli::BatchDispatchSummary summary;
+    int completions = 0;
+    cli::EngineObservers observers;
+    observers.on_batch_complete = [&](const auto& result) {
+        summary = result;
+        ++completions;
+    };
+    engine.setObservers(std::move(observers));
+    results.clear();
+    CHECK(engine.sendApprovedBatchSync(profile1_id, false, &results));
+    CHECK(completions == 1 && summary.quota_exceeded && summary.deferred_count == 2);
+    CHECK(summary.retry_after_seconds == 60 - quota_now % 60);
+    CHECK(results.size() == 1 && results.front().smtp_result.quota_exceeded);
+    CHECK(db.getTargetById(first)->decision_state == core::DecisionState::Deferred);
+    CHECK(db.getTargetById(second)->decision_state == core::DecisionState::Deferred);
+    CHECK(db.listOutboxForTarget(first).front().attempts + db.listOutboxForTarget(second).front().attempts == 1);
+    CHECK(engine.resumableTargetCount(seed.msg_id) == 2);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, true));
+    CHECK(engine.resumableTargetCount() == 2);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false));
+    CHECK(summary.sent_count == 2 && !summary.quota_exceeded);
+    CHECK(engine.resumableTargetCount() == 0);
+
+    const auto cooldown = add_target("one@quota.example", core::DecisionState::Approved);
+    CHECK(engine.sendApprovedBatchSync(profile2_id, false));
+    CHECK(db.getTargetById(cooldown)->decision_state == core::DecisionState::Suppressed);
+    const auto blocked = add_target("desk@blocked.example", core::DecisionState::Suppressed);
+    engine.suppressContact("blocked.example", "domain", "operator");
+    const auto unknown = add_target("desk@unknown.example", core::DecisionState::DeliveryUnknown);
+    engine.approveTarget(unknown);
+    CHECK(db.getTargetById(unknown)->decision_state == core::DecisionState::DeliveryUnknown);
+    CHECK(engine.resumableTargetCount() == 1);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false));
+    CHECK(db.getTargetById(cooldown)->decision_state == core::DecisionState::Accepted);
+    CHECK(db.getTargetById(blocked)->decision_state == core::DecisionState::Suppressed);
+    engine.approveTarget(blocked);
+    CHECK(!engine.isContactPermanentlySuppressed("desk@blocked.example"));
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false));
+    CHECK(db.getTargetById(blocked)->decision_state == core::DecisionState::Accepted);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false));
+    CHECK(smtp_server.receivedMessages().size() == delivered.size() + 4);
+
+    const auto rejected = add_target("desk@retry.example", core::DecisionState::Rejected);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false, false));
+    CHECK(db.getTargetById(rejected)->decision_state == core::DecisionState::Rejected);
+    CHECK(engine.resumeFailedBatchSync(profile2_id, false, true, nullptr, nullptr, seed.msg_id));
+    CHECK(db.getTargetById(rejected)->decision_state == core::DecisionState::Accepted);
+    CHECK(smtp_server.receivedMessages().size() == delivered.size() + 5);
+    engine.setObservers({});
 
     // Missing original blobs must fail closed: no synthetic placeholder report is built or sent.
     int64_t missing_target_id = 0;

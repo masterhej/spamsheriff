@@ -734,12 +734,13 @@ void testSmtpPoolLoopback() {
             return f.get();
         };
 
-        // 421 rate halving: 6/min -> 3/min
-        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_minute == 6);
+        // 421 rate halving: 20/min -> 10/min
+        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_minute == 20);
         const auto r421 = sendSync("a@target.example");
         CHECK(r421.final_state == core::DecisionState::Deferred);
         CHECK(r421.rate_halved);
-        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_minute == 3);
+        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_minute == 10);
+        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_hour == 75);
 
         // 5.1.1 recipient bounce -> suppresses contact, keeps profile active!
         const auto r511 = sendSync("deadbox@target.example");
@@ -775,7 +776,23 @@ void testSmtpPoolLoopback() {
         pool.resumeProfile(prof.id);
         CHECK(!pool.isProfilePaused(prof.id));
 
-        // Use a dedicated high-quota preset for outbox/canary tests so prior 3 sends don't hit halved 3/min quota.
+        CHECK(pool.effectiveRateLimit(prof.id, "consumer").per_minute == 10);
+        pool.resumeProfile(prof.id, true);
+        prof.rate_preset = "consumer";
+        CHECK(pool.effectiveRateLimit(prof.id, prof.rate_preset).per_minute == 20);
+        const auto now = opts.now_fn();
+        CHECK(store.incrementSmtpQuota(prof.id, "minute", now / 60, 15));
+        const auto blocked = sendSync("quota@target.example");
+        CHECK(blocked.quota_exceeded && blocked.retry_after_seconds == 60 - now % 60);
+        CHECK(blocked.error_detail.find("20/min") != std::string::npos);
+        CHECK(store.getSmtpQuota(prof.id, "minute", now / 60) == 20);
+        CHECK(store.incrementSmtpQuota(prof.id, "hour", now / 3600, 145));
+        const auto hourly = sendSync("quota@target.example");
+        CHECK(hourly.quota_exceeded && hourly.retry_after_seconds == 3600 - now % 3600);
+        CHECK(store.incrementSmtpQuota(prof.id, "day", now / 86400, 595));
+        const auto daily = sendSync("quota@target.example");
+        CHECK(daily.quota_exceeded && daily.retry_after_seconds == 86400 - now % 86400);
+
         prof.rate_preset = "dedicated";
 
         core::MessageRecord msg_rec;

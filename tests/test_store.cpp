@@ -1215,6 +1215,19 @@ void testSplitSqliteStoreAndDispatchLock() {
         o1.dedup_key = "dedup:abuse@example-host.net:198.51.100.77";
         o1.state = DecisionState::Queued;
         o1.created_at = 1700001000;
+        auto pending = o1;
+        pending.arf_message_id = "<pending@reports.example>";
+        pending.redacted_transcript = "queued";
+        const auto pending_id = store.enqueueOutbox(pending, &err);
+        CHECK(pending_id.has_value());
+        DispatchLock unlocked(store.dispatchLockPath());
+        std::vector<int64_t> deferred_ids;
+        CHECK(!store.deferQueuedOutboxForProfile(*smtp_id, unlocked, "quota", &deferred_ids, &err));
+        CHECK(store.deferQueuedOutboxForProfile(*smtp_id, lock1, "quota", &deferred_ids, &err));
+        CHECK(deferred_ids == std::vector<int64_t>{*target_id});
+        const auto pending_row = store.getOutboxById(pending_id.value_or(0));
+        CHECK(pending_row && pending_row->state == DecisionState::Deferred && pending_row->attempts == 0);
+        CHECK(pending_row && pending_row->redacted_transcript == "queued\nquota");
         const auto o1_id = store.enqueueOutbox(o1, &err);
         CHECK(o1_id.has_value());
 
@@ -1253,6 +1266,8 @@ void testSplitSqliteStoreAndDispatchLock() {
         // Terminal DELIVERY_UNKNOWN MUST NOT revert to QUEUED or SENDING via updateOutboxState()
         CHECK(!store.updateOutboxState(*o2_id, DecisionState::Queued, 0, "", 0, &err));
         CHECK(!store.updateOutboxState(*o2_id, DecisionState::Sending, 0, "", 0, &err));
+        CHECK(store.deferQueuedOutboxForProfile(*smtp_id, lock2, "quota", &deferred_ids, &err));
+        CHECK(deferred_ids.empty());
         const auto still_unknown = store.getOutboxById(*o2_id);
         CHECK(still_unknown.has_value() && still_unknown->state == DecisionState::DeliveryUnknown);
 

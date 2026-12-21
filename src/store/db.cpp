@@ -427,7 +427,7 @@ bool isAllowedOutboxTransition(core::DecisionState from, core::DecisionState to)
         case DecisionState::Approved:
             return to == DecisionState::Queued;
         case DecisionState::Queued:
-            return false;
+            return to == DecisionState::Deferred;
         case DecisionState::Sending:
             return to == DecisionState::Accepted ||
                    to == DecisionState::Deferred ||
@@ -1753,6 +1753,40 @@ std::optional<core::OutboxDispatchRecord> Store::claimNextOutbox(
         setError(error, std::move(local_err));
     }
     return res;
+}
+
+bool Store::deferQueuedOutboxForProfile(
+    int64_t profile_id,
+    DispatchLock& held_lock,
+    std::string_view reason,
+    std::vector<int64_t>* deferred_target_ids,
+    std::string* error) {
+    clearError(error);
+    if (deferred_target_ids) deferred_target_ids->clear();
+    if (!validateDispatchLock(held_lock, error)) return false;
+    const auto safe_reason = core::sanitizeUtf8(reason);
+    return runOnStateLane([&]() {
+        auto stmt = prepareStmt(state_db_,
+            "UPDATE outbox_dispatches SET state = 'DEFERRED', "
+            "redacted_transcript = redacted_transcript || "
+            "CASE WHEN redacted_transcript = '' THEN '' ELSE char(10) END || ?2 "
+            "WHERE profile_id = ?1 AND state = 'QUEUED' AND attempts = 0 RETURNING target_id;",
+            error);
+        if (!stmt || !validateDispatchLock(held_lock, error)) return false;
+        sqlite3_bind_int64(stmt.get(), 1, profile_id);
+        sqlite3_bind_text(stmt.get(), 2, safe_reason.data(), static_cast<int>(safe_reason.size()), SQLITE_TRANSIENT);
+        std::vector<int64_t> ids;
+        int rc;
+        while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+            ids.push_back(sqlite3_column_int64(stmt.get(), 0));
+        }
+        if (rc != SQLITE_DONE) {
+            setError(error, sqlite3_errmsg(state_db_));
+            return false;
+        }
+        if (deferred_target_ids) *deferred_target_ids = std::move(ids);
+        return true;
+    }, error);
 }
 
 bool Store::updateOutboxState(

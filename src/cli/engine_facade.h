@@ -65,10 +65,24 @@ struct EngineOptions {
     std::optional<int64_t> evaluation_time_override;
 };
 
+struct BatchDispatchSummary {
+    int64_t profile_id = 0;
+    std::size_t sent_count = 0;
+    std::size_t deferred_count = 0;
+    std::size_t rejected_count = 0;
+    std::size_t delivery_unknown_count = 0;
+    std::size_t skipped_count = 0;
+    bool quota_exceeded = false;
+    bool profile_paused = false;
+    int64_t retry_after_seconds = 0;
+    std::string pause_or_quota_detail;
+};
+
 struct EngineObservers {
     std::function<void(std::vector<core::RowSummary>)> on_rows_changed;
     std::function<void(std::string)> on_transcript_line;
     std::function<void(int64_t target_id, dispatch::SmtpSendResult)> on_dispatch_complete;
+    std::function<void(const BatchDispatchSummary&)> on_batch_complete{};
 };
 
 struct WhodisMetrics {
@@ -155,6 +169,19 @@ public:
     [[nodiscard]] bool sendApprovedBatchSync(
         int64_t profile_id,
         bool dry_run,
+        std::vector<DispatchItemResult>* results_out = nullptr,
+        std::string* error = nullptr,
+        std::optional<int64_t> filter_msg_id = std::nullopt);
+
+    [[nodiscard]] bool isSmtpProfilePaused(int64_t profile_id) const;
+    [[nodiscard]] dispatch::SmtpRateLimit effectiveSmtpRateLimit(int64_t profile_id) const;
+    [[nodiscard]] bool isContactPermanentlySuppressed(std::string_view contact) const;
+    [[nodiscard]] std::size_t resumableTargetCount(std::optional<int64_t> filter_msg_id = std::nullopt) const;
+    void resumeFailedBatch(int64_t smtp_profile_id, bool dry_run = false, bool include_rejected = true);
+    void resumeFailedForMessage(int64_t msg_id, int64_t smtp_profile_id, bool dry_run = false,
+                                bool include_rejected = true);
+    [[nodiscard]] bool resumeFailedBatchSync(
+        int64_t profile_id, bool dry_run, bool include_rejected = true,
         std::vector<DispatchItemResult>* results_out = nullptr,
         std::string* error = nullptr,
         std::optional<int64_t> filter_msg_id = std::nullopt);
@@ -268,6 +295,15 @@ public:
     [[nodiscard]] core::SecretVault& vault() noexcept { return vault_; }
 
 private:
+    [[nodiscard]] bool hasProtectedOutbox(int64_t target_id) const;
+    [[nodiscard]] std::vector<core::TargetRecord> resumableTargets(
+        std::optional<int64_t> filter_msg_id, bool include_rejected) const;
+    void scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
+                       bool resume, bool include_rejected);
+    bool dispatchBatchSync(int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
+                           std::string* error, std::optional<int64_t> filter_msg_id,
+                           bool resume, bool include_rejected);
+
     struct PendingIntakeItem {
         enum class Kind { EmlFile, MboxFile, RawBytes };
         Kind kind = Kind::RawBytes;
@@ -429,6 +465,7 @@ private:
 
     mutable std::mutex cooldown_mu_;
     dispatch::CooldownCoalescer cooldown_;
+    std::unordered_set<int64_t> retry_targets_;
 
     // Cached config snapshots (updated by CRUD methods)
     mutable std::mutex config_mu_;

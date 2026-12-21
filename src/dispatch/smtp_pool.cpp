@@ -416,14 +416,13 @@ SmtpReply tryParseSmtpReply(std::string& buffer) {
 }
 
 SmtpRateLimit rateLimitForPreset(std::string_view preset) noexcept {
-    if (preset == "dedicated" || preset == "high") {
+    if (preset == "dedicated" || preset == "high" || preset == "high_volume") {
         return SmtpRateLimit{60, 600, 5000};
     }
     if (preset == "unlimited_test") {
         return SmtpRateLimit{100000, 100000, 100000};
     }
-    // Default consumer preset: 6/min, 30/hr, 150/day
-    return SmtpRateLimit{6, 30, 150};
+    return SmtpRateLimit{};
 }
 
 // --- SmtpPool Implementation ---
@@ -545,7 +544,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         return base;
     }
 
-    bool checkAndConsumeQuota(store::Store* store, const core::ProfileRecord& profile, std::string* err) {
+    bool checkAndConsumeQuota(store::Store* store, const core::ProfileRecord& profile, SmtpSendResult& result) {
+        auto* err = &result.error_detail;
         if (store == nullptr) return true;
         if (!store->isOpen()) {
             *err = "SMTP quota store closed";
@@ -557,18 +557,22 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         const int64_t day_bucket = now / 86400;
         const SmtpRateLimit lim = getEffectiveLimit(profile.id, profile.rate_preset);
 
-        if (store->getSmtpQuota(profile.id, "minute", min_bucket) >= lim.per_minute) {
-            if (err != nullptr) *err = "SMTP per-minute quota exceeded";
+        auto blocked = [&](const char* window, int64_t limit, const char* unit, int64_t seconds) {
+            result.quota_exceeded = true;
+            result.retry_after_seconds = seconds - now % seconds;
+            result.error_detail = std::string("SMTP per-") + window + " quota reached (" +
+                std::to_string(limit) + "/" + unit + ") - retry in " +
+                std::to_string(result.retry_after_seconds) + "s";
+            result.redacted_transcript = result.error_detail;
             return false;
-        }
-        if (store->getSmtpQuota(profile.id, "hour", hr_bucket) >= lim.per_hour) {
-            if (err != nullptr) *err = "SMTP per-hour quota exceeded";
-            return false;
-        }
-        if (store->getSmtpQuota(profile.id, "day", day_bucket) >= lim.per_day) {
-            if (err != nullptr) *err = "SMTP per-day quota exceeded";
-            return false;
-        }
+        };
+        // Prefer the longest exhausted window so a retry can actually proceed.
+        if (store->getSmtpQuota(profile.id, "day", day_bucket) >= lim.per_day)
+            return blocked("day", lim.per_day, "day", 86400);
+        if (store->getSmtpQuota(profile.id, "hour", hr_bucket) >= lim.per_hour)
+            return blocked("hour", lim.per_hour, "hr", 3600);
+        if (store->getSmtpQuota(profile.id, "minute", min_bucket) >= lim.per_minute)
+            return blocked("minute", lim.per_minute, "min", 60);
         return store->incrementSmtpQuota(profile.id, "minute", min_bucket, 1, err) &&
                store->incrementSmtpQuota(profile.id, "hour", hr_bucket, 1, err) &&
                store->incrementSmtpQuota(profile.id, "day", day_bucket, 1, err);
@@ -1452,11 +1456,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             }
 
             // Check persistent smtp_quota token bucket if Store* is attached.
-            std::string quota_err;
-            if (!checkAndConsumeQuota(job.store, job.req.profile, &quota_err)) {
-                SmtpSendResult res;
-                res.final_state = core::DecisionState::Deferred;
-                res.error_detail = std::move(quota_err);
+            SmtpSendResult res;
+            if (!checkAndConsumeQuota(job.store, job.req.profile, res)) {
                 core::cleanseString(job.req.secret);
                 if (job.cb) job.cb(std::move(res));
                 pumpNext(conn);
@@ -1663,9 +1664,11 @@ bool SmtpPool::isProfilePaused(int64_t profile_id) const {
     return it != impl_->policy_states.end() && it->second.paused;
 }
 
-void SmtpPool::resumeProfile(int64_t profile_id) {
+void SmtpPool::resumeProfile(int64_t profile_id, bool reset_rate_backoff) {
     std::lock_guard<std::mutex> lock(impl_->policy_mu);
-    impl_->policy_states[profile_id].paused = false;
+    auto& policy = impl_->policy_states[profile_id];
+    policy.paused = false;
+    if (reset_rate_backoff) policy.rate_halvings = 0;
 }
 
 SmtpRateLimit SmtpPool::effectiveRateLimit(int64_t profile_id, std::string_view preset) const {

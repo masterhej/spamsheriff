@@ -229,6 +229,13 @@ public:
         DispatchLock& held_lock,
         std::string* error = nullptr);
 
+    [[nodiscard]] bool deferQueuedOutboxForProfile(
+        int64_t profile_id,
+        DispatchLock& held_lock,
+        std::string_view reason,
+        std::vector<int64_t>* deferred_target_ids = nullptr,
+        std::string* error = nullptr);
+
     [[nodiscard]] bool updateOutboxState(
         int64_t outbox_id,
         core::DecisionState new_state,
