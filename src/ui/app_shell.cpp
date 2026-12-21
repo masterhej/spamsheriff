@@ -2,6 +2,7 @@
 
 #include "core/sanitize.h"
 
+#include <nuski/a11y/platform_a11y.h>
 #include <nuski/gfx/draw_list.h>
 #include <nuski/gfx/font.h>
 #include <nuski/gpu/gpu_presenter.h>
@@ -9,12 +10,42 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <utility>
 
 namespace spamkiller::ui {
 namespace {
+
+void configureMonospaceFont(nuski::ui::UiContext& ctx) {
+    auto candidates = nuski::gfx::discoverSystemFonts();
+    std::erase_if(candidates, [](const auto& font) {
+        const auto family = core::toLowerAscii(font.names.family);
+        return family.find("mono") == std::string::npos && family != "consolas" && family != "menlo" &&
+               family != "courier" && family != "courier new" && family != "cascadia code" &&
+               family != "fira code";
+    });
+    std::ranges::stable_sort(candidates, {}, [](const auto& font) {
+        return std::pair{font.names.italic, std::abs(int(font.names.weight) - 400)};
+    });
+    for (const auto& font : candidates) {
+        auto face = nuski::gfx::FontFace::loadFile(font.path, font.face_index);
+        if (!face) continue;
+        const auto narrow = face->glyphId(U'i');
+        const auto wide = face->glyphId(U'W');
+        if (narrow && wide && face->glyphMetrics(narrow).advance == face->glyphMetrics(wide).advance) {
+            ctx.glyphs.setMonospaceFont(std::move(*face));
+            break;
+        }
+    }
+}
+
+void updateResumeButton(nuski::ui::Button& button, std::size_t count, cli::EngineFacade& engine,
+                        int64_t profile_id) {
+    button.visible = count > 0 || engine.isSmtpProfilePaused(profile_id);
+    button.accessibleName = count > 0 ? "Resume Failed (" + std::to_string(count) + ")" : "Resume SMTP";
+}
 
 void enableElideOnLabels(nuski::ui::Widget& w) {
     if (auto* lbl = dynamic_cast<nuski::ui::Label*>(&w)) {
@@ -41,7 +72,6 @@ AppShell::AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui:
     wireEngineObservers();
 
     refreshSmtpProfiles();
-    syncOpSecBadge();
     syncAutoSendToggle();
     refreshNow();
 }
@@ -695,6 +725,18 @@ void AppShell::flushCoalescedUpdates() {
 void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
     const auto t0 = std::chrono::steady_clock::now();
 
+    // Run the related queries in one state-lane task while the UI scans the snapshot.
+    std::optional<std::future<std::pair<std::vector<core::CampaignSummary>, std::size_t>>> summary;
+    if (engine_.store().isOpen()) {
+        try {
+            summary = engine_.store().submitStateTask([&engine = engine_] {
+                return std::pair{engine.listCampaigns(), engine.resumableTargetCount()};
+            });
+        } catch (const std::runtime_error&) {
+            summary.reset();
+        }
+    }
+
     int64_t max_id = 0;
     for (const auto& r : rows) {
         if (r.msg_id > max_id) {
@@ -706,7 +748,9 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
         highest_seen_msg_id_ = max_id;
     }
 
-    auto campaigns = engine_.listCampaigns();
+    auto [campaigns, resumable] = summary.has_value()
+        ? summary->get()
+        : std::pair<std::vector<core::CampaignSummary>, std::size_t>{};
     if (triage_) {
         triage_->updateData(std::move(rows), std::move(campaigns));
         if (select_newest_on_next_snapshot_ && has_newer_msg && max_id > 0) {
@@ -748,7 +792,8 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
             inspector_->setMessageDetail(std::nullopt);
         }
     }
-    refreshResumeButton();
+    resumable_targets_total_ = resumable;
+    updateResumeButton(*resume_failed_btn_, resumable, engine_, selectedSmtpProfileId());
     updateStatusBar();
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -758,6 +803,7 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
 }
 
 void AppShell::refreshNow() {
+    syncOpSecBadge();
     last_inspected_summary_.reset();
     applyRowSnapshot(engine_.listRowSummaries());
 }
@@ -1028,7 +1074,6 @@ PasteDrawer* AppShell::openPasteDrawer() {
             self.engine_.ingestRawBytes(std::move(raw_bytes), core::IngestSource::Paste);
         }));
     push(std::move(drawer), ctx_);
-    ctx_.focus(&ptr->editor());
     return ptr;
 }
 
@@ -1394,11 +1439,7 @@ void AppShell::refreshSmtpProfiles() {
 
 void AppShell::refreshResumeButton() {
     resumable_targets_total_ = engine_.resumableTargetCount();
-    resume_failed_btn_->visible = resumable_targets_total_ > 0 ||
-                                  engine_.isSmtpProfilePaused(selectedSmtpProfileId());
-    resume_failed_btn_->accessibleName = resumable_targets_total_ > 0
-        ? "Resume Failed (" + std::to_string(resumable_targets_total_) + ")"
-        : "Resume SMTP";
+    updateResumeButton(*resume_failed_btn_, resumable_targets_total_, engine_, selectedSmtpProfileId());
 }
 
 void AppShell::syncOpSecBadge() {
@@ -1463,7 +1504,6 @@ void AppShell::updateStatusBar() {
         return;
     }
 
-    const auto st = engine_.status();
     std::string queue_seg =
         "Msgs: " + std::to_string(total) +
         " | Sent: " + std::to_string(sent_targets_total) +
@@ -1482,9 +1522,10 @@ void AppShell::updateStatusBar() {
         "filter",
         "View: " + (triage_ ? triage_->activeFilterLabel() : std::string("All Messages")),
         false);
+    // Full refreshes and settings changes already synchronize the toolbar badge.
     status_bar_->setSegment(
         "opsec",
-        std::string("OpSec: ") + (st.opsec_mode == core::OpSecMode::Active ? "ACTIVE" : "PASSIVE"),
+        "OpSec: " + (opsec_badge_ ? opsec_badge_->accessibleName : std::string("PASSIVE")),
         true);
     status_bar_->setSegment(
         "theme",
@@ -1529,6 +1570,7 @@ int runGuiShell(const cli::CliOptions& opts) {
     cfg.height = 800;
     cfg.minWidth = 1024;
     cfg.minHeight = 680;
+    cfg.decorated = true;
     cfg.renderer = nuski::window::RendererPolicy::GpuFirst;
 
     auto win = nuski::window::Window::createNative(cfg, loop);
@@ -1546,14 +1588,32 @@ int runGuiShell(const cli::CliOptions& opts) {
     }
 
     nuski::ui::UiContext ctx(*font_face, nuski::themeTokens(nuski::Theme::Midnight), &loop);
+    ctx.glyphs.fonts.enableSystemFallbacks();
+    configureMonospaceFont(ctx);
     ctx.window = win.get();
     ctx.presenter = presenter.get();
 
     AppShell shell(engine, loop, ctx);
+    nuski::a11y::PlatformA11y accessibility(
+        loop,
+        [&](const nuski::ui::SemanticActionRequest& request) {
+            if (!ctx.window) return false;
+            const bool handled = ctx.dispatchSemanticAction(shell, request);
+            if (handled && ctx.window) {
+                ctx.window->requestFrame();
+            }
+            return handled;
+        },
+        win->surfaceHandle().surface);
+    ctx.addSemanticSnapshotObserver(&accessibility);
     nuski::gfx::DrawList draw_list;
 
     win->setEventCallback([&](const nuski::window::InputEvent& ev) {
+        if (!ctx.window) return;
         if (std::holds_alternative<nuski::window::CloseEvent>(ev)) {
+            // Stop dispatch immediately, but let any active paint callback unwind.
+            ctx.window = nullptr;
+            ctx.presenter = nullptr;
             loop.quit();
             return;
         }
@@ -1573,6 +1633,7 @@ int runGuiShell(const cli::CliOptions& opts) {
                     static_cast<float>(win->logicalWidth()),
                     static_cast<float>(win->logicalHeight()),
                     sc);
+                if (!ctx.presenter) return;
                 (void)presenter->present(
                     draw_list,
                     ctx.glyphs.atlas,
@@ -1585,12 +1646,20 @@ int runGuiShell(const cli::CliOptions& opts) {
     });
 
     win->setPlatformEventCallback([&](const nuski::window::PlatformEvent& ev) {
-        (void)ctx.dispatch(shell, ev);
+        if (ctx.window) (void)ctx.dispatch(shell, ev);
     });
 
+    win->show();
     win->requestFrame();
     loop.run();
 
+    win->setPlatformEventCallback({});
+    win->setEventCallback({});
+    ctx.removeSemanticSnapshotObserver(&accessibility);
+    ctx.window = nullptr;
+    ctx.presenter = nullptr;
+    presenter.reset();
+    win->close();
     engine.shutdown();
     return 0;
 }

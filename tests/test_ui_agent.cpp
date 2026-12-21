@@ -332,6 +332,53 @@ void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     CHECK(h.shell->triageView().queueTable().rowCount() == 2U);
 }
 
+void testForensicEditorReflow(const nuski::gfx::FontFace& font) {
+    TestHarness h("editor_reflow", font);
+    nuski::gfx::DrawList frame;
+    std::string source = "Received:";
+    for (int i = 0; i < 32; ++i) source += " from mail.example";
+
+    const auto checkEditor = [&](std::string_view id, float narrow_width) {
+        auto* edit = dynamic_cast<nuski::ui::TextEdit*>(h.shell->find(id));
+        CHECK(edit != nullptr);
+        if (!edit) return;
+        CHECK(edit->monospace);
+        CHECK(edit->wordWrap);
+        edit->setText(source);
+        // End moves to the first visual line boundary without inserting a newline.
+        const auto firstLineEnd = [&](float width) {
+            h.ctx->RenderFrame(*h.shell, frame, width, 720.f);
+            h.ctx->focus(edit);
+            edit->select(0, 0);
+            sendKey(*h.ctx, *h.shell, nuski::window::Key::End);
+            return edit->cursor();
+        };
+        const auto narrow = firstLineEnd(narrow_width);
+        const auto wide = firstLineEnd(1280.f);
+        CHECK(narrow > 0U);
+        CHECK(wide > narrow);
+        CHECK(wide < source.size());
+        CHECK(firstLineEnd(narrow_width) == narrow);
+        CHECK(edit->text() == source);
+    };
+
+    auto& inspector = h.shell->inspectorTabs();
+    inspector.selectTab("targets");
+    checkEditor("inspector/targets/arf_preview", 1024.f);
+    inspector.selectTab("raw");
+    checkEditor("inspector/raw/editor", 1024.f);
+    inspector.selectTab("transcript");
+    checkEditor("inspector/transcript/editor", 1024.f);
+
+    auto* drawer = h.shell->openPasteDrawer();
+    // The modal caps its preferred width at 720, so constrain it for the narrow pass.
+    checkEditor("paste_drawer/editor", 560.f);
+    if (drawer != nullptr) {
+        drawer->reject();
+        h.ctx->flushDeferred();
+    }
+}
+
 void testCoalescing500And5000Rows(const nuski::gfx::FontFace& font) {
     TestHarness h("coalesce_perf", font);
 
@@ -404,6 +451,10 @@ void testCoalescing500And5000Rows(const nuski::gfx::FontFace& font) {
     const double p99_ms = frame_times_ms[static_cast<std::size_t>(frame_times_ms.size() * 99U / 100U)];
 
 #if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    if (p99_ms >= 8.0 || delta_apply_ms > 4.0) {
+        std::cerr << "[PERF] 5000 rows, median frame " << frame_times_ms[frame_times_ms.size() / 2]
+                  << " ms, p99 frame " << p99_ms << " ms, snapshot apply " << delta_apply_ms << " ms\n";
+    }
     CHECK(p99_ms < 8.0);
     CHECK(delta_apply_ms <= 4.0);
 #else
@@ -448,7 +499,7 @@ void testFocusScopedShortcutsUndoAndGlobals(const nuski::gfx::FontFace& font) {
     if (drawer != nullptr) {
         nuski::gfx::DrawList dl;
         h.ctx->RenderFrame(*h.shell, dl, 1280.f, 800.f);
-        h.ctx->focus(&drawer->editor());
+        CHECK(h.ctx->focused() == &drawer->editor());
         sendKey(*h.ctx, *h.shell, nuski::window::Key::A, nuski::window::ModNone, "a");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::H, nuski::window::ModNone, "h");
         sendKey(*h.ctx, *h.shell, nuski::window::Key::S, nuski::window::ModNone, "s");
@@ -1055,6 +1106,8 @@ void testSettingsSecretIsolationAndCrud(const nuski::gfx::FontFace& font) {
     CHECK(dlg->proxyUrl() == "socks5h://127.0.0.1:9050");
     CHECK(h.engine->unrollerProxyUrl() == "socks5h://127.0.0.1:9050");
     CHECK(h.shell->opsecBadge().accessibleName == "ACTIVE");
+    const auto* opsec_status = h.shell->find("shell/statusbar/opsec");
+    CHECK(opsec_status && opsec_status->accessibleName == "OpSec: ACTIVE");
 
     // Verify editing SMTP host invalidates prior Canary Gate verification!
     if (!profiles.empty()) {
@@ -1226,6 +1279,20 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
 
     CHECK(h.engine->addWhitelist("audit.example", "domain"));
     CHECK(h.engine->addWhitelist("person@mail.example", "address"));
+
+    nuski::agent::SweepConfig config;
+    config.themes = {nuski::Theme::Midnight, nuski::Theme::Daylight};
+    config.widths = {1024U, 1280U};
+    config.height = 720U;
+    const auto sweep = nuski::agent::runAuditSweep(*h.shell, *h.ctx, config);
+    if (!sweep.passed) {
+        std::cerr << "[AUDIT SWEEP FAIL] " << sweep.toJson().serialize() << "\n";
+    }
+    CHECK(!sweep.truncated);
+    CHECK(sweep.configsEvaluated == 4U);
+    CHECK(sweep.failures.empty());
+    CHECK(sweep.passed);
+
     const std::pair<unsigned, unsigned> sizes[] = {{1024U, 680U}, {1280U, 800U}, {1920U, 1080U}};
     const char* inspector_tabs[] = {"targets", "hops", "campaign", "raw", "transcript"};
 
@@ -1567,6 +1634,7 @@ int main() {
     }
 
     testFileDropAndPasteIngest(*font);
+    testForensicEditorReflow(*font);
     testCoalescing500And5000Rows(*font);
     testFocusScopedShortcutsUndoAndGlobals(*font);
     testIgnoreAndDelete(*font);

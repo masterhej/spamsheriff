@@ -9,6 +9,7 @@ target_include_directories(test_ui_agent PRIVATE
 target_link_libraries(test_ui_agent PRIVATE
   spamkiller_core
   Nuski::ui
+  Nuski::a11y
   Nuski::agent
   Nuski::gpu
   Nuski::gfx

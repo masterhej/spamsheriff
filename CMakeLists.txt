@@ -126,6 +126,7 @@ target_link_libraries(spamkiller
   PRIVATE
     spamkiller_core
     Nuski::ui
+    Nuski::a11y
     Nuski::gpu
     Nuski::window
     Nuski::gfx

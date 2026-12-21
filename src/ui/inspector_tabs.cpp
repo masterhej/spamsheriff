@@ -340,6 +340,8 @@ InspectorTabs::InspectorTabs()
         arf_edit.accessibleName = "ARF Report Preview";
         arf_edit.placeholder = "Click any recipient above to preview the exact ARF abuse email.";
         arf_edit.readOnly = true;
+        arf_edit.monospace = true;
+        arf_edit.wordWrap = true;
         arf_edit.flexGrow = 1.f;
         arf_edit.minSize = {200.f, 110.f};
         arf_preview_edit_ = &arf_edit;
@@ -441,6 +443,8 @@ InspectorTabs::InspectorTabs()
         edit.accessibleName = "Sanitized Raw Source";
         edit.placeholder = "No message selected.";
         edit.readOnly = true;
+        edit.monospace = true;
+        edit.wordWrap = true;
         edit.flexGrow = 1.f;
         edit.minSize = {200.f, 140.f};
         raw_edit_ = &edit;
@@ -461,6 +465,8 @@ InspectorTabs::InspectorTabs()
         edit.accessibleName = "Redacted Wire Transcript";
         edit.placeholder = "No SMTP or IMAP transcript recorded yet.";
         edit.readOnly = true;
+        edit.monospace = true;
+        edit.wordWrap = true;
         edit.flexGrow = 1.f;
         edit.minSize = {200.f, 140.f};
         transcript_edit_ = &edit;

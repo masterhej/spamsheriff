@@ -31,10 +31,13 @@ PasteDrawer::PasteDrawer()
     edit.semanticId = "paste_drawer/editor";
     edit.accessibleName = "Raw Email Source";
     edit.placeholder = "Paste raw RFC 5322 email headers and body here...";
+    edit.monospace = true;
+    edit.wordWrap = true;
     edit.flexGrow = 1.f;
     edit.preferred = {680.f, 330.f};
     edit.minSize = {460.f, 200.f};
     editor_ = &edit;
+    initialFocus = nuski::WeakRef<nuski::ui::Widget>(edit);
 
     auto& status = body.emplace<nuski::ui::Label>("Ready for paste.", 12.f, true);
     status.semanticId = "paste_drawer/status";
