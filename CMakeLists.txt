@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
-project(spamsheriff VERSION 0.1.0 LANGUAGES C CXX)
+project(spamsheriff VERSION 0.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+option(SPAMSHERIFF_DEV_PATHS "Search the source and build trees for data and Whodis" ON)
 
 # Configurable external source paths with environment variable fallbacks
 set(_default_nuski_dir "")
@@ -93,12 +94,13 @@ target_include_directories(spamsheriff_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_compile_definitions(spamsheriff_core
-  PUBLIC
-    SPAMSHERIFF_VERSION="${PROJECT_VERSION}"
+target_compile_definitions(spamsheriff_core PUBLIC SPAMSHERIFF_VERSION="${PROJECT_VERSION}")
+if(SPAMSHERIFF_DEV_PATHS)
+  target_compile_definitions(spamsheriff_core PRIVATE
     SPAMSHERIFF_DEV_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
     SPAMSHERIFF_BUILD_BIN_DIR="${CMAKE_BINARY_DIR}/bin"
-)
+  )
+endif()
 target_link_libraries(spamsheriff_core
   PUBLIC
     Nuski::core
@@ -149,6 +151,13 @@ target_link_libraries(spamsheriff-cli
 set_target_properties(spamsheriff-cli PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+# Keep the installed tree relocatable, matching the executable-relative lookups in core/paths.cpp.
+install(TARGETS spamsheriff spamsheriff-cli RUNTIME DESTINATION bin)
+if(TARGET whodis-gui-engine)
+  install(PROGRAMS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" DESTINATION bin)
+endif()
+install(DIRECTORY data/ DESTINATION share/spamsheriff/data)
 
 # Tests
 include(CTest)

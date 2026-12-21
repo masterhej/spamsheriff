@@ -12,11 +12,27 @@ Messages are parsed and stored locally. Analysis can make DNS and [Whodis](https
 - **Redact and report.** Preview an RFC 5965 Abuse Reporting Format (ARF) draft for each recipient. DKIM-Safe preserves signed content, which can include personal information. Strict Privacy redacts configured identities more broadly and can invalidate signatures.
 - **Manage the queue.** Send approved reports individually or in batches, resume after a quota limit, ignore messages, or whitelist senders. For web-only desks, use **Copy Dossier** and **Open Portal**.
 
+## Linux x86-64 release
+
+Download the archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/masterhej/spamsheriff/releases/latest). Run these commands in the download directory.
+
+```bash
+sha256sum --check SHA256SUMS.txt
+tar -xzf spamsheriff-0.1.1-linux-x86_64.tar.gz
+cd spamsheriff-0.1.1-linux-x86_64
+./bin/spamsheriff-cli --version
+./bin/spamsheriff
+```
+
+Keep `bin/` and `share/` together. The bundle includes the Whodis helper and lookup tables. It uses system libraries, including OpenSSL 4. If your distribution uses different library versions, build from source.
+
 ## Build and test on Linux
 
 Install a C++20 compiler (GCC 13+ or Clang 17+), CMake 3.24+, Ninja, `pkg-config`, and development packages for `sqlite3`, `libcares`, `libcurl`, `openssl`, `libidn2`, and `zlib`. The tests use Python 3 for the mock Whodis engine.
 
 Set `NUSKI_DIR` to the root of a [Nuski](https://github.com/cyberfracture/nuski) checkout. To build `whodis-gui-engine` alongside SpamSheriff, also set `WHODIS_DIR` to the checkout containing `v2/go.mod` and install the Go version specified in that file. You can omit `WHODIS_DIR` and supply a prebuilt helper at runtime.
+
+The v0.1.1 Linux package uses [Nuski at 64dff75](https://github.com/cyberfracture/nuski/tree/64dff750aa1cbb823f0f6cfb69da914afec91b78) and [Whodis at d9363da](https://github.com/masterhej/whodis/tree/d9363da3190a6fc4bec437f89bb0eb677b774377).
 
 ```bash
 export NUSKI_DIR=/path/to/nuski
@@ -28,6 +44,14 @@ ctest --preset release --output-on-failure
 ```
 
 The build produces `build/release/bin/spamsheriff` (desktop and CLI) and `build/release/bin/spamsheriff-cli` (headless, without GUI dependencies). Both accept the same CLI options. The `debug` and `sanitize` presets are also available.
+
+To stage a relocatable installation without embedding paths to the build machine, use a separate build directory.
+
+```bash
+cmake --preset release -B build/package -DSPAMSHERIFF_DEV_PATHS=OFF -DBUILD_TESTING=OFF
+cmake --build build/package --parallel
+cmake --install build/package --prefix "$PWD/dist/spamsheriff"
+```
 
 ## Getting started
 
