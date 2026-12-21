@@ -1,22 +1,24 @@
 #include "net/dns_ares.h"
 
+#include "core/paths.h"
 #include "core/sanitize.h"
 #include "net/cidr_trie.h"
+#include "net/platform_socket.h"
 
 #include <ares.h>
 #include <nuski/core/json.h>
 
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
+
 #include <algorithm>
-#include <arpa/inet.h>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cctype>
-#include <cstring>
 #include <deque>
 #include <future>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -27,10 +29,10 @@ namespace {
 
 using nuski::core::JsonValue;
 
-std::once_flag g_ares_once;
-
-void initAresLibrary() {
-    std::call_once(g_ares_once, []() { (void)::ares_library_init(ARES_LIB_INIT_ALL); });
+bool initAresLibrary() {
+    core::initProcessRuntime();
+    static const int status = ::ares_library_init(ARES_LIB_INIT_ALL);
+    return status == ARES_SUCCESS;
 }
 
 std::string_view trimView(std::string_view value) noexcept {
@@ -101,7 +103,7 @@ int dnsTypeToAres(core::DnsRecordType type) {
         case core::DnsRecordType::TXT: return ARES_REC_TYPE_TXT;
         case core::DnsRecordType::MX: return ARES_REC_TYPE_MX;
         case core::DnsRecordType::NS: return ARES_REC_TYPE_NS;
-        case core::DnsRecordType::SOA: return core::DnsRecordType::SOA == core::DnsRecordType::SOA ? ARES_REC_TYPE_SOA : ARES_REC_TYPE_SOA;
+        case core::DnsRecordType::SOA: return ARES_REC_TYPE_SOA;
         case core::DnsRecordType::CNAME: return ARES_REC_TYPE_CNAME;
     }
     return ARES_REC_TYPE_A;
@@ -199,18 +201,14 @@ core::DnsResponse parseDnsRecord(ares_status_t status, const ares_dns_record_t* 
         switch (rr_type) {
             case ARES_REC_TYPE_A: {
                 const in_addr* addr = ::ares_dns_rr_get_addr(rr, ARES_RR_A_ADDR);
-                char text[INET_ADDRSTRLEN] = {};
-                if (addr != nullptr && ::ares_inet_ntop(AF_INET, addr, text, sizeof(text)) != nullptr) {
-                    out.value = text;
-                }
+                out.value = formatIpv4Address(reinterpret_cast<const uint8_t*>(addr));
+                supported = !out.value.empty();
                 break;
             }
             case ARES_REC_TYPE_AAAA: {
                 const ares_in6_addr* addr = ::ares_dns_rr_get_addr6(rr, ARES_RR_AAAA_ADDR);
-                char text[INET6_ADDRSTRLEN] = {};
-                if (addr != nullptr && ::ares_inet_ntop(AF_INET6, addr, text, sizeof(text)) != nullptr) {
-                    out.value = text;
-                }
+                out.value = formatIpv6Address(reinterpret_cast<const uint8_t*>(addr));
+                supported = !out.value.empty();
                 break;
             }
             case ARES_REC_TYPE_PTR: {
@@ -317,16 +315,6 @@ std::optional<core::DnsResponse> responseFromJson(std::string_view payload) {
     return response;
 }
 
-bool parseIpv4Octets(std::string_view ip, uint8_t octets[4]) {
-    in_addr addr{};
-    const std::string text(ip);
-    if (::inet_pton(AF_INET, text.c_str(), &addr) != 1) {
-        return false;
-    }
-    std::memcpy(octets, &addr, 4U);
-    return true;
-}
-
 } // namespace
 
 struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
@@ -370,7 +358,7 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
     std::unordered_map<ares_socket_t, SocketWatch> sockets;
     std::deque<std::shared_ptr<Query>> queued;
     std::unordered_map<std::string, std::shared_ptr<Query>> requests;
-    uint64_t timer_generation = 0;
+    NetReactor::TimerId processing_timer = 0;
 
     explicit Impl(NetReactor& reactor_ref, DnsAresOptions opts)
         : reactor(reactor_ref), options(std::move(opts)) {
@@ -386,7 +374,14 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
     }
 
     void initialize() {
-        initAresLibrary();
+        if (closing) {
+            return;
+        }
+        if (!initAresLibrary()) {
+            channel_init_failed.store(true, std::memory_order_release);
+            failAllQueued("c-ares library initialization failed");
+            return;
+        }
 
         ares_options ares_opts{};
         ares_opts.flags = ARES_FLAG_EDNS | ARES_FLAG_NOSEARCH;
@@ -400,7 +395,6 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         ares_opts.sock_state_cb = &Impl::socketStateCallback;
         ares_opts.sock_state_cb_data = this;
         ares_opts.udp_max_queries = static_cast<int>(std::min<size_t>(options.max_in_flight, 128U));
-        ares_opts.evsys = ARES_EVSYS_POLL;
 
         const int mask = ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES |
                          ARES_OPT_NDOTS | ARES_OPT_SOCK_STATE_CB | ARES_OPT_EDNSPSZ |
@@ -436,7 +430,6 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             tcp_opts.ednspsz = options.edns_payload_size;
             tcp_opts.sock_state_cb = &Impl::tcpSocketStateCallback;
             tcp_opts.sock_state_cb_data = this;
-            tcp_opts.evsys = ARES_EVSYS_POLL;
 
             const int tcp_mask = ARES_OPT_FLAGS | ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES |
                                  ARES_OPT_NDOTS | ARES_OPT_SOCK_STATE_CB | ARES_OPT_EDNSPSZ;
@@ -480,6 +473,10 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             return;
         }
         closing = true;
+        if (processing_timer != 0) {
+            reactor.cancelTimer(processing_timer);
+            processing_timer = 0;
+        }
         channel_ready.store(false, std::memory_order_release);
 
         auto pending = std::move(queued);
@@ -497,6 +494,9 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
         if (channel != nullptr) {
             ::ares_destroy(channel);
             channel = nullptr;
+        }
+        for (const auto& entry : sockets) {
+            reactor.removeWatch(entry.second.watch_id);
         }
         sockets.clear();
         active_count.store(0, std::memory_order_release);
@@ -551,12 +551,10 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             } catch (...) {
                 return;
             }
-            const NetReactor::WatchId id = reactor.addWatch(
-                static_cast<int>(socket_fd),
-                events,
-                [weak, socket_fd](int, short revents) {
+            const NetReactor::WatchId id =
+                reactor.addWatch(socket_fd, events, [weak](NativeSocket fd, short revents) {
                     if (auto owner = weak.lock()) {
-                        owner->processSocket(socket_fd, revents);
+                        owner->processSocket(fd, revents);
                     }
                 });
             SocketWatch watch;
@@ -579,8 +577,10 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             return;
         }
         auto it = sockets.find(socket_fd);
-        ares_channel_t* target_channel =
-            (it != sockets.end() && it->second.is_tcp_channel) ? tcp_channel : channel;
+        if (it == sockets.end()) {
+            return;
+        }
+        ares_channel_t* target_channel = it->second.is_tcp_channel ? tcp_channel : channel;
         if (target_channel == nullptr) {
             return;
         }
@@ -600,6 +600,13 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
 
     void scheduleAresProcessing() {
         if (closing || (channel == nullptr && tcp_channel == nullptr)) {
+            return;
+        }
+        if (processing_timer != 0) {
+            reactor.cancelTimer(processing_timer);
+            processing_timer = 0;
+        }
+        if (active_count.load(std::memory_order_acquire) == 0) {
             return;
         }
         int64_t best_micros = std::numeric_limits<int64_t>::max();
@@ -624,18 +631,13 @@ struct DnsAresClient::Impl : std::enable_shared_from_this<DnsAresClient::Impl> {
             return;
         }
         const int64_t micros = std::clamp<int64_t>(best_micros, 1000, 100000);
-        const uint64_t generation = ++timer_generation;
-        std::weak_ptr<Impl> weak;
-        try {
-            weak = shared_from_this();
-        } catch (...) {
-            return;
-        }
-        (void)reactor.callAfter(std::chrono::milliseconds((micros + 999) / 1000), [weak, generation]() {
+        const auto delay = std::chrono::milliseconds((micros + 999) / 1000);
+        processing_timer = reactor.callAfter(delay, [weak = weak_from_this()]() {
             auto owner = weak.lock();
-            if (!owner || owner->closing || generation != owner->timer_generation) {
+            if (!owner || owner->closing) {
                 return;
             }
+            owner->processing_timer = 0;
             if (owner->channel != nullptr) {
                 (void)::ares_process_fds(owner->channel, nullptr, 0U, ARES_PROCESS_FLAG_NONE);
             }
@@ -1095,7 +1097,7 @@ core::DnsblStatus DnsAresClient::classifyDnsblAnswers(
 
     for (const auto& answer : ipv4_answers) {
         uint8_t octets[4] = {};
-        if (!parseIpv4Octets(answer, octets)) {
+        if (!parseIpv4Address(answer, octets)) {
             continue;
         }
         if (spamhaus && octets[0] == 127U && octets[1] == 255U && octets[2] == 255U) {
@@ -1169,7 +1171,7 @@ bool DnsAresClient::isNullMx(const core::DnsResponse& response) {
 
 std::string DnsAresClient::reverseIpv4ForDns(std::string_view ipv4) {
     uint8_t octets[4] = {};
-    if (!parseIpv4Octets(ipv4, octets)) {
+    if (!parseIpv4Address(ipv4, octets)) {
         return {};
     }
     return std::to_string(octets[3]) + "." + std::to_string(octets[2]) + "." +
@@ -1177,16 +1179,15 @@ std::string DnsAresClient::reverseIpv4ForDns(std::string_view ipv4) {
 }
 
 std::string DnsAresClient::reverseIpv6ForDns(std::string_view ipv6) {
-    in6_addr addr{};
-    const std::string text(ipv6);
-    if (::inet_pton(AF_INET6, text.c_str(), &addr) != 1) {
+    uint8_t addr[16]{};
+    if (!parseIpv6Address(ipv6, addr)) {
         return {};
     }
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(64U);
     for (int byte = 15; byte >= 0; --byte) {
-        const uint8_t value = addr.s6_addr[byte];
+        const uint8_t value = addr[byte];
         if (!out.empty()) {
             out.push_back('.');
         }

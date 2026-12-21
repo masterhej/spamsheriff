@@ -3,37 +3,39 @@
 #include "core/paths.h"
 
 #include <algorithm>
-#include <cerrno>
-#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <memory>
-#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#ifndef _WIN32
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
+#endif
 
 namespace spamsheriff::net {
 namespace {
 
 thread_local const void* t_reactor_impl = nullptr;
 
-void setNonBlockingCloExec(int fd) {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-    int fd_flags = ::fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) {
-        (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-    }
+#ifdef _WIN32
+using PollFd = WSAPOLLFD;
+#else
+using PollFd = pollfd;
+
+bool setNonBlockingCloExec(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL);
+    const int fd_flags = ::fcntl(fd, F_GETFD);
+    return flags >= 0 && fd_flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+           ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) == 0;
 }
+#endif
 
 short toPollEvents(short events) {
     short out = 0;
@@ -46,16 +48,15 @@ short toPollEvents(short events) {
     return out;
 }
 
-short fromPollEvents(short events) {
+short fromPollEvents(const PollFd& pfd) {
     short out = 0;
-    if ((events & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
         out |= NetReactor::kEventRead;
     }
-    if ((events & POLLOUT) != 0) {
+    // A failed connect can complete without POLLOUT. Let the writer check SO_ERROR.
+    if ((pfd.revents & POLLOUT) != 0 ||
+        ((pfd.events & POLLOUT) != 0 && (pfd.revents & (POLLERR | POLLHUP)) != 0)) {
         out |= NetReactor::kEventWrite;
-    }
-    if ((events & POLLNVAL) != 0) {
-        out |= NetReactor::kEventRead;
     }
     return out;
 }
@@ -64,7 +65,7 @@ short fromPollEvents(short events) {
 
 struct NetReactor::Impl {
     struct Watch {
-        int fd = -1;
+        NativeSocket fd = kInvalidSocket;
         short events = 0;
         FdCallback cb;
     };
@@ -75,11 +76,11 @@ struct NetReactor::Impl {
         Task task;
     };
 
-    int wake_read = -1;
-    int wake_write = -1;
+    NativeSocket wake_read = kInvalidSocket;
+    NativeSocket wake_write = kInvalidSocket;
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
-    std::atomic<bool> accepting{true};
+    std::atomic<bool> accepting{false};
     std::atomic<uint64_t> next_watch_id{1};
     std::atomic<uint64_t> next_timer_id{1};
     std::atomic<size_t> watch_count{0};
@@ -99,42 +100,56 @@ struct NetReactor::Impl {
     std::map<std::pair<std::chrono::steady_clock::time_point, TimerId>, Timer> timers;
     std::unordered_set<TimerId> cancelled_timers;
 
-    Impl() {
-        int fds[2] = {-1, -1};
-        if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
-            throw std::runtime_error("failed to create NetReactor wakeup pipe: " + std::string(std::strerror(errno)));
+    void openWakeup() {
+        core::initProcessRuntime();
+        NativeSocket fds[2] = {kInvalidSocket, kInvalidSocket};
+#ifdef _WIN32
+        std::string error;
+        if (!createSocketPair(fds, true, &error)) {
+            throw std::runtime_error("failed to create NetReactor wakeup sockets: " + error);
         }
+#else
+        if (::pipe(fds) != 0 || !setNonBlockingCloExec(fds[0]) || !setNonBlockingCloExec(fds[1])) {
+            const int code = lastSocketError();
+            closeSocket(fds[0]);
+            closeSocket(fds[1]);
+            throw std::runtime_error("failed to create NetReactor wakeup pipe: " + socketErrorMessage(code));
+        }
+#endif
         wake_read = fds[0];
         wake_write = fds[1];
-        setNonBlockingCloExec(wake_read);
-        setNonBlockingCloExec(wake_write);
     }
 
     ~Impl() {
-        closeWakePipe();
+        // A reactor destroyed inside its callback releases its final reference
+        // on this thread after loop() has finished.
+        if (thread.joinable()) {
+            thread.detach();
+        }
+        closeWakeup();
     }
 
-    void closeWakePipe() noexcept {
+    void closeWakeup() noexcept {
         std::lock_guard<std::mutex> lock(queue_mu);
-        if (wake_read >= 0) {
-            ::close(wake_read);
-            wake_read = -1;
-        }
-        if (wake_write >= 0) {
-            ::close(wake_write);
-            wake_write = -1;
-        }
+        closeSocket(wake_read);
+        closeSocket(wake_write);
     }
 
     void wakeupLocked() noexcept {
-        if (wake_write < 0) {
+        if (!isValidSocket(wake_write)) {
             return;
         }
         const uint8_t byte = 1;
-        ssize_t rc = 0;
+        int rc = 0;
+        int code = 0;
         do {
-            rc = ::write(wake_write, &byte, 1);
-        } while (rc < 0 && errno == EINTR);
+#ifdef _WIN32
+            rc = sendSocketBytes(wake_write, &byte, 1, &code);
+#else
+            rc = static_cast<int>(::write(wake_write, &byte, 1));
+            code = rc < 0 ? lastSocketError() : 0;
+#endif
+        } while (rc < 0 && isSocketInterrupted(code));
         if (rc == 1) {
             wakeup_writes.fetch_add(1, std::memory_order_relaxed);
         }
@@ -154,7 +169,10 @@ struct NetReactor::Impl {
             return;
         }
         queue.push_back(std::move(task));
-        wakeupLocked();
+        // The reactor drains the whole queue on each wakeup.
+        if (queue.size() == 1U) {
+            wakeupLocked();
+        }
     }
 
     std::vector<Task> drainQueue() {
@@ -177,14 +195,13 @@ struct NetReactor::Impl {
         }
     }
 
-    void addWatchNow(WatchId id, int fd, short events, FdCallback cb) {
+    void addWatchNow(WatchId id, NativeSocket fd, short events, FdCallback cb) {
         Watch watch;
         watch.fd = fd;
         watch.events = events;
         watch.cb = std::move(cb);
         watches.emplace(id, std::move(watch));
         watch_count.store(watches.size(), std::memory_order_release);
-        wakeup();
     }
 
     void updateWatchNow(WatchId id, short events) {
@@ -209,37 +226,32 @@ struct NetReactor::Impl {
         timer.task = std::move(task);
         timers.emplace(std::make_pair(timer.due, id), std::move(timer));
         timer_count.store(timers.size(), std::memory_order_release);
-        wakeup();
     }
 
-    void cancelTimerNow(TimerId id) {
+    bool cancelTimerNow(TimerId id) {
         for (auto it = timers.begin(); it != timers.end(); ++it) {
             if (it->second.id == id) {
                 timers.erase(it);
                 timer_count.store(timers.size(), std::memory_order_release);
-                return;
+                return true;
             }
         }
-        // Timer has not been inserted yet (queued via callAfter); suppress insertion.
-        cancelled_timers.insert(id);
+        return false;
     }
 
     int runDueTimers() {
         int ran = 0;
         const auto now = std::chrono::steady_clock::now();
-        while (!timers.empty() && timers.begin()->first.first <= now) {
+        while (!timers.empty() && timers.begin()->first.first <= now &&
+               !stop_requested.load(std::memory_order_acquire)) {
             Timer timer = std::move(timers.begin()->second);
             timers.erase(timers.begin());
             timer_count.store(timers.size(), std::memory_order_release);
-            if (cancelled_timers.erase(timer.id) > 0U) {
-                continue;
-            }
             if (timer.task) {
                 timer.task();
             }
             ++ran;
         }
-        cancelled_timers.clear();
         return ran;
     }
 
@@ -256,17 +268,17 @@ struct NetReactor::Impl {
         return static_cast<int>(std::clamp<int64_t>(ms, 1, 1000));
     }
 
-    void drainWakeupPipe() {
+    void drainWakeup() {
         uint8_t buf[128];
         for (;;) {
-            const ssize_t n = ::read(wake_read, buf, sizeof(buf));
-            if (n > 0) {
-                if (n < static_cast<ssize_t>(sizeof(buf))) {
-                    continue;
-                }
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
+#ifdef _WIN32
+            int code = 0;
+            const int n = recvSocketBytes(wake_read, buf, sizeof(buf), &code);
+#else
+            const auto n = ::read(wake_read, buf, sizeof(buf));
+            const int code = n < 0 ? lastSocketError() : 0;
+#endif
+            if (n > 0 || (n < 0 && isSocketInterrupted(code))) {
                 continue;
             }
             break;
@@ -289,21 +301,21 @@ struct NetReactor::Impl {
                 break;
             }
 
-            std::vector<pollfd> pfds;
+            std::vector<PollFd> pfds;
             std::vector<WatchId> watch_ids;
             pfds.reserve(watches.size() + 1U);
             watch_ids.reserve(watches.size());
 
-            pollfd wake_pfd{};
+            PollFd wake_pfd{};
             wake_pfd.fd = wake_read;
             wake_pfd.events = POLLIN;
             pfds.push_back(wake_pfd);
 
             for (const auto& [id, watch] : watches) {
-                if (watch.fd < 0 || watch.events == 0) {
+                if (!isValidSocket(watch.fd) || watch.events == 0) {
                     continue;
                 }
-                pollfd pfd{};
+                PollFd pfd{};
                 pfd.fd = watch.fd;
                 pfd.events = toPollEvents(watch.events);
                 pfds.push_back(pfd);
@@ -313,17 +325,22 @@ struct NetReactor::Impl {
             const int timeout_ms = computePollTimeoutMs();
             int rc = 0;
             do {
+#ifdef _WIN32
+                rc = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
+#else
                 rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
-            } while (rc < 0 && errno == EINTR && !stop_requested.load(std::memory_order_acquire));
+#endif
+            } while (rc < 0 && isSocketInterrupted(lastSocketError()) &&
+                     !stop_requested.load(std::memory_order_acquire));
 
             if (rc > 0) {
                 if ((pfds[0].revents & POLLIN) != 0) {
-                    drainWakeupPipe();
+                    drainWakeup();
                 }
 
                 struct ReadyWatch {
                     WatchId id = 0;
-                    int fd = -1;
+                    NativeSocket fd = kInvalidSocket;
                     short revents = 0;
                     FdCallback cb;
                 };
@@ -340,12 +357,15 @@ struct NetReactor::Impl {
                     ReadyWatch item;
                     item.id = id;
                     item.fd = pfds[i].fd;
-                    item.revents = fromPollEvents(pfds[i].revents);
+                    item.revents = fromPollEvents(pfds[i]);
                     item.cb = it->second.cb;
                     ready.push_back(std::move(item));
                 }
 
                 for (auto& item : ready) {
+                    if (stop_requested.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     if (item.cb) {
                         item.cb(item.fd, item.revents);
                     }
@@ -356,11 +376,12 @@ struct NetReactor::Impl {
         // Complete work that was already accepted before shutdown, then drop
         // every watch/timer callback owned by the reactor before thread exit.
         runTasks();
-        runDueTimers();
         watches.clear();
         timers.clear();
+        cancelled_timers.clear();
         watch_count.store(0, std::memory_order_release);
         timer_count.store(0, std::memory_order_release);
+        closeWakeup();
         running.store(false, std::memory_order_release);
         t_reactor_impl = nullptr;
     }
@@ -376,15 +397,27 @@ NetReactor::~NetReactor() {
 }
 
 bool NetReactor::start() {
-    core::initProcessRuntime();
     auto impl = impl_;
+    if (isReactorThread()) {
+        return !impl->stop_requested.load(std::memory_order_acquire);
+    }
     std::lock_guard<std::mutex> lock(impl->lifecycle_mu);
     if (impl->thread.joinable()) {
-        return impl->running.load(std::memory_order_acquire);
+        if (!impl->stop_requested.load(std::memory_order_acquire)) {
+            return impl->running.load(std::memory_order_acquire);
+        }
+        impl->thread.join();
     }
+    impl->openWakeup();
     impl->stop_requested.store(false, std::memory_order_release);
     impl->accepting.store(true, std::memory_order_release);
-    impl->thread = std::thread([impl]() { impl->loop(); });
+    try {
+        impl->thread = std::thread([impl]() { impl->loop(); });
+    } catch (...) {
+        impl->accepting.store(false, std::memory_order_release);
+        impl->closeWakeup();
+        throw;
+    }
     std::unique_lock<std::mutex> startup_lock(impl->startup_mu);
     return impl->startup_cv.wait_for(startup_lock, std::chrono::seconds(2), [&]() {
         return impl->running.load(std::memory_order_acquire);
@@ -397,22 +430,18 @@ void NetReactor::stop() noexcept {
         return;
     }
     try {
+        if (isReactorThread()) {
+            // Let an external stop/start join this thread after callbacks unwind.
+            impl->accepting.store(false, std::memory_order_release);
+            impl->stop_requested.store(true, std::memory_order_release);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(impl->lifecycle_mu);
         impl->accepting.store(false, std::memory_order_release);
         impl->stop_requested.store(true, std::memory_order_release);
         impl->wakeup();
-
-        std::lock_guard<std::mutex> lock(impl->lifecycle_mu);
         if (impl->thread.joinable()) {
-            if (std::this_thread::get_id() == impl->thread.get_id()) {
-                // Joining ourselves is undefined. This path is not a supported
-                // shutdown pattern; detach so process teardown cannot terminate.
-                impl->thread.detach();
-            } else {
-                impl->thread.join();
-                impl->closeWakePipe();
-            }
-        } else {
-            impl->closeWakePipe();
+            impl->thread.join();
         }
     } catch (...) {
         // stop() is deliberately noexcept.
@@ -433,7 +462,7 @@ void NetReactor::post(Task task) {
     }
 }
 
-NetReactor::WatchId NetReactor::addWatch(int fd, short events, FdCallback cb) {
+NetReactor::WatchId NetReactor::addWatch(NativeSocket fd, short events, FdCallback cb) {
     const WatchId id = impl_->next_watch_id.fetch_add(1, std::memory_order_relaxed);
     auto impl = impl_;
     impl->enqueue([impl, id, fd, events, cb = std::move(cb)]() mutable {
@@ -463,8 +492,13 @@ NetReactor::TimerId NetReactor::callAfter(std::chrono::milliseconds delay, Task 
 
 void NetReactor::cancelTimer(TimerId id) {
     auto impl = impl_;
-    if (impl->running.load(std::memory_order_acquire) && t_reactor_impl == impl.get()) {
-        impl->cancelTimerNow(id);
+    if (isReactorThread()) {
+        if (!impl->cancelTimerNow(id)) {
+            // Insertion can still be in this batch or the next one. Retire
+            // the marker behind it, even when the timer already fired.
+            impl->cancelled_timers.insert(id);
+            impl->enqueue([impl, id]() { impl->cancelled_timers.erase(id); });
+        }
         return;
     }
     impl->enqueue([impl, id]() { impl->cancelTimerNow(id); });

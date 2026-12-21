@@ -1,32 +1,23 @@
 #include "dispatch/smtp_pool.h"
 
 #include "core/paths.h"
-#include "dispatch/address_lookup.h"
 #include "core/sanitize.h"
 #include "core/vault.h"
+#include "dispatch/address_lookup.h"
 #include "dispatch/arf_builder.h"
+#include "net/platform_socket.h"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/opensslv.h>
-#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
-#include <cstring>
 #include <ctime>
 #include <deque>
 #include <future>
@@ -45,14 +36,12 @@ namespace spamsheriff::dispatch {
 namespace {
 
 bool isIpLiteral(std::string_view host) noexcept {
-    std::string s(host);
-    if (!s.empty() && s.front() == '[' && s.back() == ']') {
-        s = s.substr(1, s.size() - 2);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host.remove_prefix(1);
+        host.remove_suffix(1);
     }
-    in_addr v4{};
-    in6_addr v6{};
-    return ::inet_pton(AF_INET, s.c_str(), &v4) == 1 ||
-           ::inet_pton(AF_INET6, s.c_str(), &v6) == 1;
+    uint8_t bytes[16]{};
+    return net::parseIpv4Address(host, bytes) || net::parseIpv6Address(host, bytes);
 }
 
 std::string formatOpenSslError(std::string_view context) {
@@ -63,34 +52,6 @@ std::string formatOpenSslError(std::string_view context) {
     char buf[256];
     ERR_error_string_n(err, buf, sizeof(buf));
     return std::string(context) + ": " + std::string(buf);
-}
-
-bool loadCaPemIntoCtx(SSL_CTX* ctx, std::string_view ca_pem, std::string* error) {
-    BIO* bio = BIO_new_mem_buf(ca_pem.data(), static_cast<int>(ca_pem.size()));
-    if (bio == nullptr) {
-        if (error != nullptr) *error = "BIO_new_mem_buf failed";
-        return false;
-    }
-    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-    if (store == nullptr) {
-        BIO_free(bio);
-        if (error != nullptr) *error = "SSL_CTX_get_cert_store returned null";
-        return false;
-    }
-    int loaded = 0;
-    while (X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
-        if (X509_STORE_add_cert(store, cert) == 1) {
-            ++loaded;
-        }
-        X509_free(cert);
-    }
-    ERR_clear_error();
-    BIO_free(bio);
-    if (loaded == 0) {
-        if (error != nullptr) *error = "no valid X509 certificates parsed from ca_pem";
-        return false;
-    }
-    return true;
 }
 
 SSL_CTX* createTlsClientCtx(const TlsClientConfig& cfg, std::string* error) {
@@ -108,32 +69,17 @@ SSL_CTX* createTlsClientCtx(const TlsClientConfig& cfg, std::string* error) {
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
 
-    if (!cfg.ca_pem.empty()) {
-        if (!loadCaPemIntoCtx(ctx, cfg.ca_pem, error)) {
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
-    } else if (!cfg.ca_file.empty()) {
-        if (SSL_CTX_load_verify_file(ctx, cfg.ca_file.c_str()) != 1) {
-            if (error != nullptr) *error = formatOpenSslError("SSL_CTX_load_verify_file");
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
-    } else if (cfg.use_default_verify_paths) {
-        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            if (error != nullptr) *error = formatOpenSslError("SSL_CTX_set_default_verify_paths");
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
+    if (!net::configureOpenSslTrust(ctx, cfg.ca_file, cfg.ca_pem, cfg.use_default_verify_paths, error)) {
+        SSL_CTX_free(ctx);
+        return nullptr;
     }
-
     return ctx;
 }
 
 bool configureSslHostnameVerify(SSL* ssl, std::string_view verify_host, std::string* error) {
     const std::string host = core::stripCrLf(verify_host);
-    if (host.empty()) {
-        if (error != nullptr) *error = "empty TLS verification hostname";
+    if (host.empty() || host.find('\0') != host.npos) {
+        if (error != nullptr) *error = "invalid TLS verification hostname";
         return false;
     }
     if (isIpLiteral(host)) {
@@ -470,7 +416,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         std::string username;
         TlsClientConfig tls_config;
 
-        int fd = -1;
+        net::NativeSocket fd = net::kInvalidSocket;
         net::NetReactor::WatchId watch_id = 0;
         net::NetReactor::TimerId timer_id = 0;
         uint64_t timer_gen = 0;
@@ -619,7 +565,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
     void closeConnection(ProfileConnection& conn, bool send_quit_best_effort) {
         cancelConnTimer(conn);
-        if (send_quit_best_effort && conn.fd >= 0 && conn.tls_active && conn.ssl != nullptr) {
+        if (send_quit_best_effort && net::isValidSocket(conn.fd) && conn.tls_active && conn.ssl != nullptr) {
             const char quit_cmd[] = "QUIT\r\n";
             (void)SSL_write(conn.ssl, quit_cmd, static_cast<int>(sizeof(quit_cmd) - 1U));
         }
@@ -636,10 +582,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             SSL_CTX_free(conn.ssl_ctx);
             conn.ssl_ctx = nullptr;
         }
-        if (conn.fd >= 0) {
-            ::close(conn.fd);
-            conn.fd = -1;
-        }
+        net::closeSocket(conn.fd);
         conn.tls_active = false;
         conn.tls_version.clear();
         conn.state = ConnState::Disconnected;
@@ -662,7 +605,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         core::cleanseString(job.req.secret);
 
         const bool ephemeral = conn->ephemeral;
-        if (!ephemeral && keep_pooled && conn->messages_sent < options.max_messages_per_connection && conn->fd >= 0) {
+        if (!ephemeral && keep_pooled && conn->messages_sent < options.max_messages_per_connection &&
+            net::isValidSocket(conn->fd)) {
             conn->state = ConnState::Idle;
             if (conn->watch_id != 0) {
                 reactor.updateWatch(conn->watch_id, net::NetReactor::kEventRead);
@@ -731,7 +675,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
     }
 
     void flushWrite(const std::shared_ptr<ProfileConnection>& conn) {
-        if (conn->fd < 0) {
+        if (!net::isValidSocket(conn->fd)) {
             return;
         }
         while (conn->write_offset < conn->write_buf.size()) {
@@ -756,19 +700,20 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                 failActiveAndReset(*conn, formatOpenSslError("SSL_write failed"), false);
                 return;
             } else {
-                const ssize_t n = ::send(conn->fd, ptr, rem, MSG_NOSIGNAL);
+                int code = 0;
+                const int n = net::sendSocketBytes(conn->fd, ptr, rem, &code);
                 if (n > 0) {
                     conn->write_offset += static_cast<std::size_t>(n);
                     continue;
                 }
-                if (n < 0 && errno == EINTR) {
+                if (n < 0 && net::isSocketInterrupted(code)) {
                     continue;
                 }
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (n < 0 && net::isSocketWouldBlock(code)) {
                     reactor.updateWatch(conn->watch_id, net::NetReactor::kEventRead | net::NetReactor::kEventWrite);
                     return;
                 }
-                failActiveAndReset(*conn, "SMTP plaintext send failed: " + std::string(std::strerror(errno)), false);
+                failActiveAndReset(*conn, "SMTP plaintext send failed: " + net::socketErrorMessage(code), false);
                 return;
             }
         }
@@ -811,8 +756,8 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             failActiveAndReset(*conn, err, false);
             return;
         }
-        if (SSL_set_fd(conn->ssl, conn->fd) != 1) {
-            failActiveAndReset(*conn, formatOpenSslError("SSL_set_fd"), false);
+        if (!net::attachSslToSocket(conn->ssl, conn->fd, &err)) {
+            failActiveAndReset(*conn, err, false);
             return;
         }
 
@@ -1229,7 +1174,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
     }
 
     void readAvailable(const std::shared_ptr<ProfileConnection>& conn) {
-        if (conn->fd < 0) {
+        if (!net::isValidSocket(conn->fd)) {
             return;
         }
         char buf[4096];
@@ -1272,15 +1217,16 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                                                    : formatOpenSslError("SSL_read failed"), false);
                 return;
             } else {
-                const ssize_t n = ::recv(conn->fd, buf, sizeof(buf), 0);
+                int code = 0;
+                const int n = net::recvSocketBytes(conn->fd, buf, sizeof(buf), &code);
                 if (n > 0) {
                     conn->read_buf.append(buf, static_cast<std::size_t>(n));
                     continue;
                 }
-                if (n < 0 && errno == EINTR) {
+                if (n < 0 && net::isSocketInterrupted(code)) {
                     continue;
                 }
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (n < 0 && net::isSocketWouldBlock(code)) {
                     break;
                 }
                 while (conn->active.has_value() && !conn->tls_active) {
@@ -1294,8 +1240,11 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                         return;
                     }
                 }
-                failActiveAndReset(*conn, (n == 0) ? "SMTP plaintext connection closed by peer"
-                                                   : ("SMTP recv error: " + std::string(std::strerror(errno))), false);
+                failActiveAndReset(
+                    *conn,
+                    (n == 0) ? "SMTP plaintext connection closed by peer"
+                             : ("SMTP recv error: " + net::socketErrorMessage(code)),
+                    false);
                 return;
             }
         }
@@ -1314,15 +1263,13 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         }
     }
 
-    void onSocketEvent(const std::shared_ptr<ProfileConnection>& conn, int fd, short revents) {
-        if (conn->fd != fd || fd < 0) {
+    void onSocketEvent(const std::shared_ptr<ProfileConnection>& conn, net::NativeSocket fd, short revents) {
+        if (conn->fd != fd || !net::isValidSocket(fd)) {
             return;
         }
         if (conn->state == ConnState::ConnectingTcp) {
-            int so_err = 0;
-            socklen_t len = sizeof(so_err);
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
-                failActiveAndReset(*conn, "TCP connect failed: " + std::string(std::strerror(so_err != 0 ? so_err : errno)), false);
+            if (const int code = net::socketPendingError(fd); code != 0) {
+                failActiveAndReset(*conn, "TCP connect failed: " + net::socketErrorMessage(code), false);
                 return;
             }
             if (conn->tls_mode == core::TlsMode::ImplicitTls) {
@@ -1343,7 +1290,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
 
         if ((revents & net::NetReactor::kEventWrite) != 0 && conn->write_offset < conn->write_buf.size()) {
             flushWrite(conn);
-            if (conn->fd < 0) {
+            if (!net::isValidSocket(conn->fd)) {
                 return;
             }
         }
@@ -1368,67 +1315,26 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
     }
 
     void connectAddress(const std::shared_ptr<ProfileConnection>& conn, const std::string& address) {
-        addrinfo hints{};
-        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res_list = nullptr;
-        const std::string port_str = std::to_string(conn->port);
-        const int gai_rc = ::getaddrinfo(address.c_str(), port_str.c_str(), &hints, &res_list);
-        if (gai_rc != 0 || res_list == nullptr) {
-            failActiveAndReset(*conn, std::string("DNS resolve failed for SMTP host: ") + ::gai_strerror(gai_rc), false);
+        std::string error;
+        conn->fd = net::connectNonBlockingTcp(address, conn->port, &error);
+        if (!net::isValidSocket(conn->fd)) {
+            failActiveAndReset(*conn, "SMTP TCP connect failed: " + error, false);
             return;
         }
-
-        int sock = -1;
-        int connect_errno = 0;
-        for (addrinfo* rp = res_list; rp != nullptr; rp = rp->ai_next) {
-            sock = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
-            if (sock < 0) {
-                connect_errno = errno;
-                continue;
-            }
-            const int rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
-            if (rc == 0 || errno == EINPROGRESS) {
-                connect_errno = (rc == 0) ? 0 : EINPROGRESS;
-                break;
-            }
-            connect_errno = errno;
-            ::close(sock);
-            sock = -1;
-        }
-        ::freeaddrinfo(res_list);
-
-        if (sock < 0) {
-            failActiveAndReset(*conn, "SMTP TCP connect failed: " + std::string(std::strerror(connect_errno)), false);
-            return;
-        }
-
-        conn->fd = sock;
+        conn->state = ConnState::ConnectingTcp;
         std::weak_ptr<Impl> weak_self = shared_from_this();
         std::weak_ptr<ProfileConnection> weak_conn = conn;
-        const short init_ev = (connect_errno == EINPROGRESS)
-            ? net::NetReactor::kEventWrite
-            : net::NetReactor::kEventRead;
-        conn->watch_id = reactor.addWatch(sock, init_ev, [weak_self, weak_conn](int fd, short revents) {
-            auto self = weak_self.lock();
-            auto c = weak_conn.lock();
-            if (self && c) {
-                self->onSocketEvent(c, fd, revents);
-            }
-        });
-
+        conn->watch_id = reactor.addWatch(
+            conn->fd,
+            net::NetReactor::kEventWrite,
+            [weak_self, weak_conn](net::NativeSocket fd, short revents) {
+                auto self = weak_self.lock();
+                auto c = weak_conn.lock();
+                if (self && c) {
+                    self->onSocketEvent(c, fd, revents);
+                }
+            });
         armConnTimer(conn, options.connect_timeout, "SMTP TCP connect timeout");
-
-        if (connect_errno == EINPROGRESS) {
-            conn->state = ConnState::ConnectingTcp;
-        } else if (conn->tls_mode == core::TlsMode::ImplicitTls) {
-            startTlsHandshake(conn);
-        } else {
-            conn->state = ConnState::WaitBanner;
-            armConnTimer(conn, options.command_timeout, "SMTP banner timeout");
-            readAvailable(conn);
-        }
     }
 
     void pumpNext(const std::shared_ptr<ProfileConnection>& conn) {
@@ -1466,11 +1372,9 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
         }
 
         const bool conn_matches =
-            (conn->fd >= 0 && conn->state == ConnState::Idle && conn->tls_active &&
-             conn->messages_sent < options.max_messages_per_connection &&
-             conn->host == job.req.profile.host &&
-             conn->port == job.req.profile.port &&
-             conn->tls_mode == job.req.profile.tls_mode &&
+            (net::isValidSocket(conn->fd) && conn->state == ConnState::Idle && conn->tls_active &&
+             conn->messages_sent < options.max_messages_per_connection && conn->host == job.req.profile.host &&
+             conn->port == job.req.profile.port && conn->tls_mode == job.req.profile.tls_mode &&
              conn->username == job.req.profile.username &&
              conn->tls_config == job.req.tls_override.value_or(options.tls));
 
@@ -1486,7 +1390,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             armConnTimer(conn, options.command_timeout, "SMTP RSET timeout");
             queueWrite(conn, "RSET\r\n", "C: RSET");
         } else {
-            if (conn->fd >= 0) {
+            if (net::isValidSocket(conn->fd)) {
                 closeConnection(*conn, true);
             }
             conn->active_reused = false;

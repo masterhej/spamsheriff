@@ -2,8 +2,7 @@
 
 #include "core/paths.h"
 #include "core/sanitize.h"
-
-#include <arpa/inet.h>
+#include "net/platform_socket.h"
 
 #include <algorithm>
 #include <array>
@@ -957,10 +956,12 @@ std::optional<std::string> normalizeObfuscatedIpv4(std::string_view host) {
         ip |= static_cast<uint32_t>(vals[i] << (8U * (3U - i)));
     }
 
-    return std::to_string((ip >> 24U) & 0xFFU) + "." +
-           std::to_string((ip >> 16U) & 0xFFU) + "." +
-           std::to_string((ip >> 8U) & 0xFFU) + "." +
-           std::to_string(ip & 0xFFU);
+    const uint8_t bytes[] = {
+        static_cast<uint8_t>(ip >> 24U),
+        static_cast<uint8_t>(ip >> 16U),
+        static_cast<uint8_t>(ip >> 8U),
+        static_cast<uint8_t>(ip)};
+    return net::formatIpv4Address(bytes);
 }
 
 std::string buildUrlPathTemplate(std::string_view path) {
@@ -1016,7 +1017,7 @@ bool UrlExtractor::loadBenignDomainsFromFile(
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
         if (error != nullptr) {
-            *error = "failed to open benign domains file: " + path.string();
+            *error = "failed to open benign domains file: " + core::pathToUtf8(path);
         }
         return false;
     }
@@ -1153,16 +1154,15 @@ std::optional<core::ExtractedUrl> UrlExtractor::normalizeUrl(
     // 5. Check IPv6 bracket literal, then obfuscated IPv4 literal, then IDNA2008 domain
     if (decoded_host.size() >= 3U && decoded_host.front() == '[' && decoded_host.back() == ']') {
         const std::string inner = decoded_host.substr(1U, decoded_host.size() - 2U);
-        in6_addr addr6{};
-        if (::inet_pton(AF_INET6, inner.c_str(), &addr6) != 1) {
+        uint8_t addr6[16]{};
+        if (!net::parseIpv6Address(inner, addr6)) {
             return std::nullopt;
         }
-        char buf[INET6_ADDRSTRLEN]{};
-        if (::inet_ntop(AF_INET6, &addr6, buf, sizeof(buf)) == nullptr) {
+        out.host_ascii = net::formatIpv6Address(addr6);
+        if (out.host_ascii.empty()) {
             return std::nullopt;
         }
         out.is_ip_literal = true;
-        out.host_ascii = buf;
     } else if (auto ipv4 = normalizeObfuscatedIpv4(decoded_host)) {
         out.is_ip_literal = true;
         out.host_ascii = *ipv4;

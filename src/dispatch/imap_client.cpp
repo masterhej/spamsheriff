@@ -1,30 +1,21 @@
 #include "dispatch/imap_client.h"
 
 #include "core/paths.h"
-#include "dispatch/address_lookup.h"
 #include "core/sanitize.h"
 #include "core/vault.h"
+#include "dispatch/address_lookup.h"
+#include "net/platform_socket.h"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/opensslv.h>
-#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <cstdio>
-#include <cstring>
 #include <future>
 #include <memory>
 #include <optional>
@@ -41,14 +32,12 @@ namespace spamsheriff::dispatch {
 namespace {
 
 bool isIpLiteral(std::string_view host) noexcept {
-    std::string s(host);
-    if (!s.empty() && s.front() == '[' && s.back() == ']') {
-        s = s.substr(1, s.size() - 2);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host.remove_prefix(1);
+        host.remove_suffix(1);
     }
-    in_addr v4{};
-    in6_addr v6{};
-    return ::inet_pton(AF_INET, s.c_str(), &v4) == 1 ||
-           ::inet_pton(AF_INET6, s.c_str(), &v6) == 1;
+    uint8_t bytes[16]{};
+    return net::parseIpv4Address(host, bytes) || net::parseIpv6Address(host, bytes);
 }
 
 std::string formatOpenSslError(std::string_view context) {
@@ -59,34 +48,6 @@ std::string formatOpenSslError(std::string_view context) {
     char buf[256];
     ERR_error_string_n(err, buf, sizeof(buf));
     return std::string(context) + ": " + std::string(buf);
-}
-
-bool loadCaPemIntoCtx(SSL_CTX* ctx, std::string_view ca_pem, std::string* error) {
-    BIO* bio = BIO_new_mem_buf(ca_pem.data(), static_cast<int>(ca_pem.size()));
-    if (bio == nullptr) {
-        if (error != nullptr) *error = "BIO_new_mem_buf failed";
-        return false;
-    }
-    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-    if (store == nullptr) {
-        BIO_free(bio);
-        if (error != nullptr) *error = "SSL_CTX_get_cert_store returned null";
-        return false;
-    }
-    int loaded = 0;
-    while (X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
-        if (X509_STORE_add_cert(store, cert) == 1) {
-            ++loaded;
-        }
-        X509_free(cert);
-    }
-    ERR_clear_error();
-    BIO_free(bio);
-    if (loaded == 0) {
-        if (error != nullptr) *error = "no valid X509 certificates parsed from ca_pem";
-        return false;
-    }
-    return true;
 }
 
 SSL_CTX* createTlsClientCtx(const TlsClientConfig& cfg, std::string* error) {
@@ -103,31 +64,17 @@ SSL_CTX* createTlsClientCtx(const TlsClientConfig& cfg, std::string* error) {
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
 
-    if (!cfg.ca_pem.empty()) {
-        if (!loadCaPemIntoCtx(ctx, cfg.ca_pem, error)) {
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
-    } else if (!cfg.ca_file.empty()) {
-        if (SSL_CTX_load_verify_file(ctx, cfg.ca_file.c_str()) != 1) {
-            if (error != nullptr) *error = formatOpenSslError("SSL_CTX_load_verify_file");
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
-    } else if (cfg.use_default_verify_paths) {
-        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            if (error != nullptr) *error = formatOpenSslError("SSL_CTX_set_default_verify_paths");
-            SSL_CTX_free(ctx);
-            return nullptr;
-        }
+    if (!net::configureOpenSslTrust(ctx, cfg.ca_file, cfg.ca_pem, cfg.use_default_verify_paths, error)) {
+        SSL_CTX_free(ctx);
+        return nullptr;
     }
     return ctx;
 }
 
 bool configureSslHostnameVerify(SSL* ssl, std::string_view verify_host, std::string* error) {
     const std::string host = core::stripCrLf(verify_host);
-    if (host.empty()) {
-        if (error != nullptr) *error = "empty TLS verification hostname";
+    if (host.empty() || host.find('\0') != host.npos) {
+        if (error != nullptr) *error = "invalid TLS verification hostname";
         return false;
     }
     if (isIpLiteral(host)) {
@@ -357,7 +304,7 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         std::function<void(ImapCleanupResult)> cleanup_cb;
         ImapCleanupResult cleanup_res;
 
-        int fd = -1;
+        net::NativeSocket fd = net::kInvalidSocket;
         net::NetReactor::WatchId watch_id = 0;
         net::NetReactor::TimerId timer_id = 0;
         uint64_t timer_gen = 0;
@@ -441,10 +388,7 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                 SSL_CTX_free(ssl_ctx);
                 ssl_ctx = nullptr;
             }
-            if (fd >= 0) {
-                ::close(fd);
-                fd = -1;
-            }
+            net::closeSocket(fd);
             tls_active = false;
         }
 
@@ -505,7 +449,7 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         }
 
         void flushWrite() {
-            if (fd < 0) {
+            if (!net::isValidSocket(fd)) {
                 return;
             }
             while (write_offset < write_buf.size()) {
@@ -530,19 +474,20 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                     fail(formatOpenSslError("IMAP SSL_write failed"));
                     return;
                 } else {
-                    const ssize_t n = ::send(fd, ptr, rem, MSG_NOSIGNAL);
+                    int code = 0;
+                    const int n = net::sendSocketBytes(fd, ptr, rem, &code);
                     if (n > 0) {
                         write_offset += static_cast<std::size_t>(n);
                         continue;
                     }
-                    if (n < 0 && errno == EINTR) {
+                    if (n < 0 && net::isSocketInterrupted(code)) {
                         continue;
                     }
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (n < 0 && net::isSocketWouldBlock(code)) {
                         reactor.updateWatch(watch_id, net::NetReactor::kEventRead | net::NetReactor::kEventWrite);
                         return;
                     }
-                    fail("IMAP plaintext send failed: " + std::string(std::strerror(errno)));
+                    fail("IMAP plaintext send failed: " + net::socketErrorMessage(code));
                     return;
                 }
             }
@@ -571,8 +516,8 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                 fail(err);
                 return;
             }
-            if (SSL_set_fd(ssl, fd) != 1) {
-                fail(formatOpenSslError("IMAP SSL_set_fd"));
+            if (!net::attachSslToSocket(ssl, fd, &err)) {
+                fail(err);
                 return;
             }
             state = State::TlsHandshake;
@@ -1094,7 +1039,7 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         }
 
         void readAvailable() {
-            if (fd < 0 || state == State::Done) {
+            if (!net::isValidSocket(fd) || state == State::Done) {
                 return;
             }
             char buf[8192];
@@ -1131,7 +1076,8 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                                   : formatOpenSslError("IMAP SSL_read failed"));
                     return;
                 } else {
-                    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    int code = 0;
+                    const int n = net::recvSocketBytes(fd, buf, sizeof(buf), &code);
                     if (n > 0) {
                         read_buf.append(buf, static_cast<std::size_t>(n));
                         parseBufferedFrames();
@@ -1142,33 +1088,32 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                         }
                         continue;
                     }
-                    if (n < 0 && errno == EINTR) {
+                    if (n < 0 && net::isSocketInterrupted(code)) {
                         continue;
                     }
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (n < 0 && net::isSocketWouldBlock(code)) {
                         break;
                     }
                     parseBufferedFrames();
                     if (state == State::Done || state == State::TlsHandshake) {
                         return;
                     }
-                    fail((n == 0) ? "IMAP plaintext connection closed by peer"
-                                  : ("IMAP recv error: " + std::string(std::strerror(errno))));
+                    fail(
+                        (n == 0) ? "IMAP plaintext connection closed by peer"
+                                 : ("IMAP recv error: " + net::socketErrorMessage(code)));
                     return;
                 }
             }
             parseBufferedFrames();
         }
 
-        void onSocketEvent(int ready_fd, short revents) {
-            if (fd != ready_fd || fd < 0 || state == State::Done) {
+        void onSocketEvent(net::NativeSocket ready_fd, short revents) {
+            if (fd != ready_fd || !net::isValidSocket(fd) || state == State::Done) {
                 return;
             }
             if (state == State::ConnectingTcp) {
-                int so_err = 0;
-                socklen_t len = sizeof(so_err);
-                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
-                    fail("IMAP TCP connect failed: " + std::string(std::strerror(so_err != 0 ? so_err : errno)));
+                if (const int code = net::socketPendingError(fd); code != 0) {
+                    fail("IMAP TCP connect failed: " + net::socketErrorMessage(code));
                     return;
                 }
                 if (profile.tls_mode == core::TlsMode::ImplicitTls) {
@@ -1211,63 +1156,22 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         }
 
         void connectAddress(const std::string& address) {
-            addrinfo hints{};
-            hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            addrinfo* res_list = nullptr;
-            const std::string port_str = std::to_string(profile.port);
-            const int gai_rc = ::getaddrinfo(address.c_str(), port_str.c_str(), &hints, &res_list);
-            if (gai_rc != 0 || res_list == nullptr) {
-                fail(std::string("IMAP DNS resolve failed: ") + ::gai_strerror(gai_rc));
+            std::string error;
+            fd = net::connectNonBlockingTcp(address, profile.port, &error);
+            if (!net::isValidSocket(fd)) {
+                fail("IMAP TCP connect failed: " + error);
                 return;
             }
-
-            int sock = -1;
-            int connect_errno = 0;
-            for (addrinfo* rp = res_list; rp != nullptr; rp = rp->ai_next) {
-                sock = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
-                if (sock < 0) {
-                    connect_errno = errno;
-                    continue;
-                }
-                const int rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
-                if (rc == 0 || errno == EINPROGRESS) {
-                    connect_errno = (rc == 0) ? 0 : EINPROGRESS;
-                    break;
-                }
-                connect_errno = errno;
-                ::close(sock);
-                sock = -1;
-            }
-            ::freeaddrinfo(res_list);
-
-            if (sock < 0) {
-                fail("IMAP TCP connect failed: " + std::string(std::strerror(connect_errno)));
-                return;
-            }
-
-            fd = sock;
-            std::weak_ptr<Session> weak = shared_from_this();
-            const short init_ev = (connect_errno == EINPROGRESS)
-                ? net::NetReactor::kEventWrite
-                : net::NetReactor::kEventRead;
-            watch_id = reactor.addWatch(sock, init_ev, [weak](int ready_fd, short revents) {
-                if (auto self = weak.lock()) {
-                    self->onSocketEvent(ready_fd, revents);
-                }
-            });
+            state = State::ConnectingTcp;
+            watch_id = reactor.addWatch(
+                fd,
+                net::NetReactor::kEventWrite,
+                [weak = weak_from_this()](net::NativeSocket ready_fd, short revents) {
+                    if (auto self = weak.lock()) {
+                        self->onSocketEvent(ready_fd, revents);
+                    }
+                });
             armTimer(options.connect_timeout, "IMAP TCP connect timeout");
-
-            if (connect_errno == EINPROGRESS) {
-                state = State::ConnectingTcp;
-            } else if (profile.tls_mode == core::TlsMode::ImplicitTls) {
-                startTlsHandshake();
-            } else {
-                state = State::WaitGreeting;
-                armTimer(options.command_timeout, "IMAP greeting timeout");
-                readAvailable();
-            }
         }
     };
 
