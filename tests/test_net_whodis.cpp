@@ -1,15 +1,17 @@
 #include "core/paths.h"
 #include "core/psl.h"
 #include "core/sanitize.h"
+#include "net/child_process.h"
 #include "net/cidr_trie.h"
 #include "net/dns_ares.h"
+#include "net/platform_socket.h"
 #include "net/reactor.h"
 #include "net/whodis_client.h"
 #include "store/db.h"
+#include "test_platform.h"
 
 #include <nuski/core/json.h>
 
-#include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,6 +25,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -32,18 +35,14 @@
 #include <unordered_set>
 #include <vector>
 
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
-
 namespace {
 
 using namespace std::chrono_literals;
+namespace net = spamsheriff::net;
+namespace test = spamsheriff::test;
+using ScopedEnv = test::ScopedEnvVar;
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 void checkImpl(bool cond, const char* expr, int line) {
     if (!cond) {
@@ -60,7 +59,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamsheriff_net_test_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_net_test_" + tag + "_" + std::to_string(test::currentPid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -84,43 +83,6 @@ bool waitFor(Pred&& pred, std::chrono::milliseconds timeout = 5s) {
     }
     return pred();
 }
-
-size_t countOpenFds() {
-    size_t count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
-        (void)entry;
-        ++count;
-    }
-    return count;
-}
-
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const char* value) : name_(name) {
-        if (const char* prior = std::getenv(name)) {
-            had_value_ = true;
-            old_value_ = prior;
-        }
-        if (value != nullptr) {
-            ::setenv(name, value, 1);
-        } else {
-            ::unsetenv(name);
-        }
-    }
-
-    ~ScopedEnv() {
-        if (had_value_) {
-            ::setenv(name_.c_str(), old_value_.c_str(), 1);
-        } else {
-            ::unsetenv(name_.c_str());
-        }
-    }
-
-private:
-    std::string name_;
-    std::string old_value_;
-    bool had_value_ = false;
-};
 
 uint16_t readBe16(const uint8_t* p) {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
@@ -175,48 +137,12 @@ struct FakeDnsAnswer {
 class FakeDnsServer {
 public:
     FakeDnsServer() {
-        udp_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        tcp_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (udp_fd_ < 0 || tcp_fd_ < 0) {
-            throw std::runtime_error("failed to create fake DNS sockets");
-        }
-        int one = 1;
-        (void)::setsockopt(tcp_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (::bind(udp_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            throw std::runtime_error("failed to bind fake UDP DNS socket");
-        }
-        socklen_t len = sizeof(addr);
-        if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-            throw std::runtime_error("failed to inspect fake DNS socket");
-        }
-        port_ = ntohs(addr.sin_port);
-        addr.sin_port = htons(port_);
-        if (::bind(tcp_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-            ::listen(tcp_fd_, 16) != 0) {
-            throw std::runtime_error("failed to bind/listen fake TCP DNS socket");
-        }
-
         udp_thread_ = std::thread([this]() { udpLoop(); });
         tcp_thread_ = std::thread([this]() { tcpLoop(); });
     }
 
     ~FakeDnsServer() {
         stopping_.store(true, std::memory_order_release);
-        if (udp_fd_ >= 0) {
-            (void)::shutdown(udp_fd_, SHUT_RDWR);
-            ::close(udp_fd_);
-            udp_fd_ = -1;
-        }
-        if (tcp_fd_ >= 0) {
-            (void)::shutdown(tcp_fd_, SHUT_RDWR);
-            ::close(tcp_fd_);
-            tcp_fd_ = -1;
-        }
         if (udp_thread_.joinable()) {
             udp_thread_.join();
         }
@@ -225,7 +151,7 @@ public:
         }
     }
 
-    [[nodiscard]] uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] uint16_t port() const noexcept { return udp_.port(); }
 
     void addAnswer(std::string name, uint16_t type, std::string value, uint32_t ttl = 30, uint16_t priority = 0) {
         if (!name.empty() && name.back() == '.') {
@@ -360,7 +286,7 @@ private:
         response[7] = 0;
         response[10] = 0;
         response[11] = 0;
-        response.insert(response.end(), query.begin() + 12, query.begin() + static_cast<long>(question_end));
+        response.insert(response.end(), query.begin() + 12, query.begin() + static_cast<std::ptrdiff_t>(question_end));
 
         std::vector<uint8_t> answer_bytes;
         for (const auto& answer : answers) {
@@ -371,15 +297,14 @@ private:
             appendBe32(answer_bytes, answer.ttl);
             std::vector<uint8_t> rdata;
             if (answer.type == 1U) {
-                in_addr addr{};
-                if (::inet_pton(AF_INET, answer.value.c_str(), &addr) == 1) {
-                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&addr);
+                uint8_t bytes[4]{};
+                if (net::parseIpv4Address(answer.value, bytes)) {
                     rdata.insert(rdata.end(), bytes, bytes + 4U);
                 }
             } else if (answer.type == 28U) {
-                in6_addr addr{};
-                if (::inet_pton(AF_INET6, answer.value.c_str(), &addr) == 1) {
-                    rdata.insert(rdata.end(), addr.s6_addr, addr.s6_addr + 16U);
+                uint8_t bytes[16]{};
+                if (net::parseIpv6Address(answer.value, bytes)) {
+                    rdata.insert(rdata.end(), bytes, bytes + 16U);
                 }
             } else if (answer.type == 16U) {
                 size_t pos = 0;
@@ -414,46 +339,43 @@ private:
     }
 
     void udpLoop() {
-        while (!stopping_.load(std::memory_order_acquire)) {
-            uint8_t buf[4096];
-            sockaddr_in peer{};
-            socklen_t peer_len = sizeof(peer);
-            const ssize_t n = ::recvfrom(udp_fd_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-            if (n <= 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
-            const std::vector<uint8_t> query(buf, buf + n);
-            const auto response = buildResponse(query, false);
-            if (!response.empty()) {
-                (void)::sendto(udp_fd_, response.data(), response.size(), 0, reinterpret_cast<sockaddr*>(&peer), peer_len);
-            }
-        }
+        udp_.serveUdp(stopping_, [this](const auto& query) { return buildResponse(query, false); });
     }
 
-    static bool readExact(int fd, uint8_t* out, size_t len) {
-        size_t done = 0;
-        while (done < len) {
-            const ssize_t n = ::recv(fd, out + done, len - done, 0);
+    bool readExact(net::NativeSocket fd, uint8_t* out, size_t len) const {
+        while (len && !stopping_) {
+            int error = 0;
+            const int n = net::recvSocketBytes(fd, out, len, &error);
+            if (n < 0 && test::LoopbackDnsSocket::retry(error)) {
+                continue;
+            }
             if (n <= 0) {
                 return false;
             }
-            done += static_cast<size_t>(n);
+            out += n;
+            len -= static_cast<size_t>(n);
         }
-        return true;
+        return len == 0;
+    }
+
+    bool sendAll(net::NativeSocket fd, const uint8_t* bytes, size_t len) const {
+        while (len && !stopping_) {
+            int error = 0;
+            const int n = net::sendSocketBytes(fd, bytes, len, &error);
+            if (n < 0 && test::LoopbackDnsSocket::retry(error)) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+            bytes += n;
+            len -= static_cast<size_t>(n);
+        }
+        return len == 0;
     }
 
     void tcpLoop() {
-        while (!stopping_.load(std::memory_order_acquire)) {
-            const int client = ::accept4(tcp_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-            if (client < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
+        tcp_.serveTcp(stopping_, [this](net::NativeSocket client) {
             for (;;) {
                 uint8_t lenbuf[2] = {};
                 if (!readExact(client, lenbuf, sizeof(lenbuf))) {
@@ -475,16 +397,16 @@ private:
                     static_cast<uint8_t>(response.size() >> 8U),
                     static_cast<uint8_t>(response.size() & 0xffU),
                 };
-                (void)::send(client, outlen, sizeof(outlen), MSG_NOSIGNAL);
-                (void)::send(client, response.data(), response.size(), MSG_NOSIGNAL);
+                if (!sendAll(client, outlen, sizeof(outlen)) ||
+                    !sendAll(client, response.data(), response.size())) {
+                    break;
+                }
             }
-            ::close(client);
-        }
+        });
     }
 
-    int udp_fd_ = -1;
-    int tcp_fd_ = -1;
-    uint16_t port_ = 0;
+    test::LoopbackDnsSocket udp_;
+    test::LoopbackDnsSocket tcp_{udp_.port()};
     std::atomic<bool> stopping_{false};
     std::thread udp_thread_;
     std::thread tcp_thread_;
@@ -496,25 +418,112 @@ private:
     std::atomic<int> observed_edns_payload_{0};
 };
 
+void testChildProcess() {
+    net::ChildProcessOptions opts;
+    opts.executable = test::stringToUtf8Path(test::pythonExecutable());
+    opts.search_path = true;
+    const std::string argument = "space \"quoted\" \\ trailing\\";
+    const std::string value = "caf\xc3\xa9";
+    ScopedEnv inherited("CHILD_UNSET", "remove");
+    opts.env_unset = {"CHILD_UNSET"};
+    opts.env_overrides = {{"CHILD_VALUE", value}};
+    opts.args = {"-u", "-c",
+        "import os,sys\n"
+        "assert 'CHILD_UNSET' not in os.environ\n"
+        "sys.stdout.buffer.write((sys.argv[1]+os.environ['CHILD_VALUE']).encode('utf8'))\n"
+        "sys.stderr.buffer.write(b'e'*131072)\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
+        "sys.exit(7)", argument};
+    net::ChildProcessResult result;
+    const std::string binary("x\0\r\ny", 5);
+    CHECK(net::ChildProcess::runAndCapture(opts, binary, 1024, 5, 5s, &result));
+    CHECK(result.exit_code == 7);
+    CHECK(result.stdout_data == argument + value + binary);
+    CHECK(!result.stdout_truncated);
+    CHECK(result.stderr_truncated && result.stderr_data == "eeeee");
+
+    opts.args = {"-u", "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"};
+    const std::string bulk(2U * 1024U * 1024U, 'x');
+    CHECK(net::ChildProcess::runAndCapture(opts, bulk, 3, 0, 5s, &result));
+    CHECK(result.exit_code == 0 && result.stdout_data == "xxx" && result.stdout_truncated);
+    CHECK(!result.stderr_truncated && result.stderr_data.empty());
+
+    std::string output;
+    std::promise<int> exited;
+    auto exit_code = exited.get_future();
+    net::ChildProcess child;
+    CHECK(child.start(opts, [&](std::string_view bytes) { output.append(bytes); }, {},
+                      [&](int code) { exited.set_value(code); }));
+    CHECK(child.isRunning() && child.pid() > 0);
+    CHECK(!child.start(opts, {}, {}, {}));
+    CHECK(child.writeStdin(binary));
+    net::ChildProcess moved(std::move(child));
+    CHECK(!child.isRunning() && child.pid() == -1);
+    CHECK(moved.writeStdin("tail"));
+    moved.closeStdin();
+    CHECK(!moved.writeStdin("closed"));
+    CHECK(exit_code.wait_for(5s) == std::future_status::ready);
+    if (exit_code.wait_for(0s) == std::future_status::ready) {
+        CHECK(exit_code.get() == 0);
+        CHECK(output == binary + "tail");
+    }
+    opts.args = {"-c", "import time; time.sleep(30)"};
+    CHECK(!net::ChildProcess::runAndCapture(opts, {}, 0, 0, 50ms, &result));
+    CHECK(result.timed_out && !result.error.empty());
+    std::atomic<int> exits{0};
+    CHECK(moved.start(opts, {}, {}, [&](int) { ++exits; }));
+    moved.terminateGraceful(25);
+    CHECK(!moved.isRunning() && exits == 1);
+    moved.killNow();
+    CHECK(exits == 1);
+    CHECK(moved.start(opts, {}, {}, {}));
+    moved.cancelAsync();
+    CHECK(!moved.isRunning() && !moved.writeStdin("x"));
+
+    opts.terminate_on_stdout_close = true;
+    opts.args = {"-c", "import os,time; os.close(1); time.sleep(30)"};
+    CHECK(net::ChildProcess::runAndCapture(opts, {}, 0, 0, 5s, &result));
+    CHECK(result.exit_code != 0 && !result.timed_out);
+
+    opts.args = {binary};
+    CHECK(!net::ChildProcess::runAndCapture(opts, {}, 1, 1, 1s, &result));
+    CHECK(!result.error.empty() && !result.timed_out);
+    opts.args.clear();
+    opts.executable.clear();
+    CHECK(!moved.start(opts, {}, {}, {}));
+    CHECK(!net::ChildProcess::runAndCapture(opts, {}, 0, 0, 1s, nullptr));
+}
+
 void testReactor() {
     spamsheriff::core::initProcessRuntime();
-    const size_t fds_before = countOpenFds();
+#ifdef _WIN32
+    // Winsock may retain process-wide handles on the first socket creation.
+    net::NativeSocket warmup[2] = {net::kInvalidSocket, net::kInvalidSocket};
+    CHECK(net::createSocketPair(warmup, true));
+    net::closeSocket(warmup[0]);
+    net::closeSocket(warmup[1]);
+#endif
+    const size_t fds_before = test::openDescriptorCount();
     {
         spamsheriff::net::NetReactor reactor;
         CHECK(reactor.isRunning());
 
-        int pipe_fds[2] = {-1, -1};
-        CHECK(::pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) == 0);
+        net::NativeSocket sockets[2] = {net::kInvalidSocket, net::kInvalidSocket};
+        const bool opened = net::createSocketPair(sockets, true);
+        CHECK(opened);
+        if (!opened) {
+            return;
+        }
         std::atomic<int> callbacks{0};
         std::atomic<bool> on_reactor{false};
         std::atomic<bool> timer_fired{false};
 
-        uint64_t watch = 0;
-        watch = reactor.addWatch(pipe_fds[0], spamsheriff::net::NetReactor::kEventRead,
-            [&](int fd, short) {
+        std::atomic<uint64_t> watch{0};
+        watch = reactor.addWatch(sockets[0], spamsheriff::net::NetReactor::kEventRead,
+            [&](net::NativeSocket fd, short) {
                 on_reactor = reactor.isReactorThread();
                 uint8_t byte = 0;
-                CHECK(::read(fd, &byte, 1) == 1);
+                CHECK(net::recvSocketBytes(fd, &byte, 1) == 1);
                 ++callbacks;
                 // Deliberately mutate watches and post reentrantly inside the callback.
                 reactor.updateWatch(watch, 0);
@@ -522,14 +531,21 @@ void testReactor() {
                 (void)reactor.callAfter(5ms, [&]() { timer_fired = true; });
             });
         CHECK(watch != 0U);
-        CHECK(::write(pipe_fds[1], "x", 1) == 1);
-        CHECK(waitFor([&]() { return callbacks.load() == 1; }));
-        CHECK(on_reactor.load());
-        CHECK(waitFor([&]() { return timer_fired.load(); }));
-        ::close(pipe_fds[0]);
-        ::close(pipe_fds[1]);
+        int error = 0;
+        const auto sent = net::sendSocketBytes(sockets[1], "x", 1, &error);
+        CHECK(sent == 1);
+        if (sent == 1) {
+            CHECK(waitFor([&]() { return callbacks.load() == 1; }));
+            CHECK(on_reactor.load());
+            CHECK(waitFor([&]() { return timer_fired.load(); }));
+        } else {
+            std::cerr << "Socket pair send failed: " << net::socketErrorMessage(error) << "\n";
+        }
+        reactor.stop();
+        net::closeSocket(sockets[0]);
+        net::closeSocket(sockets[1]);
     }
-    CHECK(countOpenFds() == fds_before);
+    CHECK(test::openDescriptorCount() == fds_before);
 }
 
 void testCidrTrie() {
@@ -745,8 +761,10 @@ void testDnsAresOfflineServer() {
 
 spamsheriff::net::WhodisClientOptions mockOptions(const std::filesystem::path& state_dir = {}) {
     spamsheriff::net::WhodisClientOptions options;
-    options.engine_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
-    options.cli_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
+    options.engine_path = test::stringToUtf8Path(test::pythonExecutable());
+    options.cli_path = test::pythonExecutable();
+    options.engine_prefix_args = {"-u", SPAMSHERIFF_MOCK_WHODIS_ENGINE};
+    options.cli_prefix_args = options.engine_prefix_args;
     options.max_frame_bytes = 1024U * 1024U;
     options.hello_timeout = 2s;
     options.timeout_ms = 3000;
@@ -760,13 +778,119 @@ std::shared_ptr<BatchPromise> makeBatchPromise() {
     return std::make_shared<BatchPromise>();
 }
 
+void testWhodisProcessLifecycle() {
+    using spamsheriff::core::OpSecMode;
+    net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_prefix_args = {"-u", "-c", "import time; time.sleep(30)"};
+    options.hello_timeout = 50ms;
+    options.enable_cli_fallback = false;
+    {
+        net::WhodisClient client(reactor, options);
+        CHECK(waitFor([&] { return client.transportStateForTest() == net::WhodisTransportState::Unavailable; }));
+        CHECK(client.engineSpawnCountForTest() == 2U);
+        auto promise = makeBatchPromise();
+        auto future = promise->get_future();
+        client.lookupRegistration({"late.test"}, OpSecMode::Passive,
+            [promise](auto results) { promise->set_value(std::move(results)); });
+        CHECK(future.wait_for(2s) == std::future_status::ready);
+        if (future.wait_for(0s) == std::future_status::ready) {
+            const auto results = future.get();
+            CHECK(results.size() == 1 && !results.front().ok);
+        }
+    }
+
+    TempDir temp("cli_cancel");
+    options.engine_path = temp.path / "missing-engine";
+    options.enable_cli_fallback = true;
+    options.cli_prefix_args = options.engine_prefix_args;
+    options.max_concurrent_runs = 1;
+    options.max_batch_targets = 1;
+    {
+        net::WhodisClient client(reactor, options);
+        auto promise = makeBatchPromise();
+        auto future = promise->get_future();
+        const auto handle = client.lookupRegistration({"first.test", "second.test"}, OpSecMode::Passive,
+            [promise](auto results) { promise->set_value(std::move(results)); });
+        CHECK(waitFor([&] { return client.activeRunCountForTest() == 1 && client.queuedRunCountForTest() == 1; }));
+        client.cancelRun(handle);
+        CHECK(future.wait_for(2s) == std::future_status::ready);
+        if (future.wait_for(0s) == std::future_status::ready) {
+            const auto results = future.get();
+            CHECK(results.size() == 2 && results[0].error == "cancelled" && results[1].error == "cancelled");
+        }
+        CHECK(client.activeRunCountForTest() == 0 && client.queuedRunCountForTest() == 0);
+    }
+    options.cli_prefix_args = {"-u", "-c", "import time; print('x'*100000); time.sleep(30)"};
+    options.max_frame_bytes = 128;
+    {
+        auto promise = makeBatchPromise();
+        auto future = promise->get_future();
+        auto client = std::make_unique<net::WhodisClient>(reactor, options);
+        client->lookupRegistration({"oversize.test"}, OpSecMode::Passive,
+            [promise, &client, &reactor](auto results) {
+                CHECK(reactor.isReactorThread());
+                client.reset();
+                promise->set_value(std::move(results));
+            });
+        CHECK(future.wait_for(3s) == std::future_status::ready);
+        if (future.wait_for(0s) == std::future_status::ready) {
+            const auto results = future.get();
+            CHECK(results.size() == 1 && results[0].error.find("oversized") != std::string::npos);
+        }
+    }
+    CHECK(waitFor([&] { return reactor.timerCountForTest() == 0; }));
+}
+
+void testWhodisShutdownDuringReactorDrain() {
+    net::NetReactor reactor;
+    auto options = mockOptions();
+    options.engine_prefix_args = {"-u", "-c", "import time; time.sleep(30)"};
+    options.hello_timeout = 30s;
+    auto client = std::make_unique<net::WhodisClient>(reactor, options);
+    std::atomic<int> completions{0};
+    client->lookupRegistration({"shutdown.test"}, spamsheriff::core::OpSecMode::Passive,
+        [&](auto results) {
+            CHECK(!reactor.isRunning());
+            CHECK(results.size() == 1 && results.front().error == "whodis client shut down");
+            ++completions;
+        });
+    CHECK(waitFor([&] { return client->queuedRunCountForTest() == 1; }));
+
+    // Hold the loop inside a task while stop() disables further posts.
+    std::promise<void> entered, release;
+    reactor.post([&] {
+        entered.set_value();
+        CHECK(release.get_future().wait_for(5s) == std::future_status::ready);
+    });
+    entered.get_future().wait();
+    auto stopping = std::async(std::launch::async, [&] { reactor.stop(); });
+    CHECK(waitFor([&] {
+        auto token = std::make_shared<int>();
+        reactor.post([token] {});
+        return token.use_count() == 1;
+    }, 2s));
+    CHECK(reactor.isRunning());
+    std::promise<void> destroying;
+    auto teardown = std::async(std::launch::async, [&] {
+        destroying.set_value();
+        client.reset();
+    });
+    destroying.get_future().wait();
+    CHECK(teardown.wait_for(50ms) == std::future_status::timeout);
+    release.set_value();
+    stopping.get();
+    teardown.get();
+    CHECK(completions == 1);
+}
+
 void testWhodisBatchingFragmentationAndExtraction() {
     TempDir temp("whodis_batch");
     const auto log_path = temp.path / "mock.log";
     ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", "1");
     ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", "1");
     ScopedEnv stderr_noise("MOCK_WHODIS_STDERR", "1");
-    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", log_path.c_str());
+    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", test::utf8PathToString(log_path));
     ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.04");
 
     spamsheriff::net::NetReactor reactor;
@@ -901,10 +1025,10 @@ void testWhodisCancelAndCrashRestart() {
     ScopedEnv oversized("MOCK_WHODIS_OVERSIZED", nullptr);
     ScopedEnv fragment("MOCK_WHODIS_FRAGMENT", nullptr);
     ScopedEnv out_of_order("MOCK_WHODIS_OUT_OF_ORDER", nullptr);
-    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", log_path.c_str());
+    ScopedEnv log_env("MOCK_WHODIS_LOG_FILE", test::utf8PathToString(log_path));
     ScopedEnv delay("MOCK_WHODIS_RUN_DELAY", "0.20");
     const auto state_path = temp.path / "crash-state.txt";
-    ScopedEnv state_env("MOCK_WHODIS_STATE_FILE", state_path.c_str());
+    ScopedEnv state_env("MOCK_WHODIS_STATE_FILE", test::utf8PathToString(state_path));
 
     spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
@@ -957,7 +1081,6 @@ void testWhodisCliFallback() {
     spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = temp.path / "missing-whodis-engine";
-    options.cli_path = SPAMSHERIFF_MOCK_WHODIS_ENGINE;
     spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.transportStateForTest() == spamsheriff::net::WhodisTransportState::CliFallback; }, 5s));
     CHECK(client.isAvailable());
@@ -1042,7 +1165,7 @@ void testWhodisNestedRdapEntities() {
     TempDir temp("whodis_nested_rdap");
     const auto mock_script = temp.path / "nested_rdap_engine.py";
     {
-        std::ofstream ofs(mock_script);
+        std::ofstream ofs(mock_script, std::ios::binary);
         ofs << R"PY(#!/usr/bin/env python3
 import json
 import sys
@@ -1279,15 +1402,14 @@ for line in sys.stdin:
         }
     else:
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+    sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
 )PY";
     }
-    CHECK(::chmod(mock_script.c_str(), 0755) == 0);
 
     spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
-    options.engine_path = mock_script;
+    options.engine_prefix_args = {"-u", test::utf8PathToString(mock_script)};
     options.enable_cli_fallback = false;
     spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
@@ -1357,7 +1479,7 @@ void testWhodisProtocolV6AndStreamingItem() {
     TempDir temp("whodis_v6");
     const auto mock_script = temp.path / "v6_engine.py";
     {
-        std::ofstream ofs(mock_script);
+        std::ofstream ofs(mock_script, std::ios::binary);
         ofs << R"PY(#!/usr/bin/env python3
 import json
 import sys
@@ -1416,8 +1538,8 @@ for line in sys.stdin:
     method = req.get("method", "")
     if method == "hello":
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocol_version": 6}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
     elif method == "run":
         targets = (req.get("params") or {}).get("targets", [])
         items = [build_item(t) for t in targets]
@@ -1432,27 +1554,26 @@ for line in sys.stdin:
                 "method": "item",
                 "params": {"request_id": req_id, "item": item},
             }
-            sys.stdout.write(json.dumps(progress) + "\n")
-            sys.stdout.write(json.dumps(streamed) + "\n")
-            sys.stdout.flush()
+            sys.stdout.buffer.write((json.dumps(progress) + "\n").encode("utf-8"))
+            sys.stdout.buffer.write((json.dumps(streamed) + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
         resp = {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {"token": "v6-stream", "items": items},
         }
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
     else:
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
 )PY";
     }
-    CHECK(::chmod(mock_script.c_str(), 0755) == 0);
 
     spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
-    options.engine_path = mock_script;
+    options.engine_prefix_args = {"-u", test::utf8PathToString(mock_script)};
     options.enable_cli_fallback = false;
     spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.isAvailable(); }, 4s));
@@ -1487,7 +1608,7 @@ void testWhodisCliPartialFailure() {
     TempDir temp("whodis_cli_partial");
     const auto cli_script = temp.path / "partial_cli.py";
     {
-        std::ofstream ofs(cli_script);
+        std::ofstream ofs(cli_script, std::ios::binary);
         ofs << R"PY(#!/usr/bin/env python3
 import json
 import sys
@@ -1536,19 +1657,18 @@ for t in reversed(targets):
         })
     # "omitted-batch.example" is intentionally omitted from items.
 
-sys.stdout.write(json.dumps({"items": items}) + "\n")
-sys.stdout.flush()
+sys.stdout.buffer.write((json.dumps({"items": items}) + "\n").encode("utf-8"))
+sys.stdout.buffer.flush()
 sys.stderr.write("one or more targets failed\n")
 sys.stderr.flush()
 sys.exit(1)
 )PY";
     }
-    CHECK(::chmod(cli_script.c_str(), 0755) == 0);
 
     spamsheriff::net::NetReactor reactor;
     auto options = mockOptions();
     options.engine_path = temp.path / "missing-whodis-engine";
-    options.cli_path = cli_script.string();
+    options.cli_prefix_args = {"-u", test::utf8PathToString(cli_script)};
     options.enable_cli_fallback = true;
     spamsheriff::net::WhodisClient client(reactor, options);
     CHECK(waitFor([&]() { return client.transportStateForTest() == spamsheriff::net::WhodisTransportState::CliFallback; }, 5s));
@@ -1810,9 +1930,11 @@ void testDnsAresUdpSilentNoDataTcpFallback() {
 
 int main() {
     testReactor();
+    testChildProcess();
+    testWhodisProcessLifecycle();
+    testWhodisShutdownDuringReactorDrain();
     testCidrTrie();
     testDnsStaticsAndCanary();
-    testDnsAresOfflineServer();
     testWhodisBatchingFragmentationAndExtraction();
     testWhodisOversizePassiveAndCancel();
     testWhodisCancelAndCrashRestart();
@@ -1821,6 +1943,7 @@ int main() {
     testWhodisNestedRdapEntities();
     testWhodisProtocolV6AndStreamingItem();
     testWhodisCliPartialFailure();
+    testDnsAresOfflineServer();
     testDnsAresSplitCnameChaseAndLoop();
     testCanaryYyyymmddDateExemption();
     testDnsAresUdpSilentNoDataTcpFallback();

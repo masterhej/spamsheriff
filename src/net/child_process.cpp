@@ -340,7 +340,12 @@ struct Process {
         }
         SpawnAttributes attributes;
         checkPosix(::posix_spawnattr_setpgroup(&attributes.attr, 0));
-        checkPosix(::posix_spawnattr_setflags(&attributes.attr, POSIX_SPAWN_SETPGROUP));
+        short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+        // Concurrent launches must not inherit a pipe between pipe() and fcntl().
+        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+        checkPosix(::posix_spawnattr_setflags(&attributes.attr, flags));
 
         auto env = environmentStrings(opts);
         std::vector<char*> envp;
@@ -390,6 +395,7 @@ struct ChildProcess::Impl {
 #endif
     std::deque<std::string> queue;
     std::size_t queued = 0; // Includes the chunk currently being written.
+    bool terminateOnStdoutClose = false;
     bool inputClosed = false;
     bool inputFailed = false;
     bool ioFailed = false;
@@ -557,9 +563,9 @@ struct ChildProcess::Impl {
         }
         if (!ready || (index != 0 && !ok)) {
             ioFailed = true;
-            if (!reaped) {
-                process.signal(true);
-            }
+        }
+        if (!reaped && (ioFailed || (index == 1 && terminateOnStdoutClose))) {
+            process.signal(true);
         }
         --active;
         changed.notify_all();
@@ -637,14 +643,18 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
     return *this;
 }
 
-void ChildProcess::reset() noexcept {
+void ChildProcess::cancelAsync() noexcept {
+    reset(false);
+}
+
+void ChildProcess::reset(bool wait) noexcept {
     if (!impl_) {
         return;
     }
     impl_->abandoned = true;
     impl_->stop(true);
     if (supervisor_.joinable()) {
-        if (callbackOwner == impl_.get()) {
+        if (!wait || callbackOwner == impl_.get()) {
             // The supervisor owns the state until all callbacks have returned.
             supervisor_.detach();
         } else {
@@ -671,6 +681,7 @@ bool ChildProcess::start(const ChildProcessOptions& opts, OutputCallback on_stdo
     try {
         validateOptions(opts);
         auto state = std::make_shared<Impl>();
+        state->terminateOnStdoutClose = opts.terminate_on_stdout_close;
         state->output[0] = std::move(on_stdout);
         state->output[1] = std::move(on_stderr);
         state->exit = std::move(on_exit);

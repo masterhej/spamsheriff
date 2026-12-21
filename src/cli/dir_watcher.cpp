@@ -3,422 +3,706 @@
 #include "core/paths.h"
 #include "core/sanitize.h"
 
+#include <algorithm>
 #include <atomic>
-#include <cerrno>
+#include <condition_variable>
 #include <cstring>
-#include <ctime>
-#include <dirent.h>
-#include <fcntl.h>
-#include <future>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <string_view>
-#include <sys/inotify.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
+#endif
 
 namespace spamsheriff::cli {
-
 namespace {
 
-bool isEligibleFilename(std::string_view name) noexcept {
-    if (name.empty() || name == "." || name == ".." || name == "processed") {
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
+constexpr std::size_t maxBytes = 25U * 1024U * 1024U;
+
+bool isEligibleFilename(std::string_view name) {
+    if (name.empty() || name.front() == '.' || name.find('/') != name.npos ||
+        name.find('\0') != name.npos) {
         return false;
     }
-    if (name.front() == '.') {
+#ifdef _WIN32
+    if (name.find_first_of("\\:") != name.npos) {
         return false;
     }
-    if (name.find('/') != std::string_view::npos || name.find('\0') != std::string_view::npos) {
-        return false;
-    }
-    const std::string lower = core::toLowerAscii(name);
+#endif
+    const auto lower = core::toLowerAscii(name);
     return lower.ends_with(".eml") || lower.ends_with(".mbox");
 }
 
-void splitStemAndExt(std::string_view filename, std::string& stem, std::string& ext) {
-    const std::size_t dot = filename.rfind('.');
-    if (dot == std::string_view::npos || dot == 0U) {
-        stem.assign(filename);
-        ext.clear();
-        return;
+#ifdef _WIN32
+using Handle = HANDLE;
+const Handle invalid = INVALID_HANDLE_VALUE;
+#else
+using Handle = int;
+constexpr Handle invalid = -1;
+#endif
+
+struct File {
+    Handle value = invalid;
+    explicit File(Handle h = invalid) : value(h) {}
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+    ~File() { close(); }
+    void close() {
+        if (value != invalid) {
+#ifdef _WIN32
+            ::CloseHandle(value);
+#else
+            ::close(value);
+#endif
+            value = invalid;
+        }
     }
-    stem.assign(filename.substr(0, dot));
-    ext.assign(filename.substr(dot));
+};
+
+enum class Kind { Regular, Link, Other };
+
+struct Stamp {
+    Kind kind = Kind::Other;
+    uint64_t volume = 0;
+    uint64_t id = 0;
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    long nanos = 0;
+    bool operator==(const Stamp&) const = default;
+};
+
+#ifdef _WIN32
+// Pin the directory while using path-based APIs. Deny deletion/rename and
+// inspect the directory itself, including any junction or other reparse point.
+HANDLE openDirectory(const fs::path& path) {
+    const auto h = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != invalid) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (::GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return h;
+        }
+        ::CloseHandle(h);
+    }
+    return invalid;
 }
 
-bool sameTimespec(const struct timespec& a, const struct timespec& b) noexcept {
-    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+HANDLE openFile(const fs::path& path, bool reading) {
+    return ::CreateFileW(path.c_str(), reading ? GENERIC_READ : FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_DELETE | (reading ? 0U : FILE_SHARE_WRITE),
+                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                         nullptr);
 }
 
-void closeFd(int& fd) noexcept {
-    if (fd >= 0) {
-        ::close(fd);
-        fd = -1;
+std::optional<Stamp> inspect(Handle h) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (h == invalid || ::GetFileType(h) != FILE_TYPE_DISK || !::GetFileInformationByHandle(h, &info)) {
+        return std::nullopt;
     }
+    const auto combine = [](DWORD hi, DWORD lo) { return (static_cast<uint64_t>(hi) << 32U) | lo; };
+    const auto flags = info.dwFileAttributes;
+    const auto kind = (flags & FILE_ATTRIBUTE_REPARSE_POINT) ? Kind::Link :
+                      (flags & FILE_ATTRIBUTE_DIRECTORY) ? Kind::Other : Kind::Regular;
+    return Stamp{kind, info.dwVolumeSerialNumber, combine(info.nFileIndexHigh, info.nFileIndexLow),
+                 combine(info.nFileSizeHigh, info.nFileSizeLow),
+                 static_cast<int64_t>(combine(info.ftLastWriteTime.dwHighDateTime,
+                                              info.ftLastWriteTime.dwLowDateTime)), 0};
 }
+#else
+Stamp stampOf(const struct stat& st) {
+#ifdef __APPLE__
+    const auto modified = st.st_mtimespec;
+#else
+    const auto modified = st.st_mtim;
+#endif
+    const auto kind = S_ISLNK(st.st_mode) ? Kind::Link : S_ISREG(st.st_mode) ? Kind::Regular : Kind::Other;
+    return Stamp{kind, static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                 static_cast<uint64_t>(st.st_size), modified.tv_sec, modified.tv_nsec};
+}
+
+std::optional<Stamp> inspect(Handle h) {
+    struct stat st{};
+    if (::fstat(h, &st) != 0) {
+        return std::nullopt;
+    }
+    return stampOf(st);
+}
+
+std::optional<Stamp> inspectAt(int dir, const std::string& name) {
+    struct stat st{};
+    if (::fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return std::nullopt;
+    }
+    return stampOf(st);
+}
+#endif
+
+bool readBytes(Handle h, std::string& bytes) {
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto count = std::min<std::size_t>(bytes.size() - offset, 65536U);
+#ifdef _WIN32
+        DWORD n = 0;
+        if (!::ReadFile(h, bytes.data() + offset, static_cast<DWORD>(count), &n, nullptr) || !n) {
+            return false;
+        }
+#else
+        const auto n = ::read(h, bytes.data() + offset, count);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+#endif
+        offset += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+struct Counters {
+    std::atomic<uint64_t> ingested{0};
+    std::atomic<uint64_t> links{0};
+    std::atomic<uint64_t> other{0};
+    std::atomic<uint64_t> overflows{0};
+};
+
+// One independent session per start. A stopped session cannot rearm a timer
+// or deliver a stale file to the next session.
+struct Session : std::enable_shared_from_this<Session> {
+    net::NetReactor& reactor;
+    const DirectoryWatcherOptions options;
+    const DirectoryWatcher::IngestCallback callback;
+    const std::shared_ptr<Counters> counts;
+    File directory;
+#ifdef __linux__
+    std::shared_ptr<File> inotify_fd;
+    net::NetReactor::WatchId watch = 0;
+    std::unordered_set<std::string> changed;
+#else
+    std::unordered_map<std::string, Stamp> observed;
+#endif
+    net::NetReactor::TimerId timer = 0;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<bool> stopped{false};
+    bool requested = false;
+    bool rescan = false;
+    bool finished = false;
+    bool delivery_pending = false;
+    bool in_callback = false;
+    std::atomic<std::size_t> pending_count{0};
+
+    struct Pending {
+        Stamp stamp;
+        Clock::time_point due;
+    };
+    std::unordered_map<std::string, Pending> pending;
+
+    Session(net::NetReactor& r, DirectoryWatcherOptions opts, DirectoryWatcher::IngestCallback cb,
+            std::shared_ptr<Counters> metrics)
+        : reactor(r), options(std::move(opts)), callback(std::move(cb)), counts(std::move(metrics)) {}
+
+    std::optional<Stamp> metadata(const std::string& name) const {
+#ifdef _WIN32
+        File file(openFile(options.watch_dir / core::utf8ToPath(name), false));
+        return inspect(file.value);
+#else
+        return inspectAt(directory.value, name);
+#endif
+    }
+
+    void observe(const std::string& name, const std::optional<Stamp>& stamp) {
+        if (!stamp || stamp->kind != Kind::Regular || stamp->size > options.max_file_bytes) {
+            pending.erase(name);
+            if (stamp && stamp->kind == Kind::Link) {
+                ++counts->links;
+            } else if (stamp) {
+                ++counts->other;
+            }
+        } else {
+            pending[name] = {*stamp, Clock::now() + options.debounce_ms};
+        }
+    }
+
+    void scan(bool force, bool baseline = false) {
+#ifndef __linux__
+        std::unordered_map<std::string, Stamp> current;
+#else
+        (void)force;
+        (void)baseline;
+#endif
+        const auto visit = [&](const std::string& name) {
+            if (!isEligibleFilename(name)) {
+                return;
+            }
+            const auto stamp = metadata(name);
+#ifndef __linux__
+            if (stamp) {
+                current.emplace(name, *stamp);
+                const auto prior = observed.find(name);
+                if (baseline || (!force && prior != observed.end() && prior->second == *stamp)) {
+                    return;
+                }
+            }
+#endif
+            observe(name, stamp);
+        };
+#ifdef _WIN32
+        std::error_code ec;
+        for (fs::directory_iterator it(options.watch_dir, ec), end; !ec && it != end && !stopped;
+             it.increment(ec)) {
+            try {
+                visit(core::pathToUtf8(it->path().filename()));
+            } catch (const std::system_error&) {
+                ++counts->other; // Unrepresentable filename.
+            }
+        }
+        if (ec) {
+            return;
+        }
+#else
+        const int fd = ::openat(directory.value, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            return;
+        }
+        DIR* dir = ::fdopendir(fd);
+        if (!dir) {
+            ::close(fd);
+            return;
+        }
+        while (!stopped) {
+            const auto* entry = ::readdir(dir);
+            if (!entry) {
+                break;
+            }
+            visit(entry->d_name);
+        }
+        ::closedir(dir);
+#endif
+#ifndef __linux__
+        observed.swap(current);
+#endif
+    }
+
+    std::optional<fs::path> moveToProcessed(const std::string& name, const Stamp& expected) {
+        const auto destination = options.watch_dir / "processed";
+#ifdef _WIN32
+        if (!::CreateDirectoryW(destination.c_str(), nullptr) && ::GetLastError() != ERROR_ALREADY_EXISTS) {
+            return std::nullopt;
+        }
+        File processed(openDirectory(destination));
+        const auto source = options.watch_dir / core::utf8ToPath(name);
+#else
+        if (::mkdirat(directory.value, "processed", 0700) != 0 && errno != EEXIST) {
+            return std::nullopt;
+        }
+        File processed(::openat(directory.value, "processed", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+#endif
+        if (processed.value == invalid) {
+            return std::nullopt;
+        }
+
+        const auto dot = name.rfind('.');
+        for (uint32_t suffix = 0; suffix < 100000U && !stopped; ++suffix) {
+            auto candidate = name;
+            if (suffix) {
+                candidate.insert(dot, "-" + std::to_string(suffix));
+            }
+            const auto path = destination / core::utf8ToPath(candidate);
+            if (metadata(name) != expected || stopped) {
+                return std::nullopt;
+            }
+            // Use a single no-replace operation. Never fall back to a
+            // check-then-rename sequence or unlink a possibly replaced source.
+#ifdef _WIN32
+            if (::MoveFileExW(source.c_str(), path.c_str(), 0)) {
+                File moved(openFile(path, false));
+                if (inspect(moved.value) == expected) {
+                    return path;
+                }
+                return std::nullopt;
+            }
+            const auto error = ::GetLastError();
+            if (error == ERROR_SHARING_VIOLATION) {
+                if (::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    continue;
+                }
+                // A reader may temporarily deny delete access without changing the stamp.
+                observe(name, expected);
+                return std::nullopt;
+            }
+            if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS &&
+                !(error == ERROR_ACCESS_DENIED && ::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)) {
+                break;
+            }
+#else
+#ifdef __APPLE__
+            const int rc = ::renameatx_np(directory.value, name.c_str(), processed.value,
+                                          candidate.c_str(), RENAME_EXCL);
+#else
+            const int rc = ::renameat2(directory.value, name.c_str(), processed.value,
+                                       candidate.c_str(), RENAME_NOREPLACE);
+#endif
+            if (rc == 0) {
+                if (inspectAt(processed.value, candidate) == expected) {
+                    return path;
+                }
+                return std::nullopt;
+            }
+            if (errno != EEXIST) {
+                break;
+            }
+#endif
+        }
+        return std::nullopt;
+    }
+
+    void ingest(const std::string& name, const Stamp& expected) {
+        const auto path = options.watch_dir / core::utf8ToPath(name);
+#ifdef _WIN32
+        File file(openFile(path, true));
+        if (file.value == invalid && ::GetLastError() == ERROR_SHARING_VIOLATION) {
+            observe(name, metadata(name));
+            return;
+        }
+#else
+        int fd;
+        do {
+            fd = ::openat(directory.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        } while (fd < 0 && errno == EINTR);
+        File file(fd);
+#endif
+        const auto opened = file.value == invalid ? std::nullopt : inspect(file.value);
+        if (opened != expected) {
+            const auto current = metadata(name);
+            if (opened || current != expected) {
+                observe(name, current);
+            } else {
+                ++counts->other;
+            }
+            return;
+        }
+
+        std::string bytes(static_cast<std::size_t>(expected.size), '\0');
+        const bool ok = readBytes(file.value, bytes);
+        const auto current = metadata(name);
+        if (current != expected || inspect(file.value) != expected) {
+            observe(name, current);
+            return;
+        }
+        if (stopped) {
+            return;
+        }
+        if (!ok) {
+            ++counts->other;
+            return;
+        }
+        auto final_path = options.move_to_processed ? moveToProcessed(name, expected) : std::optional(path);
+        file.close();
+        if (!final_path) {
+            if (!stopped && !pending.contains(name)) {
+                const auto latest = metadata(name);
+                if (latest != expected) {
+                    // The source changed or disappeared during the move.
+                    observe(name, latest);
+                } else {
+                    ++counts->other;
+                }
+            }
+            return;
+        }
+
+        // At most one bounded payload may be waiting for the reactor.
+        std::unique_lock lock(mutex);
+        if (stopped) {
+            return;
+        }
+        delivery_pending = true;
+        reactor.post([weak = weak_from_this(), path = std::move(*final_path), bytes = std::move(bytes),
+                      name]() mutable {
+            auto self = weak.lock();
+            if (!self) {
+                return;
+            }
+            {
+                std::lock_guard guard(self->mutex);
+                if (self->stopped) {
+                    return;
+                }
+                self->in_callback = true;
+            }
+            struct DeliveryGuard {
+                Session& session;
+                ~DeliveryGuard() {
+                    std::lock_guard guard(session.mutex);
+                    session.in_callback = false;
+                    session.delivery_pending = false;
+                    session.wake.notify_all();
+                }
+            } delivery{*self};
+            ++self->counts->ingested;
+            try {
+                if (self->callback) {
+                    self->callback(std::move(path), std::move(bytes), name);
+                }
+            } catch (...) {
+                // The file was already delivered. Keep the reactor alive for subsequent files.
+            }
+        });
+        wake.wait(lock, [&] { return stopped || !delivery_pending; });
+    }
+
+    void requestScan() {
+        std::lock_guard lock(mutex);
+        if (!stopped) {
+            ++counts->overflows;
+            requested = rescan = true;
+            wake.notify_all();
+        }
+    }
+
+#ifdef __linux__
+    void onReadable(int fd) {
+        std::lock_guard lock(mutex);
+        if (stopped) {
+            return;
+        }
+        // Limit work per readiness notification. The watch is level-triggered.
+        char buf[8192];
+        const auto n = ::read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            return;
+        }
+        const auto size = static_cast<std::size_t>(n);
+        for (std::size_t pos = 0; size - pos >= sizeof(inotify_event);) {
+            inotify_event event{};
+            std::memcpy(&event, buf + pos, sizeof(event));
+            pos += sizeof(event);
+            if (event.len > size - pos) {
+                break;
+            }
+            if (event.mask & IN_Q_OVERFLOW) {
+                ++counts->overflows;
+                rescan = true;
+            } else if (event.len && (event.mask & (IN_CLOSE_WRITE | IN_MOVED_TO))) {
+                std::string name(buf + pos, ::strnlen(buf + pos, event.len));
+                if (isEligibleFilename(name)) {
+                    changed.insert(std::move(name));
+                }
+            }
+            pos += event.len;
+        }
+        requested = true;
+        wake.notify_all();
+    }
+#endif
+
+    void armTimer() {
+#ifdef __linux__
+        if (pending.empty()) {
+            return;
+        }
+        auto due = Clock::time_point::max();
+#else
+        auto due = Clock::now() + 100ms;
+#endif
+        for (const auto& entry : pending) {
+            due = std::min(due, entry.second.due);
+        }
+        std::lock_guard lock(mutex);
+        if (timer || stopped) {
+            return;
+        }
+        timer = reactor.callAfter(std::chrono::ceil<std::chrono::milliseconds>(due - Clock::now()),
+            [weak = weak_from_this()] {
+                if (auto self = weak.lock()) {
+                    std::lock_guard guard(self->mutex);
+                    self->timer = 0;
+                    self->requested = true;
+                    self->wake.notify_all();
+                }
+            });
+    }
+
+    void run() {
+        std::unique_lock lock(mutex);
+        while (!stopped) {
+            wake.wait(lock, [&] { return requested || stopped; });
+            if (stopped) {
+                break;
+            }
+            requested = false;
+            const bool force = std::exchange(rescan, false);
+#ifdef __linux__
+            auto names = std::move(changed);
+            changed.clear();
+            lock.unlock();
+            if (force) {
+                scan(true);
+            } else {
+                for (const auto& name : names) {
+                    if (stopped) {
+                        break;
+                    }
+                    observe(name, metadata(name));
+                }
+            }
+#else
+            lock.unlock();
+            scan(force);
+#endif
+            const auto now = Clock::now();
+            std::vector<std::pair<std::string, Stamp>> ready;
+            for (auto it = pending.begin(); it != pending.end();) {
+                if (it->second.due <= now) {
+                    ready.emplace_back(it->first, it->second.stamp);
+                    it = pending.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            pending_count = pending.size() + ready.size();
+            for (const auto& [name, stamp] : ready) {
+                if (stopped) {
+                    break;
+                }
+                ingest(name, stamp);
+                --pending_count;
+            }
+            pending_count = pending.size();
+            armTimer();
+            lock.lock();
+        }
+        lock.unlock();
+        directory.close();
+        lock.lock();
+        finished = true;
+        wake.notify_all();
+    }
+
+    bool start(std::string* error) {
+        const auto fail = [error](const char* message) {
+            if (error) {
+                *error = message;
+            }
+            return false;
+        };
+        if (!reactor.isRunning()) {
+            return fail("NetReactor is not running");
+        }
+        if (!core::ensureSecureDir(options.watch_dir, 0700U)) {
+            return fail("failed to create/secure watch directory");
+        }
+#ifdef _WIN32
+        directory.value = openDirectory(options.watch_dir);
+#else
+        directory.value = ::open(options.watch_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+        if (directory.value == invalid) {
+            return fail("failed to open watch directory");
+        }
+#ifdef __linux__
+        inotify_fd = std::make_shared<File>();
+        inotify_fd->value = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        constexpr uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_ONLYDIR | IN_DONT_FOLLOW;
+        if (inotify_fd->value < 0 ||
+            ::inotify_add_watch(inotify_fd->value, options.watch_dir.c_str(), mask) < 0) {
+            return fail("failed to register inotify watch");
+        }
+        // The watch itself also pins the descriptor if shutdown drops the removal posts.
+        watch = reactor.addWatch(inotify_fd->value, net::NetReactor::kEventRead,
+            [weak = weak_from_this(), fd = inotify_fd](int, short) {
+                if (auto self = weak.lock()) {
+                    self->onReadable(fd->value);
+                }
+            });
+#else
+        // Capture the baseline before start returns, so subsequent arrivals
+        // cannot be mistaken for pre-existing files on the first poll.
+        if (!options.scan_existing_on_start) {
+            scan(false, true);
+        }
+#endif
+        {
+            std::lock_guard lock(mutex);
+            requested = true;
+            rescan = rescan || options.scan_existing_on_start;
+        }
+        try {
+            std::thread([self = shared_from_this()] { self->run(); }).detach();
+        } catch (const std::system_error&) {
+            requestStop();
+            return fail("failed to start directory watcher worker");
+        }
+        return true;
+    }
+
+    void requestStop() {
+        std::lock_guard lock(mutex);
+        stopped = true;
+        if (timer) {
+            reactor.cancelTimer(timer);
+        }
+#ifdef __linux__
+        reactor.removeWatch(watch);
+        // removeWatch is deferred, even when called from the reactor itself.
+        reactor.post([fd = std::move(inotify_fd)] {});
+#endif
+        wake.notify_all();
+    }
+
+    bool hasStopped() {
+        std::lock_guard lock(mutex);
+        return finished && !in_callback;
+    }
+
+    void waitForStop() {
+        std::unique_lock lock(mutex);
+        wake.wait(lock, [&] { return finished && !in_callback; });
+    }
+};
 
 } // namespace
 
-struct DirectoryWatcher::Impl : std::enable_shared_from_this<Impl> {
-    struct PendingFile {
-        int64_t last_size = -1;
-        struct timespec last_mtime{};
-        bool has_stat = false;
-        net::NetReactor::TimerId timer_id = 0;
-    };
-
+struct DirectoryWatcher::Impl {
     net::NetReactor& reactor;
     DirectoryWatcherOptions options;
     IngestCallback callback;
+    std::shared_ptr<Counters> counts = std::make_shared<Counters>();
+    std::mutex mutex;
+    std::shared_ptr<Session> session;
+    std::vector<std::shared_ptr<Session>> retiring;
 
-    std::mutex lifecycle_mu;
-    std::atomic<bool> running{false};
-    std::atomic<bool> stopping{false};
-
-    // Reactor-thread-owned state
-    int dir_fd = -1;
-    int inotify_fd = -1;
-    int watch_wd = -1;
-    net::NetReactor::WatchId reactor_watch_id = 0;
-    std::unordered_map<std::string, PendingFile> pending;
-
-    // Metrics
-    std::atomic<uint64_t> ingested_count{0};
-    std::atomic<uint64_t> rejected_symlink_count{0};
-    std::atomic<uint64_t> rejected_other_count{0};
-    std::atomic<uint64_t> overflow_rescan_count{0};
-    std::atomic<std::size_t> pending_count{0};
+    void pruneRetiring() {
+        std::erase_if(retiring, [](const auto& prior) { return prior->hasStopped(); });
+    }
 
     Impl(net::NetReactor& r, DirectoryWatcherOptions opts, IngestCallback cb)
-        : reactor(r), options(std::move(opts)), callback(std::move(cb)) {}
-
-    ~Impl() {
-        if (reactor_watch_id != 0) {
-            if (reactor.isRunning()) {
-                reactor.removeWatch(reactor_watch_id);
-            }
-            reactor_watch_id = 0;
-        }
-        closeFdsNow();
-    }
-
-    void closeFdsNow() noexcept {
-        if (inotify_fd >= 0 && watch_wd >= 0) {
-            (void)::inotify_rm_watch(inotify_fd, watch_wd);
-            watch_wd = -1;
-        }
-        closeFd(inotify_fd);
-        closeFd(dir_fd);
-    }
-
-    void updatePendingCount() noexcept {
-        pending_count.store(pending.size(), std::memory_order_release);
-    }
-
-    void scheduleFileDebounce(const std::string& filename) {
-        if (stopping.load(std::memory_order_acquire) || dir_fd < 0) {
-            return;
-        }
-        if (!isEligibleFilename(filename)) {
-            return;
-        }
-
-        // Capture current metadata without following symlinks.
-        struct stat st{};
-        const int stat_rc = ::fstatat(dir_fd, filename.c_str(), &st, AT_SYMLINK_NOFOLLOW);
-        if (stat_rc != 0) {
-            return;
-        }
-        if (S_ISLNK(st.st_mode)) {
-            rejected_symlink_count.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > options.max_file_bytes) {
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        auto& entry = pending[filename];
-        if (entry.timer_id != 0) {
-            reactor.cancelTimer(entry.timer_id);
-            entry.timer_id = 0;
-        }
-        entry.last_size = static_cast<int64_t>(st.st_size);
-        entry.last_mtime = st.st_mtim;
-        entry.has_stat = true;
-        updatePendingCount();
-
-        std::weak_ptr<Impl> weak_self = shared_from_this();
-        entry.timer_id = reactor.callAfter(options.debounce_ms, [weak_self, filename]() {
-            if (auto self = weak_self.lock()) {
-                self->onDebounceTimer(filename);
-            }
-        });
-    }
-
-    void onDebounceTimer(const std::string& filename) {
-        if (stopping.load(std::memory_order_acquire) || dir_fd < 0) {
-            return;
-        }
-        auto it = pending.find(filename);
-        if (it == pending.end()) {
-            return;
-        }
-        it->second.timer_id = 0;
-
-        // Open strictly via openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK).
-        int fd = -1;
-        do {
-            fd = ::openat(dir_fd, filename.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        } while (fd < 0 && errno == EINTR);
-
-        if (fd < 0) {
-            if (errno == ELOOP) {
-                rejected_symlink_count.fetch_add(1, std::memory_order_relaxed);
-            } else if (errno != ENOENT) {
-                rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            }
-            pending.erase(it);
-            updatePendingCount();
-            return;
-        }
-
-        struct stat st{};
-        if (::fstat(fd, &st) != 0) {
-            ::close(fd);
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            pending.erase(it);
-            updatePendingCount();
-            return;
-        }
-
-        if (!S_ISREG(st.st_mode)) {
-            ::close(fd);
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            pending.erase(it);
-            updatePendingCount();
-            return;
-        }
-
-        if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > options.max_file_bytes) {
-            ::close(fd);
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            pending.erase(it);
-            updatePendingCount();
-            return;
-        }
-
-        const int64_t cur_size = static_cast<int64_t>(st.st_size);
-        if (!it->second.has_stat ||
-            cur_size != it->second.last_size ||
-            !sameTimespec(st.st_mtim, it->second.last_mtime)) {
-            // File is still changing; reschedule quiescence debounce window.
-            ::close(fd);
-            it->second.last_size = cur_size;
-            it->second.last_mtime = st.st_mtim;
-            it->second.has_stat = true;
-            std::weak_ptr<Impl> weak_self = shared_from_this();
-            it->second.timer_id = reactor.callAfter(options.debounce_ms, [weak_self, filename]() {
-                if (auto self = weak_self.lock()) {
-                    self->onDebounceTimer(filename);
-                }
-            });
-            return;
-        }
-
-        // File is quiescent: read bytes up to max_file_bytes + 1 to defend against TOCTOU growth.
-        std::string raw_bytes;
-        raw_bytes.reserve(static_cast<std::size_t>(cur_size));
-        char buf[16384];
-        bool oversize_or_err = false;
-        for (;;) {
-            const ssize_t n = ::read(fd, buf, sizeof(buf));
-            if (n > 0) {
-                if (raw_bytes.size() + static_cast<std::size_t>(n) > options.max_file_bytes) {
-                    oversize_or_err = true;
-                    break;
-                }
-                raw_bytes.append(buf, static_cast<std::size_t>(n));
-            } else if (n == 0) {
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else {
-                oversize_or_err = true;
-                break;
-            }
-        }
-        ::close(fd);
-
-        pending.erase(it);
-        updatePendingCount();
-
-        if (oversize_or_err) {
-            rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        std::filesystem::path final_path = options.watch_dir / filename;
-        if (options.move_to_processed) {
-            auto moved = moveToProcessedAtomic(filename);
-            if (!moved.has_value()) {
-                rejected_other_count.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            final_path = std::move(*moved);
-        }
-
-        ingested_count.fetch_add(1, std::memory_order_relaxed);
-        if (callback) {
-            callback(std::move(final_path), std::move(raw_bytes), filename);
-        }
-    }
-
-    std::optional<std::filesystem::path> moveToProcessedAtomic(const std::string& filename) {
-        if (dir_fd < 0) {
-            return std::nullopt;
-        }
-
-        if (::mkdirat(dir_fd, "processed", static_cast<mode_t>(0700)) != 0 && errno != EEXIST) {
-            return std::nullopt;
-        }
-
-        const int processed_fd = ::openat(
-            dir_fd,
-            "processed",
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (processed_fd < 0) {
-            return std::nullopt;
-        }
-
-        std::string stem;
-        std::string ext;
-        splitStemAndExt(filename, stem, ext);
-
-        std::optional<std::filesystem::path> result;
-        for (uint32_t suffix = 0; suffix < 100000U; ++suffix) {
-            const std::string candidate = (suffix == 0U)
-                ? filename
-                : (stem + "-" + std::to_string(suffix) + ext);
-
-            // Atomic collision-safe hard-link into processed/ (fails with EEXIST without overwriting).
-            if (::linkat(dir_fd, filename.c_str(), processed_fd, candidate.c_str(), 0) == 0) {
-                (void)::unlinkat(dir_fd, filename.c_str(), 0);
-                result = options.watch_dir / "processed" / candidate;
-                break;
-            }
-            if (errno == EEXIST) {
-                continue;
-            }
-            if (errno == EXDEV || errno == EPERM || errno == EOPNOTSUPP) {
-                // Fallback when filesystem disallows hard links: check existence then renameat.
-                struct stat check_st{};
-                if (::fstatat(processed_fd, candidate.c_str(), &check_st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    continue;
-                }
-                if (::renameat(dir_fd, filename.c_str(), processed_fd, candidate.c_str()) == 0) {
-                    result = options.watch_dir / "processed" / candidate;
-                }
-                break;
-            }
-            break;
-        }
-
-        ::close(processed_fd);
-        return result;
-    }
-
-    void rescanDirectory() {
-        if (stopping.load(std::memory_order_acquire) || dir_fd < 0) {
-            return;
-        }
-        const int dup_fd = ::fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) {
-            return;
-        }
-        DIR* dir = ::fdopendir(dup_fd);
-        if (dir == nullptr) {
-            ::close(dup_fd);
-            return;
-        }
-        ::rewinddir(dir);
-        while (struct dirent* ent = ::readdir(dir)) {
-            const std::string name(ent->d_name);
-            if (!isEligibleFilename(name)) {
-                continue;
-            }
-            scheduleFileDebounce(name);
-        }
-        ::closedir(dir);
-    }
-
-    void onInotifyReadable() {
-        if (stopping.load(std::memory_order_acquire) || inotify_fd < 0) {
-            return;
-        }
-        alignas(struct inotify_event) char buf[8192];
-        bool need_overflow_rescan = false;
-        for (;;) {
-            const ssize_t len = ::read(inotify_fd, buf, sizeof(buf));
-            if (len > 0) {
-                ssize_t offset = 0;
-                while (offset < len) {
-                    if (len - offset < static_cast<ssize_t>(sizeof(struct inotify_event))) {
-                        break;
-                    }
-                    struct inotify_event ev{};
-                    std::memcpy(&ev, buf + offset, sizeof(ev));
-                    if ((ev.mask & IN_Q_OVERFLOW) != 0U) {
-                        need_overflow_rescan = true;
-                    } else if (ev.len > 0U && ((ev.mask & (IN_CLOSE_WRITE | IN_MOVED_TO)) != 0U)) {
-                        const char* name_ptr = buf + offset + sizeof(struct inotify_event);
-                        const std::size_t max_name =
-                            std::min<std::size_t>(ev.len, static_cast<std::size_t>(len - offset) - sizeof(ev));
-                        const std::size_t name_len = ::strnlen(name_ptr, max_name);
-                        if (name_len > 0U) {
-                            scheduleFileDebounce(std::string(name_ptr, name_len));
-                        }
-                    }
-                    offset += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(ev.len);
-                }
-                continue;
-            }
-            if (len < 0 && errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (need_overflow_rescan) {
-            overflow_rescan_count.fetch_add(1, std::memory_order_relaxed);
-            rescanDirectory();
-        }
-    }
-
-    void stopOnReactor() noexcept {
-        stopping.store(true, std::memory_order_release);
-        for (auto& [name, entry] : pending) {
-            (void)name;
-            if (entry.timer_id != 0) {
-                reactor.cancelTimer(entry.timer_id);
-                entry.timer_id = 0;
-            }
-        }
-        pending.clear();
-        updatePendingCount();
-        if (reactor_watch_id != 0) {
-            reactor.removeWatch(reactor_watch_id);
-            reactor_watch_id = 0;
-        }
-        closeFdsNow();
-        running.store(false, std::memory_order_release);
+        : reactor(r), options(std::move(opts)), callback(std::move(cb)) {
+        options.max_file_bytes = std::min(options.max_file_bytes, maxBytes);
     }
 };
 
@@ -433,165 +717,59 @@ DirectoryWatcher::~DirectoryWatcher() {
 }
 
 bool DirectoryWatcher::start(std::string* error) {
-    std::lock_guard<std::mutex> lc_lock(impl_->lifecycle_mu);
-    if (impl_->running.load(std::memory_order_acquire) &&
-        !impl_->stopping.load(std::memory_order_acquire)) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->pruneRetiring();
+    if (impl_->session) {
         return true;
     }
-    if (!impl_->reactor.isRunning()) {
-        if (error != nullptr) {
-            *error = "NetReactor is not running";
-        }
+    auto session = std::make_shared<Session>(impl_->reactor, impl_->options, impl_->callback, impl_->counts);
+    if (!session->start(error)) {
         return false;
     }
-    if (impl_->options.watch_dir.empty()) {
-        if (error != nullptr) {
-            *error = "watch directory path is empty";
-        }
-        return false;
-    }
-    if (!core::ensureSecureDir(impl_->options.watch_dir, 0700U)) {
-        if (error != nullptr) {
-            *error = "failed to create/secure watch directory: " + impl_->options.watch_dir.string();
-        }
-        return false;
-    }
-
-    const int dfd = ::open(
-        impl_->options.watch_dir.c_str(),
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd < 0) {
-        if (error != nullptr) {
-            *error = "failed to open watch directory: " + std::string(std::strerror(errno));
-        }
-        return false;
-    }
-
-    const int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (ifd < 0) {
-        const std::string err = std::strerror(errno);
-        ::close(dfd);
-        if (error != nullptr) {
-            *error = "inotify_init1 failed: " + err;
-        }
-        return false;
-    }
-
-    const uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_ONLYDIR;
-    const int wd = ::inotify_add_watch(ifd, impl_->options.watch_dir.c_str(), mask);
-    if (wd < 0) {
-        const std::string err = std::strerror(errno);
-        ::close(ifd);
-        ::close(dfd);
-        if (error != nullptr) {
-            *error = "inotify_add_watch failed: " + err;
-        }
-        return false;
-    }
-
-    auto done = std::make_shared<std::promise<bool>>();
-    auto fut = done->get_future();
-    auto start_aborted = std::make_shared<std::atomic<bool>>(false);
-    auto impl = impl_;
-    impl->stopping.store(false, std::memory_order_release);
-
-    impl->reactor.post([impl, dfd, ifd, wd, done, start_aborted]() {
-        if (impl->stopping.load(std::memory_order_acquire) ||
-            start_aborted->load(std::memory_order_acquire)) {
-            ::close(ifd);
-            ::close(dfd);
-            done->set_value(false);
-            return;
-        }
-
-        impl->dir_fd = dfd;
-        impl->inotify_fd = ifd;
-        impl->watch_wd = wd;
-        std::weak_ptr<Impl> weak_self = impl;
-        impl->reactor_watch_id = impl->reactor.addWatch(
-            ifd,
-            net::NetReactor::kEventRead,
-            [weak_self](int /*fd*/, short revents) {
-                if ((revents & net::NetReactor::kEventRead) != 0) {
-                    if (auto self = weak_self.lock()) {
-                        self->onInotifyReadable();
-                    }
-                }
-            });
-
-        if (impl->stopping.load(std::memory_order_acquire) ||
-            start_aborted->load(std::memory_order_acquire)) {
-            impl->stopOnReactor();
-            done->set_value(false);
-            return;
-        }
-
-        impl->running.store(true, std::memory_order_release);
-        if (impl->options.scan_existing_on_start) {
-            impl->rescanDirectory();
-        }
-        done->set_value(true);
-    });
-
-    if (fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready) {
-        return fut.get() && impl_->running.load(std::memory_order_acquire);
-    }
-    start_aborted->store(true, std::memory_order_release);
-    impl->stopping.store(true, std::memory_order_release);
-    impl->reactor.post([impl]() { impl->stopOnReactor(); });
-    return false;
+    impl_->session = std::move(session);
+    return true;
 }
 
 void DirectoryWatcher::stop() noexcept {
-    if (!impl_) {
-        return;
-    }
-    std::lock_guard<std::mutex> lc_lock(impl_->lifecycle_mu);
-    impl_->stopping.store(true, std::memory_order_release);
-    if (!impl_->reactor.isRunning() || impl_->reactor.isReactorThread()) {
-        impl_->stopOnReactor();
-        return;
-    }
-    auto done = std::make_shared<std::promise<void>>();
-    auto fut = done->get_future();
     auto impl = impl_;
-    impl->reactor.post([impl, done]() {
-        impl->stopOnReactor();
-        done->set_value();
-    });
-    (void)fut.wait_for(std::chrono::seconds(2));
+    std::vector<std::shared_ptr<Session>> waiting;
+    {
+        std::lock_guard lock(impl->mutex);
+        impl->pruneRetiring();
+        if (impl->session) {
+            impl->session->requestStop();
+            impl->retiring.push_back(std::move(impl->session));
+        }
+        if (impl->reactor.isReactorThread()) {
+            return;
+        }
+        // Leave sessions visible to concurrent callers while callbacks unwind.
+        waiting = impl->retiring;
+    }
+    for (const auto& prior : waiting) {
+        prior->waitForStop();
+    }
+    std::lock_guard lock(impl->mutex);
+    impl->pruneRetiring();
 }
 
 bool DirectoryWatcher::isRunning() const noexcept {
-    return impl_ && impl_->running.load(std::memory_order_acquire);
+    std::lock_guard lock(impl_->mutex);
+    return impl_->session && impl_->reactor.isRunning();
 }
 
 DirectoryWatcherStats DirectoryWatcher::stats() const {
-    DirectoryWatcherStats s;
-    if (!impl_) {
-        return s;
-    }
-    s.ingested_count = impl_->ingested_count.load(std::memory_order_acquire);
-    s.rejected_symlink_count = impl_->rejected_symlink_count.load(std::memory_order_acquire);
-    s.rejected_other_count = impl_->rejected_other_count.load(std::memory_order_acquire);
-    s.overflow_rescan_count = impl_->overflow_rescan_count.load(std::memory_order_acquire);
-    s.pending_count = impl_->pending_count.load(std::memory_order_acquire);
-    return s;
+    std::lock_guard lock(impl_->mutex);
+    const auto& counts = *impl_->counts;
+    return {counts.ingested.load(), counts.links.load(), counts.other.load(), counts.overflows.load(),
+            impl_->session ? impl_->session->pending_count.load() : 0U};
 }
 
 void DirectoryWatcher::triggerOverflowRescanForTest() {
-    if (!impl_ || !impl_->running.load(std::memory_order_acquire) || !impl_->reactor.isRunning()) {
-        return;
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->session) {
+        impl_->session->requestScan();
     }
-    std::weak_ptr<Impl> weak_self = impl_;
-    impl_->reactor.post([weak_self]() {
-        if (auto self = weak_self.lock()) {
-            if (!self->stopping.load(std::memory_order_acquire)) {
-                self->overflow_rescan_count.fetch_add(1, std::memory_order_relaxed);
-                self->rescanDirectory();
-            }
-        }
-    });
 }
 
 } // namespace spamsheriff::cli

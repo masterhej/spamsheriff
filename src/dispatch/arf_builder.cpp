@@ -16,7 +16,6 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
-#include <spawn.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -25,7 +24,21 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#else
+#include <future>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <thread>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
+#endif
 
 namespace spamsheriff::dispatch {
 
@@ -1267,7 +1280,13 @@ std::string formatRfc5322UtcDate(int64_t epoch_seconds) {
         ? static_cast<std::time_t>(epoch_seconds)
         : std::time(nullptr);
     std::tm utc_tm{};
-    ::gmtime_r(&tt, &utc_tm);
+#ifdef _WIN32
+    if (::gmtime_s(&utc_tm, &tt) != 0) {
+#else
+    if (::gmtime_r(&tt, &utc_tm) == nullptr) {
+#endif
+        return {};
+    }
 
     char buf[64];
     const int n = std::snprintf(
@@ -1281,7 +1300,10 @@ std::string formatRfc5322UtcDate(int64_t epoch_seconds) {
         utc_tm.tm_hour,
         utc_tm.tm_min,
         utc_tm.tm_sec);
-    return (n > 0) ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+        return {};
+    }
+    return std::string(buf, static_cast<std::size_t>(n));
 }
 
 std::string generateRandomBoundary(std::string_view avoided_content) {
@@ -2199,7 +2221,14 @@ bool WebformDossierExporter::openCuratedPortal(
         return false;
     }
 
-    const std::vector<std::string> argv_str = {"xdg-open", std::string(url)};
+#ifdef _WIN32
+    constexpr auto launcher = "ShellExecuteExW";
+#elif defined(__APPLE__)
+    constexpr auto launcher = "open";
+#else
+    constexpr auto launcher = "xdg-open";
+#endif
+    const std::vector<std::string> argv_str = {launcher, std::string(url)};
     if (spawn_override) {
         const int rc = spawn_override(argv_str);
         if (rc != 0 && error != nullptr) {
@@ -2208,18 +2237,80 @@ bool WebformDossierExporter::openCuratedPortal(
         return rc == 0;
     }
 
+#ifdef _WIN32
+    std::wstring wide_url(url.size(), L'\0');
+    const int length = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url.data(),
+                                             static_cast<int>(url.size()), wide_url.data(),
+                                             static_cast<int>(wide_url.size()));
+    if (length == 0) {
+        if (error) {
+            *error = "Invalid UTF-8 portal URL";
+        }
+        return false;
+    }
+    wide_url.resize(static_cast<std::size_t>(length));
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"open";
+    info.lpFile = wide_url.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!::ShellExecuteExW(&info)) {
+        if (error) {
+            *error = "ShellExecuteExW failed: " + std::to_string(::GetLastError());
+        }
+        return false;
+    }
+#else
     std::string prog = argv_str[0];
     std::string arg1 = argv_str[1];
     char* const argv[] = {prog.data(), arg1.data(), nullptr};
 
-    pid_t child = -1;
-    const int rc = ::posix_spawnp(&child, "xdg-open", nullptr, nullptr, argv, environ);
-    if (rc != 0) {
-        if (error != nullptr) {
-            *error = std::string("posix_spawnp(xdg-open) failed: ") + std::strerror(rc);
+    // Reserve the reaper before spawning so a thread failure cannot leave a
+    // zombie or force the UI to wait for the portal launcher.
+    std::promise<pid_t> launched;
+    std::thread reaper;
+    try {
+        reaper = std::thread([pid = launched.get_future()]() mutable {
+            const auto child = pid.get();
+            if (child > 0) {
+                while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+            }
+        });
+        reaper.detach();
+    } catch (const std::system_error& ex) {
+        if (reaper.joinable()) {
+            launched.set_value(-1);
+            reaper.join();
+        }
+        if (error) {
+            *error = "Could not start portal launcher reaper: " + std::string(ex.what());
         }
         return false;
     }
+
+    pid_t child = -1;
+#ifdef __APPLE__
+    posix_spawnattr_t attributes{};
+    int rc = ::posix_spawnattr_init(&attributes);
+    if (rc == 0) {
+        rc = ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if (rc == 0) {
+            rc = ::posix_spawnp(&child, launcher, nullptr, &attributes, argv, *_NSGetEnviron());
+        }
+        ::posix_spawnattr_destroy(&attributes);
+    }
+#else
+    const int rc = ::posix_spawnp(&child, launcher, nullptr, nullptr, argv, environ);
+#endif
+    launched.set_value(rc == 0 ? child : -1);
+    if (rc != 0) {
+        if (error) {
+            *error = prog + " failed: " + std::strerror(rc);
+        }
+        return false;
+    }
+#endif
     return true;
 }
 

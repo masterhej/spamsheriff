@@ -27,7 +27,11 @@ enum class WhodisTransportState {
 
 struct WhodisClientOptions {
     std::filesystem::path engine_path; // empty: use core::resolveWhodisEnginePath()
+#ifdef _WIN32
+    std::string cli_path = "whodis.exe";
+#else
     std::string cli_path = "whodis";
+#endif
     store::Store* store = nullptr;
     CidrTrie* cidr_trie = nullptr;
     size_t max_frame_bytes = 16U * 1024U * 1024U;
@@ -38,11 +42,12 @@ struct WhodisClientOptions {
     std::chrono::milliseconds hello_timeout{15000};
     bool enable_cli_fallback = true;
     bool auto_start = true;
+    std::vector<std::string> engine_prefix_args;
+    std::vector<std::string> cli_prefix_args;
 };
 
 // Persistent, non-blocking whodis-gui-engine JSON-RPC 2.0 protocol-v5 client.
-// All process pipes are owned and polled exclusively on NetReactor. The client
-// never uses Nuski's blocking Process::exec path.
+// ChildProcess owns pipe I/O. NetReactor serializes all protocol state changes.
 class WhodisClient final : public core::IWhodisClient {
 public:
     WhodisClient(NetReactor& reactor, WhodisClientOptions options = {});

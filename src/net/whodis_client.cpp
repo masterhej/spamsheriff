@@ -2,36 +2,32 @@
 
 #include "core/paths.h"
 #include "core/sanitize.h"
+#include "net/child_process.h"
 
 #include <nuski/core/json.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cctype>
-#include <cstring>
+#include <condition_variable>
 #include <deque>
-#include <fcntl.h>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <set>
-#include <spawn.h>
 #include <string>
 #include <string_view>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <signal.h>
 
 namespace spamsheriff::net {
 namespace {
 
 using nuski::core::JsonValue;
-
 
 std::string_view trimView(std::string_view value) noexcept {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
@@ -331,217 +327,12 @@ bool passiveOperationAllowed(std::string_view operation) {
     return op == "registration" || op == "dns_inventory";
 }
 
-class WriteRing {
-public:
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-
-    void append(std::string_view bytes) {
-        if (bytes.empty()) {
-            return;
-        }
-        ensureCapacity(size_ + bytes.size());
-        for (const char c : bytes) {
-            buffer_[write_pos_] = static_cast<uint8_t>(c);
-            write_pos_ = (write_pos_ + 1U) % buffer_.size();
-            ++size_;
-        }
+void appendTail(std::string& tail, std::string_view bytes) {
+    constexpr size_t limit = 64U * 1024U;
+    tail.append(bytes);
+    if (tail.size() > limit) {
+        tail.erase(0, tail.size() - limit);
     }
-
-    void clear() noexcept {
-        read_pos_ = 0;
-        write_pos_ = 0;
-        size_ = 0;
-    }
-
-    // Returns 0 when the descriptor would block, positive for bytes written,
-    // and negative for a terminal write error.
-    ssize_t writeSome(int fd) {
-        if (empty()) {
-            return 0;
-        }
-        const size_t contiguous = std::min(size_, buffer_.size() - read_pos_);
-        ssize_t n = 0;
-        do {
-            n = ::write(fd, buffer_.data() + read_pos_, contiguous);
-        } while (n < 0 && errno == EINTR);
-        if (n > 0) {
-            read_pos_ = (read_pos_ + static_cast<size_t>(n)) % buffer_.size();
-            size_ -= static_cast<size_t>(n);
-            if (size_ == 0U) {
-                read_pos_ = 0;
-                write_pos_ = 0;
-            }
-            return n;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return 0;
-        }
-        return -1;
-    }
-
-private:
-    void ensureCapacity(size_t needed) {
-        if (buffer_.empty()) {
-            buffer_.assign(4096U, 0U);
-        }
-        if (needed <= buffer_.size()) {
-            return;
-        }
-        size_t new_capacity = buffer_.size();
-        while (new_capacity < needed) {
-            new_capacity *= 2U;
-        }
-        std::vector<uint8_t> linear;
-        linear.reserve(size_);
-        for (size_t i = 0; i < size_; ++i) {
-            linear.push_back(buffer_[(read_pos_ + i) % buffer_.size()]);
-        }
-        buffer_.assign(new_capacity, 0U);
-        std::copy(linear.begin(), linear.end(), buffer_.begin());
-        read_pos_ = 0;
-        write_pos_ = linear.size();
-    }
-
-    std::vector<uint8_t> buffer_;
-    size_t read_pos_ = 0;
-    size_t write_pos_ = 0;
-    size_t size_ = 0;
-};
-
-struct SpawnedProcess {
-    pid_t pid = -1;
-    int stdin_write = -1;
-    int stdout_read = -1;
-    int stderr_read = -1;
-    std::string error;
-};
-
-void closeFd(int& fd) noexcept {
-    if (fd >= 0) {
-        ::close(fd);
-        fd = -1;
-    }
-}
-
-void makeNonBlocking(int fd) {
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-}
-
-bool makePipe(int fds[2]) {
-    // Child stdio endpoints must remain blocking: dup2 shares the pipe-end open
-    // file description, so creating both ends O_NONBLOCK would make ordinary
-    // child writes fail with EAGAIN. The parent ends are made non-blocking only
-    // after a successful spawn.
-    if (::pipe2(fds, O_CLOEXEC) == 0) {
-        return true;
-    }
-    if (::pipe(fds) != 0) {
-        return false;
-    }
-    for (const int fd : {fds[0], fds[1]}) {
-        const int fd_flags = ::fcntl(fd, F_GETFD, 0);
-        if (fd_flags >= 0) {
-            (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
-        }
-    }
-    return true;
-}
-
-SpawnedProcess spawnPipeProcess(const std::string& program, const std::vector<std::string>& args) {
-    SpawnedProcess out;
-    int stdin_pipe[2] = {-1, -1};
-    int stdout_pipe[2] = {-1, -1};
-    int stderr_pipe[2] = {-1, -1};
-    if (!makePipe(stdin_pipe) || !makePipe(stdout_pipe) || !makePipe(stderr_pipe)) {
-        out.error = "pipe2 failed: " + std::string(std::strerror(errno));
-        for (int* pipe_fds : {stdin_pipe, stdout_pipe, stderr_pipe}) {
-            if (pipe_fds[0] >= 0) ::close(pipe_fds[0]);
-            if (pipe_fds[1] >= 0) ::close(pipe_fds[1]);
-        }
-        return out;
-    }
-
-    posix_spawn_file_actions_t actions{};
-    if (::posix_spawn_file_actions_init(&actions) != 0) {
-        out.error = "posix_spawn_file_actions_init failed";
-    } else {
-        (void)::posix_spawn_file_actions_adddup2(&actions, stdin_pipe[0], STDIN_FILENO);
-        (void)::posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
-        (void)::posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
-        (void)::posix_spawn_file_actions_addclose(&actions, stdin_pipe[0]);
-        (void)::posix_spawn_file_actions_addclose(&actions, stdin_pipe[1]);
-        (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
-        (void)::posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
-        (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
-        (void)::posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
-
-        std::vector<std::string> argv_storage;
-        argv_storage.reserve(args.size() + 1U);
-        argv_storage.push_back(program);
-        argv_storage.insert(argv_storage.end(), args.begin(), args.end());
-        std::vector<char*> argv;
-        argv.reserve(argv_storage.size() + 1U);
-        for (auto& item : argv_storage) {
-            argv.push_back(item.data());
-        }
-        argv.push_back(nullptr);
-
-        const bool use_path = program.find('/') == std::string::npos;
-        const int rc = use_path
-            ? ::posix_spawnp(&out.pid, program.c_str(), &actions, nullptr, argv.data(), ::environ)
-            : ::posix_spawn(&out.pid, program.c_str(), &actions, nullptr, argv.data(), ::environ);
-        if (rc != 0) {
-            out.pid = -1;
-            out.error = "posix_spawn failed: " + std::string(std::strerror(rc));
-        }
-        ::posix_spawn_file_actions_destroy(&actions);
-    }
-
-    ::close(stdin_pipe[0]);
-    ::close(stdout_pipe[1]);
-    ::close(stderr_pipe[1]);
-    if (out.pid < 0) {
-        ::close(stdin_pipe[1]);
-        ::close(stdout_pipe[0]);
-        ::close(stderr_pipe[0]);
-        return out;
-    }
-
-    out.stdin_write = stdin_pipe[1];
-    out.stdout_read = stdout_pipe[0];
-    out.stderr_read = stderr_pipe[0];
-    makeNonBlocking(out.stdin_write);
-    makeNonBlocking(out.stdout_read);
-    makeNonBlocking(out.stderr_read);
-    return out;
-}
-
-// Waits without ever blocking the reactor. This helper is used from client
-// destruction after the reactor-side pipe teardown has already completed.
-void reapProcessSynchronously(pid_t pid) {
-    if (pid <= 0) {
-        return;
-    }
-    int status = 0;
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        const pid_t rc = ::waitpid(pid, &status, WNOHANG);
-        if (rc == pid || (rc < 0 && errno == ECHILD)) {
-            return;
-        }
-        if (attempt == 8) {
-            (void)::kill(pid, SIGTERM);
-        }
-        if (attempt == 20) {
-            (void)::kill(pid, SIGKILL);
-        }
-        usleep(25000);
-    }
-    (void)::kill(pid, SIGKILL);
-    (void)::waitpid(pid, &status, WNOHANG);
 }
 
 } // namespace
@@ -557,7 +348,6 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         std::vector<bool> terminal;
         size_t remaining_targets = 0;
         bool callback_done = false;
-        bool cancel_requested = false;
     };
 
     struct Chunk {
@@ -571,18 +361,35 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         bool terminal = false;
     };
 
+    enum class Event { Stdout, Stderr, Exit };
+
+    // Bound pending posts per child. Only pipe workers wait for space. Closing
+    // the gate also fences the last post before the reactor can be destroyed.
+    struct Delivery {
+        std::mutex mutex;
+        std::condition_variable space;
+        size_t pending = 0;
+        bool closed = false;
+    };
+
+    struct Process {
+        ChildProcess child;
+        std::shared_ptr<Delivery> delivery = std::make_shared<Delivery>();
+
+        ~Process() {
+            {
+                std::lock_guard lock(delivery->mutex);
+                delivery->closed = true;
+            }
+            delivery->space.notify_all();
+            child.cancelAsync();
+        }
+    };
+
     struct CliJob {
-        uint64_t chunk_id = 0;
-        pid_t pid = -1;
-        int stdout_fd = -1;
-        int stderr_fd = -1;
-        NetReactor::WatchId stdout_watch = 0;
-        NetReactor::WatchId stderr_watch = 0;
-        NetReactor::TimerId monitor_timer = 0;
+        Process process;
         std::string output;
         std::string error_output;
-        bool reaped = false;
-        int exit_status = -1;
     };
 
     NetReactor& reactor;
@@ -598,29 +405,18 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
     std::atomic<uint64_t> generation{1};
     std::atomic<uint64_t> next_handle{1};
     std::atomic<bool> shutdown_started{false};
-    std::atomic<pid_t> synchronous_reap_pid{-1};
-    std::mutex shutdown_reap_mu;
-    std::vector<pid_t> shutdown_reap_pids;
 
     bool closing = false;
     bool handling_engine_failure = false;
     uint64_t next_chunk_id = 1;
     uint64_t next_rpc_seq = 1;
 
-    pid_t engine_pid = -1;
-    int engine_stdin = -1;
-    int engine_stdout = -1;
-    int engine_stderr = -1;
-    NetReactor::WatchId engine_stdin_watch = 0;
-    NetReactor::WatchId engine_stdout_watch = 0;
-    NetReactor::WatchId engine_stderr_watch = 0;
+    std::unique_ptr<Process> engine;
     NetReactor::TimerId hello_timer = 0;
-    WriteRing write_ring;
     std::string stdout_buffer;
     std::string stderr_tail;
     std::set<std::string> pending_rpcs;
     std::unordered_map<std::string, uint64_t> rpc_to_chunk;
-    uint64_t hello_generation = 0;
 
     std::unordered_map<uint64_t, std::shared_ptr<UserRun>> runs;
     std::unordered_map<uint64_t, std::shared_ptr<Chunk>> chunks;
@@ -676,56 +472,75 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         return std::weak_ptr<Impl>(shared_from_this());
     }
 
+    bool launch(Process& process, const ChildProcessOptions& opts, uint64_t chunk_id, std::string& error) {
+        const auto post = [weak = weakSelf(), gate = process.delivery, gen = generation.load(), chunk_id,
+                           target = &reactor](Event type, std::string_view data, int code = 0) {
+            std::unique_lock lock(gate->mutex);
+            gate->space.wait(lock, [&] { return gate->closed || gate->pending < 32U; });
+            if (gate->closed) {
+                return;
+            }
+            ++gate->pending;
+            target->post([weak, gate, gen, chunk_id, type, bytes = std::string(data), code] {
+                {
+                    std::lock_guard guard(gate->mutex);
+                    --gate->pending;
+                    if (gate->closed) {
+                        return;
+                    }
+                }
+                gate->space.notify_one();
+                auto self = weak.lock();
+                if (!self || self->closing || self->generation.load() != gen) {
+                    return;
+                }
+                if (chunk_id != 0) {
+                    self->onCliEvent(chunk_id, type, bytes, code);
+                } else if (type == Event::Stdout) {
+                    self->onEngineOutput(bytes, gen);
+                } else if (type == Event::Stderr) {
+                    appendTail(self->stderr_tail, bytes);
+                } else {
+                    self->handleEngineFailure("whodis engine exited");
+                }
+            });
+        };
+        return process.child.start(opts,
+            [post](std::string_view bytes) { post(Event::Stdout, bytes); },
+            [post](std::string_view bytes) { post(Event::Stderr, bytes); },
+            [post](int code) { post(Event::Exit, {}, code); }, &error);
+    }
+
+    void closeEngine() {
+        if (hello_timer != 0) {
+            reactor.cancelTimer(std::exchange(hello_timer, 0));
+        }
+        engine.reset();
+        stdout_buffer.clear();
+        pending_rpcs.clear();
+        rpc_to_chunk.clear();
+    }
+
     void spawnEngine() {
         if (closing) {
             return;
         }
-        closeEngineFds();
-        stdout_buffer.clear();
-        write_ring.clear();
-        pending_rpcs.clear();
-        rpc_to_chunk.clear();
-
-        const std::string program = options.engine_path.string();
-        SpawnedProcess child = spawnPipeProcess(program, {});
+        ChildProcessOptions opts;
+        opts.executable = options.engine_path;
+        opts.args = options.engine_prefix_args;
+        opts.terminate_on_stdout_close = true;
+        opts.search_path = !opts.executable.has_parent_path();
+        engine = std::make_unique<Process>();
         engine_spawn_count.fetch_add(1, std::memory_order_relaxed);
-        if (child.pid < 0) {
-            handleEngineFailure("failed to spawn whodis-gui-engine: " + child.error);
+        std::string error;
+        if (!launch(*engine, opts, 0, error)) {
+            handleEngineFailure("failed to spawn whodis-gui-engine: " + error);
             return;
         }
-
-        engine_pid = child.pid;
-        engine_stdin = child.stdin_write;
-        engine_stdout = child.stdout_read;
-        engine_stderr = child.stderr_read;
-        const uint64_t gen = generation.load(std::memory_order_acquire);
-        hello_generation = gen;
         setState(WhodisTransportState::EngineHandshaking);
         available.store(false, std::memory_order_release);
-
-        auto weak = weakSelf();
-        engine_stdout_watch = reactor.addWatch(engine_stdout, NetReactor::kEventRead,
-            [weak](int, short) {
-                if (auto self = weak.lock()) {
-                    self->drainEngineStdout();
-                }
-            });
-        engine_stderr_watch = reactor.addWatch(engine_stderr, NetReactor::kEventRead,
-            [weak](int, short) {
-                if (auto self = weak.lock()) {
-                    self->drainEngineStderr();
-                }
-            });
-        engine_stdin_watch = reactor.addWatch(engine_stdin, NetReactor::kEventWrite,
-            [weak](int, short) {
-                if (auto self = weak.lock()) {
-                    self->flushEngineStdin();
-                }
-            });
-
-        JsonValue::Object empty_params;
-        sendRpc(allocRpcId("hello"), "hello", JsonValue(std::move(empty_params)));
-        scheduleHelloTimeout(gen);
+        scheduleHelloTimeout(generation.load());
+        sendRpc(allocRpcId("hello"), "hello", JsonValue(JsonValue::Object{}));
     }
 
     std::string allocRpcId(std::string_view kind) {
@@ -737,8 +552,9 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         std::weak_ptr<Impl> weak = weakSelf();
         hello_timer = reactor.callAfter(options.hello_timeout, [weak, gen]() {
             if (auto self = weak.lock()) {
-                if (!self->closing && self->hello_generation == gen &&
+                if (!self->closing && self->generation.load() == gen &&
                     self->transportState() == WhodisTransportState::EngineHandshaking) {
+                    self->hello_timer = 0;
                     self->handleEngineFailure("timed out waiting for whodis protocol v5/v6 hello");
                 }
             }
@@ -751,127 +567,45 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         root.emplace("id", JsonValue(core::sanitizeUtf8(id)));
         root.emplace("method", JsonValue(std::string(method)));
         root.emplace("params", params);
-        pending_rpcs.insert(id);
+        if (method != "cancel") {
+            pending_rpcs.insert(id);
+        }
         std::string frame;
         try {
             frame = JsonValue(std::move(root)).serialize();
         } catch (...) {
-            pending_rpcs.erase(id);
+            handleEngineFailure("failed to serialize whodis request");
             return;
         }
         frame.push_back('\n');
-        write_ring.append(frame);
-        flushEngineStdin();
+        if (!engine || !engine->child.writeStdin(frame)) {
+            handleEngineFailure("whodis input closed or full");
+        }
     }
 
-    void updateEngineStdinWatch() {
-        if (engine_stdin < 0 || engine_stdin_watch == 0) {
-            return;
-        }
-        const short events = write_ring.empty()
-            ? 0
-            : static_cast<short>(NetReactor::kEventWrite);
-        reactor.updateWatch(engine_stdin_watch, events);
-    }
-
-    void flushEngineStdin() {
-        if (engine_stdin < 0) {
-            return;
-        }
-        while (!write_ring.empty()) {
-            const ssize_t n = write_ring.writeSome(engine_stdin);
-            if (n == 0) {
-                break;
-            }
-            if (n < 0) {
-                handleEngineFailure("whodis stdin pipe write failed");
-                return;
-            }
-        }
-        updateEngineStdinWatch();
-    }
-
-    void drainEngineStdout() {
-        if (engine_stdout < 0) {
-            return;
-        }
-        bool eof = false;
-        for (;;) {
-            char buf[16384];
-            const ssize_t n = ::read(engine_stdout, buf, sizeof(buf));
-            if (n > 0) {
-                stdout_buffer.append(buf, static_cast<size_t>(n));
-                if (stdout_buffer.size() > options.max_frame_bytes + 1U &&
-                    stdout_buffer.find('\n') == std::string::npos) {
-                    handleEngineFailure("oversized NDJSON frame from whodis engine");
-                    return;
-                }
-                continue;
-            }
-            if (n == 0) {
-                eof = true;
-                break;
-            }
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                handleEngineFailure("whodis stdout pipe read failed");
-                return;
-            }
-            break;
-        }
-
-        for (;;) {
-            const size_t newline = stdout_buffer.find('\n');
-            if (newline == std::string::npos) {
-                break;
-            }
-            std::string frame = stdout_buffer.substr(0, newline);
-            stdout_buffer.erase(0, newline + 1U);
-            if (!frame.empty() && frame.back() == '\r') {
-                frame.pop_back();
-            }
-            if (frame.size() > options.max_frame_bytes) {
+    void onEngineOutput(std::string_view bytes, uint64_t gen) {
+        while (!bytes.empty()) {
+            const size_t newline = bytes.find('\n');
+            stdout_buffer.append(bytes.substr(0, newline));
+            const bool cr = !stdout_buffer.empty() && stdout_buffer.back() == '\r';
+            if (stdout_buffer.size() - (cr ? 1U : 0U) > options.max_frame_bytes) {
                 handleEngineFailure("oversized NDJSON frame from whodis engine");
                 return;
             }
-            if (!frame.empty()) {
+            if (newline == std::string_view::npos) {
+                return;
+            }
+            bytes.remove_prefix(newline + 1U);
+            if (cr) {
+                stdout_buffer.pop_back();
+            }
+            if (!stdout_buffer.empty()) {
+                const std::string frame = std::exchange(stdout_buffer, {});
                 handleEngineFrame(frame);
-                if (handling_engine_failure || closing) {
+                if (closing || generation.load() != gen) {
                     return;
                 }
             }
-        }
-
-        if (stdout_buffer.size() > options.max_frame_bytes) {
-            handleEngineFailure("oversized NDJSON frame from whodis engine");
-            return;
-        }
-        if (eof) {
-            handleEngineFailure("whodis engine closed stdout");
-        }
-    }
-
-    void drainEngineStderr() {
-        if (engine_stderr < 0) {
-            return;
-        }
-        for (;;) {
-            char buf[8192];
-            const ssize_t n = ::read(engine_stderr, buf, sizeof(buf));
-            if (n > 0) {
-                stderr_tail.append(buf, static_cast<size_t>(n));
-                constexpr size_t kTailLimit = 64U * 1024U;
-                if (stderr_tail.size() > kTailLimit) {
-                    stderr_tail.erase(0, stderr_tail.size() - kTailLimit);
-                }
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            break;
         }
     }
 
@@ -907,14 +641,10 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                 handleEngineFailure("whodis hello did not confirm protocol_version 5 or 6");
                 return;
             }
-            reactor.cancelTimer(hello_timer);
+            reactor.cancelTimer(std::exchange(hello_timer, 0));
             setState(WhodisTransportState::EngineReady);
             available.store(true, std::memory_order_release);
             pumpQueue();
-            return;
-        }
-
-        if (id.find("-cancel-") != std::string::npos) {
             return;
         }
 
@@ -1230,12 +960,6 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
                 continue;
             }
             core::WhodisResult result = chunk_results[i];
-            if (run->cancel_requested) {
-                result.ok = false;
-                if (result.error.empty()) {
-                    result.error = "cancelled";
-                }
-            }
             result.target = chunk->targets[i].second;
             run->results[result_index] = result;
             run->terminal[result_index] = true;
@@ -1341,11 +1065,17 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         }
         runs.emplace(handle, run);
 
+        const bool unavailable = !options.auto_start || transportState() == WhodisTransportState::Unavailable;
         std::vector<std::pair<size_t, std::string>> misses;
         for (size_t i = 0; i < targets.size(); ++i) {
-            if (auto cached = readWhodisCache(operation, targets[i])) {
+            if (auto cached = closing ? std::nullopt : readWhodisCache(operation, targets[i])) {
                 run->results[i] = std::move(*cached);
                 run->results[i].target = targets[i];
+                run->terminal[i] = true;
+                --run->remaining_targets;
+            } else if (closing || unavailable) {
+                run->results[i].error = closing ? "whodis client shut down" : "whodis transport unavailable";
+                run->results[i].fetched_at = unixNow();
                 run->terminal[i] = true;
                 --run->remaining_targets;
             } else {
@@ -1353,7 +1083,7 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             }
         }
 
-        if (misses.empty()) {
+        if (run->remaining_targets == 0) {
             maybeFinishRun(run);
             return;
         }
@@ -1441,7 +1171,6 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             failAllQueuedAndActive("whodis transport unavailable");
             return;
         }
-        closeEngineFds();
         setState(WhodisTransportState::CliFallback);
         available.store(true, std::memory_order_release);
         pumpQueue();
@@ -1456,7 +1185,6 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             if (!target.empty() && target.front() == '-') {
                 chunk->terminal = true;
                 finishChunkWithError(chunk, "unsafe whodis CLI target beginning with '-' rejected");
-                pumpQueue();
                 return;
             }
         }
@@ -1464,7 +1192,7 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         auto run_it = runs.find(chunk->run_handle);
         const std::string operation = run_it != runs.end() ? run_it->second->operation : "registration";
 
-        std::vector<std::string> args;
+        auto args = options.cli_prefix_args;
         if (operation == "dns_inventory") {
             args.emplace_back("dns");
             args.emplace_back("inventory");
@@ -1482,144 +1210,50 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
             args.push_back(target);
         }
 
-        SpawnedProcess child = spawnPipeProcess(options.cli_path, args);
-        if (child.pid < 0) {
+        ChildProcessOptions opts;
+        try {
+            opts.executable = core::utf8ToPath(options.cli_path);
+        } catch (const std::system_error&) {
             chunk->terminal = true;
-            finishChunkWithError(chunk, "failed to spawn whodis CLI: " + child.error);
-            pumpQueue();
+            finishChunkWithError(chunk, "invalid whodis CLI path");
             return;
         }
-        closeFd(child.stdin_write); // CLI receives targets as argv only; stdin is intentionally EOF.
-
+        opts.search_path = !opts.executable.has_parent_path();
+        opts.args = std::move(args);
         auto job = std::make_shared<CliJob>();
-        job->chunk_id = chunk->id;
-        job->pid = child.pid;
-        job->stdout_fd = child.stdout_read;
-        job->stderr_fd = child.stderr_read;
+        std::string error;
+        if (!launch(job->process, opts, chunk->id, error)) {
+            chunk->terminal = true;
+            finishChunkWithError(chunk, "failed to spawn whodis CLI: " + error);
+            return;
+        }
+        job->process.child.closeStdin();
         cli_jobs.emplace(chunk->id, job);
+        chunk->generation = generation.load();
         chunk->active = true;
         chunk->cli = true;
         incrementActiveRuns();
         cli_spawn_count.fetch_add(1, std::memory_order_relaxed);
-
-        auto weak = weakSelf();
-        job->stdout_watch = reactor.addWatch(job->stdout_fd, NetReactor::kEventRead,
-            [weak, chunk_id = chunk->id](int, short) {
-                if (auto self = weak.lock()) {
-                    self->drainCliPipe(chunk_id, true);
-                }
-            });
-        job->stderr_watch = reactor.addWatch(job->stderr_fd, NetReactor::kEventRead,
-            [weak, chunk_id = chunk->id](int, short) {
-                if (auto self = weak.lock()) {
-                    self->drainCliPipe(chunk_id, false);
-                }
-            });
-        scheduleCliMonitor(chunk->id);
     }
 
-    void scheduleCliMonitor(uint64_t chunk_id) {
-        auto weak = weakSelf();
-        (void)reactor.callAfter(std::chrono::milliseconds(25), [weak, chunk_id]() {
-            if (auto self = weak.lock()) {
-                self->monitorCliJob(chunk_id);
-            }
-        });
-    }
-
-    void drainCliPipe(uint64_t chunk_id, bool stdout_pipe) {
+    void onCliEvent(uint64_t chunk_id, Event type, std::string_view bytes, int code) {
         auto it = cli_jobs.find(chunk_id);
         if (it == cli_jobs.end()) {
             return;
         }
-        auto job = it->second;
-        int& fd = stdout_pipe ? job->stdout_fd : job->stderr_fd;
-        if (fd < 0) {
-            return;
-        }
-        for (;;) {
-            char buf[16384];
-            const ssize_t n = ::read(fd, buf, sizeof(buf));
-            if (n > 0) {
-                if (stdout_pipe) {
-                    job->output.append(buf, static_cast<size_t>(n));
-                    if (job->output.size() > options.max_frame_bytes) {
-                        (void)::kill(job->pid, SIGKILL);
-                        job->exit_status = -2;
-                    }
-                } else {
-                    job->error_output.append(buf, static_cast<size_t>(n));
-                    constexpr size_t kTailLimit = 64U * 1024U;
-                    if (job->error_output.size() > kTailLimit) {
-                        job->error_output.erase(0, job->error_output.size() - kTailLimit);
-                    }
-                }
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n == 0) {
-                closeFd(fd);
-            }
-            break;
+        auto& job = *it->second;
+        if (type == Event::Stderr) {
+            appendTail(job.error_output, bytes);
+        } else if (type == Event::Exit) {
+            finishCliJob(chunk_id, code);
+        } else if (bytes.size() > options.max_frame_bytes - job.output.size()) {
+            finishCliJob(chunk_id, -1, "oversized whodis CLI output");
+        } else {
+            job.output.append(bytes);
         }
     }
 
-    void monitorCliJob(uint64_t chunk_id) {
-        auto it = cli_jobs.find(chunk_id);
-        if (it == cli_jobs.end()) {
-            return;
-        }
-        auto job = it->second;
-        if (!job->reaped) {
-            int status = 0;
-            const pid_t rc = ::waitpid(job->pid, &status, WNOHANG);
-            if (rc == 0) {
-                scheduleCliMonitor(chunk_id);
-                return;
-            }
-            if (rc == job->pid) {
-                job->reaped = true;
-                if (job->exit_status != -2) {
-                    if (WIFEXITED(status)) {
-                        job->exit_status = WEXITSTATUS(status);
-                    } else if (WIFSIGNALED(status)) {
-                        job->exit_status = 128 + WTERMSIG(status);
-                    }
-                }
-            } else if (rc < 0 && errno == ECHILD) {
-                job->reaped = true;
-                if (job->exit_status < 0) {
-                    job->exit_status = 1;
-                }
-            } else {
-                scheduleCliMonitor(chunk_id);
-                return;
-            }
-        }
-
-        // The process has exited. Drain whatever remains in both non-blocking pipes.
-        drainCliPipe(chunk_id, true);
-        drainCliPipe(chunk_id, false);
-        finishCliJob(chunk_id);
-    }
-
-    void cleanupCliJob(const std::shared_ptr<CliJob>& job) {
-        if (!job) {
-            return;
-        }
-        if (job->stdout_watch != 0) {
-            reactor.removeWatch(job->stdout_watch);
-        }
-        if (job->stderr_watch != 0) {
-            reactor.removeWatch(job->stderr_watch);
-        }
-        closeFd(job->stdout_fd);
-        closeFd(job->stderr_fd);
-    }
-
-    void finishCliJob(uint64_t chunk_id) {
+    void finishCliJob(uint64_t chunk_id, int code, const std::string& failure = {}) {
         auto job_it = cli_jobs.find(chunk_id);
         auto chunk_it = chunks.find(chunk_id);
         if (job_it == cli_jobs.end() || chunk_it == chunks.end()) {
@@ -1627,20 +1261,25 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         }
         auto job = job_it->second;
         auto chunk = chunk_it->second;
-        cleanupCliJob(job);
         cli_jobs.erase(job_it);
         decrementActiveRuns();
         chunk->active = false;
         chunk->terminal = true;
 
         std::vector<core::WhodisResult> results;
-        if (job->exit_status != -2 && !job->output.empty()) {
+        if (!failure.empty()) {
+            job.reset();
+            finishChunkWithError(chunk, failure);
+            pumpQueue();
+            return;
+        }
+        if (!job->output.empty()) {
             results = parseCliOutput(job->output, *chunk);
         }
         if (results.empty()) {
             std::string message = "whodis CLI failed";
-            if (job->exit_status != 0) {
-                message += " with exit status " + std::to_string(job->exit_status);
+            if (code != 0) {
+                message += " with exit status " + std::to_string(code);
             }
             if (!job->error_output.empty()) {
                 message += ": " + job->error_output;
@@ -1833,46 +1472,57 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
     }
 
     void cancelRunOnReactor(uint64_t handle) {
-        auto run_it = runs.find(handle);
-        if (run_it == runs.end()) {
+        if (!runs.contains(handle)) {
             return;
         }
-        auto run = run_it->second;
-        run->cancel_requested = true;
 
-        for (auto it = queued_chunks.begin(); it != queued_chunks.end();) {
-            if ((*it)->run_handle == handle) {
-                auto chunk = *it;
-                it = queued_chunks.erase(it);
-                chunk->terminal = true;
-                finishChunkWithError(chunk, "cancelled");
-            } else {
-                ++it;
+        std::vector<std::shared_ptr<Chunk>> cancelled;
+        std::erase_if(queued_chunks, [&](const auto& chunk) {
+            if (chunk->run_handle != handle) {
+                return false;
             }
-        }
+            cancelled.push_back(chunk);
+            return true;
+        });
         queued_count.store(queued_chunks.size(), std::memory_order_release);
 
-        for (const auto& [chunk_id, chunk] : chunks) {
-            (void)chunk_id;
+        // Collect before invoking any callbacks, which can destroy the client.
+        std::vector<std::string> requests;
+        for (const auto& [id, chunk] : chunks) {
             if (chunk->run_handle != handle || !chunk->active || chunk->terminal) {
                 continue;
             }
-            if (!chunk->cli && !chunk->rpc_id.empty() &&
-                transportState() == WhodisTransportState::EngineReady) {
-                JsonValue::Object params;
-                params.emplace("request_id", JsonValue(chunk->rpc_id));
-                sendRpc(allocRpcId("cancel"), "cancel", JsonValue(std::move(params)));
-            } else if (chunk->cli) {
-                auto job_it = cli_jobs.find(chunk->id);
-                if (job_it != cli_jobs.end() && job_it->second->pid > 0 && !job_it->second->reaped) {
-                    (void)::kill(job_it->second->pid, SIGTERM);
-                }
+            if (chunk->cli) {
+                cli_jobs.erase(id);
+            } else {
+                requests.push_back(chunk->rpc_id);
+                rpc_to_chunk.erase(chunk->rpc_id);
+                pending_rpcs.erase(chunk->rpc_id);
+            }
+            // Do not require a second run response after a cancel acknowledgement.
+            chunk->active = false;
+            decrementActiveRuns();
+            cancelled.push_back(chunk);
+        }
+        const auto gen = generation.load();
+        for (const auto& id : requests) {
+            if (closing || gen != generation.load()) {
+                break;
+            }
+            JsonValue::Object params;
+            params.emplace("request_id", JsonValue(id));
+            sendRpc(allocRpcId("cancel"), "cancel", JsonValue(std::move(params)));
+        }
+        for (const auto& chunk : cancelled) {
+            if (!chunk->terminal) {
+                chunk->terminal = true;
+                finishChunkWithError(chunk, "cancelled");
             }
         }
+        pumpQueue();
     }
 
     void handleEngineFailure(const std::string& reason) {
-        (void)reason;
         if (closing || handling_engine_failure) {
             return;
         }
@@ -1880,41 +1530,21 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         available.store(false, std::memory_order_release);
 
         std::vector<std::shared_ptr<Chunk>> retry;
-        std::vector<std::shared_ptr<Chunk>> cancelled_chunks;
         for (auto& [chunk_id, chunk] : chunks) {
             (void)chunk_id;
             if (chunk->active && !chunk->cli && !chunk->terminal) {
                 chunk->active = false;
                 chunk->rpc_id.clear();
                 decrementActiveRuns();
-                auto run_it = runs.find(chunk->run_handle);
-                if (run_it != runs.end() && run_it->second->cancel_requested) {
-                    chunk->terminal = true;
-                    cancelled_chunks.push_back(chunk);
-                } else {
-                    retry.push_back(chunk);
-                }
+                retry.push_back(chunk);
             }
-        }
-        for (const auto& chunk : cancelled_chunks) {
-            finishChunkWithError(chunk, "cancelled");
         }
         for (auto it = retry.rbegin(); it != retry.rend(); ++it) {
             queued_chunks.push_front(*it);
         }
         queued_count.store(queued_chunks.size(), std::memory_order_release);
-        pending_rpcs.clear();
-        rpc_to_chunk.clear();
         generation.fetch_add(1, std::memory_order_acq_rel);
-
-        closeEngineFds();
-        if (engine_pid > 0) {
-            const pid_t pid = engine_pid;
-            engine_pid = -1;
-            synchronous_reap_pid.store(pid, std::memory_order_release);
-            (void)::kill(pid, SIGTERM);
-            scheduleAsyncReap(pid);
-        }
+        closeEngine();
 
         const uint32_t restarts = restart_count.load(std::memory_order_acquire);
         if (restarts == 0U) {
@@ -1927,63 +1557,9 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         }
     }
 
-    void scheduleAsyncReap(pid_t pid) {
-        auto weak = weakSelf();
-        (void)reactor.callAfter(std::chrono::milliseconds(100), [weak, pid]() {
-            if (auto self = weak.lock()) {
-                self->asyncReap(pid, 0);
-            }
-        });
-    }
-
-    void asyncReap(pid_t pid, int stage) {
-        int status = 0;
-        const pid_t rc = ::waitpid(pid, &status, WNOHANG);
-        if (rc == pid || (rc < 0 && errno == ECHILD)) {
-            synchronous_reap_pid.compare_exchange_strong(pid, -1, std::memory_order_acq_rel);
-            return;
-        }
-        if (stage == 0) {
-            (void)::kill(pid, SIGKILL);
-        }
-        if (closing) {
-            std::lock_guard<std::mutex> lock(shutdown_reap_mu);
-            shutdown_reap_pids.push_back(pid);
-            return;
-        }
-        const auto delay = stage >= 4 ? std::chrono::milliseconds(500) : std::chrono::milliseconds(100);
-        auto weak = weakSelf();
-        (void)reactor.callAfter(delay, [weak, pid, stage]() {
-            if (auto self = weak.lock()) {
-                self->asyncReap(pid, stage + 1);
-            }
-        });
-    }
-
-    void closeEngineFds() {
-        if (engine_stdin_watch != 0) {
-            reactor.removeWatch(engine_stdin_watch);
-            engine_stdin_watch = 0;
-        }
-        if (engine_stdout_watch != 0) {
-            reactor.removeWatch(engine_stdout_watch);
-            engine_stdout_watch = 0;
-        }
-        if (engine_stderr_watch != 0) {
-            reactor.removeWatch(engine_stderr_watch);
-            engine_stderr_watch = 0;
-        }
-        closeFd(engine_stdin);
-        closeFd(engine_stdout);
-        closeFd(engine_stderr);
-    }
-
     void failAllQueuedAndActive(const std::string& message) {
         std::vector<std::shared_ptr<Chunk>> all;
-        while (!queued_chunks.empty()) {
-            all.push_back(queued_chunks.front());
-            queued_chunks.pop_front();
-        }
+        queued_chunks.clear();
         for (auto& [chunk_id, chunk] : chunks) {
             (void)chunk_id;
             if (!chunk->terminal) {
@@ -2011,44 +1587,12 @@ struct WhodisClient::Impl : std::enable_shared_from_this<WhodisClient::Impl> {
         available.store(false, std::memory_order_release);
         setState(WhodisTransportState::Stopped);
 
-        closeEngineFds();
-        if (engine_pid > 0) {
-            const pid_t pid = engine_pid;
-            engine_pid = -1;
-            {
-                std::lock_guard<std::mutex> lock(shutdown_reap_mu);
-                shutdown_reap_pids.push_back(pid);
-            }
-            (void)::kill(pid, SIGTERM);
-        }
-
-        for (auto& [chunk_id, job] : cli_jobs) {
-            (void)chunk_id;
-            cleanupCliJob(job);
-            if (job->pid > 0 && !job->reaped) {
-                {
-                    std::lock_guard<std::mutex> lock(shutdown_reap_mu);
-                    shutdown_reap_pids.push_back(job->pid);
-                }
-                (void)::kill(job->pid, SIGTERM);
-            }
-        }
+        closeEngine();
         cli_jobs.clear();
 
         // Complete outstanding callers deterministically instead of leaving
         // callbacks owned by a destroyed client forever.
         failAllQueuedAndActive("whodis client shut down");
-    }
-
-    void reapShutdownChildrenExternal() {
-        std::vector<pid_t> pids;
-        {
-            std::lock_guard<std::mutex> lock(shutdown_reap_mu);
-            pids.swap(shutdown_reap_pids);
-        }
-        for (const pid_t pid : pids) {
-            reapProcessSynchronously(pid);
-        }
     }
 };
 
@@ -2072,9 +1616,18 @@ WhodisClient::~WhodisClient() {
             impl->shutdownOnReactor();
             done->set_value();
         });
-        future.wait();
+        done.reset();
+        try {
+            future.get();
+        } catch (const std::future_error&) {
+            // stop() can reject the post while the loop still owns protocol state.
+            // Only the non-reactor destructor may wait for that final drain.
+            while (impl->reactor.isRunning()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            impl->shutdownOnReactor();
+        }
     }
-    impl->reapShutdownChildrenExternal();
 }
 
 uint64_t WhodisClient::lookupRegistration(
@@ -2093,7 +1646,7 @@ uint64_t WhodisClient::runOperation(
     const uint64_t handle = impl->next_handle.fetch_add(1, std::memory_order_relaxed);
 
     if (mode == core::OpSecMode::Passive && !passiveOperationAllowed(operation)) {
-        impl->reactor.post([impl, handle, operation, targets = std::move(targets), cb = std::move(cb)]() mutable {
+        impl->reactor.post([operation, targets = std::move(targets), cb = std::move(cb)]() mutable {
             std::vector<core::WhodisResult> results;
             results.reserve(targets.size());
             for (auto& target : targets) {
@@ -2167,13 +1720,18 @@ std::string WhodisClient::stderrTailForTest() const {
         return {};
     }
     auto impl = impl_;
-    if (impl->reactor.isReactorThread()) {
+    if (impl->reactor.isReactorThread() || !impl->reactor.isRunning()) {
         return impl->stderr_tail;
     }
     auto done = std::make_shared<std::promise<std::string>>();
     std::future<std::string> future = done->get_future();
     impl->reactor.post([impl, done]() { done->set_value(impl->stderr_tail); });
-    return future.get();
+    done.reset();
+    try {
+        return future.get();
+    } catch (const std::future_error&) {
+        return {};
+    }
 }
 
 } // namespace spamsheriff::net

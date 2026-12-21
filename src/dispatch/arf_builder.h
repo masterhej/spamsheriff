@@ -228,7 +228,7 @@ private:
 };
 
 // Generates copyable operator dossiers and launches ONLY curated https:// portals
-// via posix_spawn("xdg-open", ...) (never shell strings or untrusted spam URLs).
+// through the platform URL launcher without constructing a shell command.
 class WebformDossierExporter {
 public:
     using SpawnFn = std::function<int(const std::vector<std::string>& argv)>;
