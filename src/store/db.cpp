@@ -78,6 +78,7 @@ bool openDatabase(
         error = *db ? sqlite3_errmsg(*db) : "sqlite3_open_v2 failed";
         return false;
     }
+    sqlite3_busy_timeout(*db, 5000);
     return core::repairSecureFilePermissions(path, 0600U, &error) && execSql(*db, pragmas, &error) &&
            execSql(*db, schema, &error) && repairSidecars(path, &error);
 }
@@ -584,9 +585,9 @@ bool Store::open(const std::filesystem::path& data_dir, std::string* error) {
         return openDatabase(
             cache_path,
             &cache_db_,
+            "PRAGMA busy_timeout = 5000;"
             "PRAGMA journal_mode = WAL;"
-            "PRAGMA synchronous = NORMAL;"
-            "PRAGMA busy_timeout = 5000;",
+            "PRAGMA synchronous = NORMAL;",
             kCacheSchemaSql,
             cache_err);
     }).get();
@@ -603,10 +604,10 @@ bool Store::open(const std::filesystem::path& data_dir, std::string* error) {
         return openDatabase(
             state_path,
             &state_db_,
+            "PRAGMA busy_timeout = 5000;"
             "PRAGMA journal_mode = WAL;"
             "PRAGMA synchronous = FULL;"
-            "PRAGMA foreign_keys = ON;"
-            "PRAGMA busy_timeout = 5000;",
+            "PRAGMA foreign_keys = ON;",
             kStateSchemaSql,
             state_err);
     }).get();
