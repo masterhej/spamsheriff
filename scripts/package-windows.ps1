@@ -44,7 +44,9 @@ $zip = Join-Path $work "$baseName-portable.zip"
 $testing = if ($SkipTests) { 'OFF' } else { 'ON' }
 try {
     [IO.Directory]::CreateDirectory($stage) | Out-Null
+    $processor = if ($Arch -eq 'arm64') { 'ARM64' } else { 'AMD64' }
     $configure = @('-S', $root, '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        "-DCMAKE_SYSTEM_PROCESSOR=$processor",
         '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl', "-DCMAKE_TOOLCHAIN_FILE=$VcpkgToolchain",
         "-DVCPKG_TARGET_TRIPLET=$target-windows", '-DVCPKG_APPLOCAL_DEPS=ON',
         "-DSPAMSHERIFF_VERSION=$Version", '-DSPAMSHERIFF_DEV_PATHS=OFF', "-DBUILD_TESTING=$testing",
@@ -68,10 +70,28 @@ try {
     }
     Copy-Item -LiteralPath "$root\data" -Recurse -Destination $stage
     Copy-Item -LiteralPath "$root\LICENSE", "$root\README.md", "$root\packaging\THIRD_PARTY_NOTICES.md" -Destination $stage
-    $reported = Invoke-CheckedTool "$stage\spamsheriff-cli.exe" @('--version')
-    if ($reported -ne "SpamSheriff $Version") { throw 'Staged CLI version mismatch.' }
+    $hostIsArm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64
+    if (($Arch -eq 'amd64' -and !$hostIsArm64) -or ($Arch -eq 'arm64' -and $hostIsArm64)) {
+        $reported = Invoke-CheckedTool "$stage\spamsheriff-cli.exe" @('--version')
+        if ($reported -ne "SpamSheriff $Version") { throw 'Staged CLI version mismatch.' }
+    }
 
-    Invoke-CheckedTool python.exe @("$PSScriptRoot\nsis-manifest.py", $stage, $manifest)
+    $pythonTool = $null
+    $pythonPrefix = @()
+    foreach ($candidate in 'python.exe', 'python3.exe', 'py.exe') {
+        $found = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found -and $found.Source) {
+            $prefix = if ($candidate -eq 'py.exe') { @('-3') } else { @() }
+            & $found.Source @prefix -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $pythonTool = $found.Source
+                $pythonPrefix = $prefix
+                break
+            }
+        }
+    }
+    if (!$pythonTool) { throw 'Generating the NSIS manifest requires Python 3.9 or later.' }
+    Invoke-CheckedTool $pythonTool ($pythonPrefix + @("$PSScriptRoot\nsis-manifest.py", $stage, $manifest))
     if (!$Makensis) { $Makensis = & "$PSScriptRoot\install-nsis.ps1" -Destination "$work\nsis" }
     Invoke-CheckedTool $Makensis @('/WX', "/DAPP_SOURCE=$stage", "/DUNINSTALL_MANIFEST=$manifest",
         "/DAPP_ICON=$root\packaging\resources\spamsheriff.ico", "/DVERSION=$Version",

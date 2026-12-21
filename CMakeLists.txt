@@ -237,10 +237,6 @@ endif()
 
 # Core library (zero UI dependencies)
 add_library(spamsheriff_core STATIC ${SPAMSHERIFF_CORE_SOURCES})
-if(UNIX)
-  set_target_properties(spamsheriff_core PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP
-    UNITY_BUILD_UNIQUE_ID SPAMSHERIFF_VAULT_UNITY_ID)
-endif()
 target_include_directories(spamsheriff_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

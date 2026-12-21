@@ -27,7 +27,7 @@
   <url type="bugtracker">https://github.com/masterhej/spamsheriff/issues</url>
   <url type="vcs-browser">https://github.com/masterhej/spamsheriff</url>
   <releases>
-    <release version="0.2.0" type="development" date="2026-12-21"/>
+    <release version="0.2.0" type="stable" date="2026-12-21"/>
   </releases>
   <content_rating type="oars-1.1"/>
 </component>
