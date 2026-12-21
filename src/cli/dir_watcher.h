@@ -28,13 +28,9 @@ struct DirectoryWatcherStats {
     std::size_t pending_count = 0;
 };
 
-// Hardened Linux inotify DirectoryWatcher driven strictly on net::NetReactor:
-//   - inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
-//   - inotify_add_watch(dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_ONLYDIR)
-//   - Full directory rescan on IN_Q_OVERFLOW (and via triggerOverflowRescanForTest())
-//   - Strict openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) + fstat S_ISREG + <= 25 MiB cap
-//   - 250 ms file-size/mtime quiescence debounce timer on NetReactor
-//   - Atomic collision-safe move into <watch_dir>/processed/ (never overwriting existing files)
+// inotify on Linux and timer-driven polling on macOS and Windows.
+// A worker verifies stable regular files without following links and moves
+// them without overwriting existing files. Callbacks run on NetReactor.
 class DirectoryWatcher final {
 public:
     using IngestCallback = std::function<void(

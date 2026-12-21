@@ -21,6 +21,8 @@ struct ChildProcessOptions {
     std::vector<std::string> env_unset;
     bool inherit_env = true;
     bool search_path = false;
+    // Persistent protocols may require a live stdout for their entire lifetime.
+    bool terminate_on_stdout_close = false;
 };
 
 struct ChildProcessResult {
@@ -63,6 +65,9 @@ public:
     void closeStdin() noexcept;
     void terminateGraceful(int timeout_ms) noexcept;
     void killNow() noexcept;
+    // Request immediate termination and leave cleanup to the supervisor.
+    // An already executing callback may still return after this call.
+    void cancelAsync() noexcept;
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] int64_t pid() const noexcept;
 
@@ -70,7 +75,7 @@ private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
     std::thread supervisor_;
-    void reset() noexcept;
+    void reset(bool wait = true) noexcept;
 };
 
 } // namespace spamsheriff::net

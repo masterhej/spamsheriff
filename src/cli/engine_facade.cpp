@@ -907,7 +907,7 @@ bool EngineFacade::initialize(std::string* error) {
     data_dir_ = options_.data_dir.empty() ? core::defaultDataDir() : options_.data_dir;
     if (!core::ensureSecureDir(data_dir_, 0700U)) {
         if (error != nullptr) {
-            *error = "failed to secure data directory: " + data_dir_.string();
+            *error = "failed to secure data directory: " + core::pathToUtf8(data_dir_);
         }
         return false;
     }
@@ -1141,7 +1141,7 @@ void EngineFacade::ingestFilesWithTrust(
             for (const auto& ent : std::filesystem::directory_iterator(p, ec)) {
                 if (ec) break;
                 if (!ent.is_regular_file(ec) || ec) continue;
-                const std::string ext = core::toLowerAscii(ent.path().extension().string());
+                const std::string ext = core::toLowerAscii(core::pathToUtf8(ent.path().extension()));
                 if (ext == ".eml" || ext == ".mbox") {
                     dir_files.push_back(ent.path());
                 }
@@ -1157,7 +1157,7 @@ void EngineFacade::ingestFilesWithTrust(
 
     for (auto& fp : expanded) {
         PendingIntakeItem item;
-        const std::string ext = core::toLowerAscii(fp.extension().string());
+        const std::string ext = core::toLowerAscii(core::pathToUtf8(fp.extension()));
         item.kind = (ext == ".mbox") ? PendingIntakeItem::Kind::MboxFile : PendingIntakeItem::Kind::EmlFile;
         item.file_path = std::move(fp);
         item.source = source;
@@ -4957,7 +4957,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
     }
     if (!core::ensureSecureDir(out_dir, 0700U)) {
         if (error != nullptr) {
-            *error = "failed to create output directory: " + out_dir.string();
+            *error = "failed to create output directory: " + core::pathToUtf8(out_dir);
         }
         return 0U;
     }
@@ -4982,7 +4982,8 @@ std::size_t EngineFacade::writeArfDraftsToDir(
                 continue;
             }
             const std::filesystem::path file_path =
-                out_dir / ("arf_msg" + std::to_string(msg.id) + "_target" + std::to_string(t.id) + ".eml");
+                out_dir / core::utf8ToPath("arf_msg" + std::to_string(msg.id) +
+                                           "_target" + std::to_string(t.id) + ".eml");
             std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
             if (ofs.is_open()) {
                 ofs.write(arf.rfc5322_message.data(), static_cast<std::streamsize>(arf.rfc5322_message.size()));
@@ -4991,7 +4992,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
             if (ofs) {
                 ++written;
             } else if (error != nullptr && error->empty()) {
-                *error = "failed to write draft: " + file_path.string();
+                *error = "failed to write draft: " + core::pathToUtf8(file_path);
             }
         }
     }
@@ -5556,7 +5557,7 @@ forensics::MailhostCalibrationResult EngineFacade::calibrateMailhostsFromDir(
     forensics::MailhostCalibrationResult res;
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec) || ec) {
-        res.error = "calibration directory does not exist: " + dir.string();
+        res.error = "calibration directory does not exist: " + core::pathToUtf8(dir);
         return res;
     }
 
@@ -5571,7 +5572,7 @@ forensics::MailhostCalibrationResult EngineFacade::calibrateMailhostsFromDir(
     for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!ent.is_regular_file(ec) || ec) continue;
-        const std::string ext = core::toLowerAscii(ent.path().extension().string());
+        const std::string ext = core::toLowerAscii(core::pathToUtf8(ent.path().extension()));
         if (ext == ".eml" || ext == ".mbox") {
             files.push_back(ent.path());
         }
@@ -5579,7 +5580,7 @@ forensics::MailhostCalibrationResult EngineFacade::calibrateMailhostsFromDir(
     std::sort(files.begin(), files.end());
 
     for (const auto& f : files) {
-        const std::string ext = core::toLowerAscii(f.extension().string());
+        const std::string ext = core::toLowerAscii(core::pathToUtf8(f.extension()));
         if (ext == ".mbox") {
             (void)parser::streamMboxFile(f, [&](parser::SplitMessage&& sm) -> bool {
                 if (!sm.raw_bytes.empty() && !sm.truncated_oversize) {

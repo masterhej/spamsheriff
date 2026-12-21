@@ -253,7 +253,7 @@ def cli_main(argv):
     separator = argv.index("--")
     targets = argv[separator + 1 :]
     payload = {"schema_version": 1, "items": [abuse_item(str(target)) for target in targets]}
-    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    write_frame(payload, fragment=False)
     return 0
 
 
@@ -261,7 +261,7 @@ def main():
     if len(sys.argv) > 1:
         return cli_main(sys.argv[1:])
     stderr_noise("mock engine start")
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:
         handle_line(line)
     for thread in RUN_THREADS:
         thread.join(timeout=0.2)

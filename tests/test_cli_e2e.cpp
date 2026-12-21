@@ -7,39 +7,38 @@
 #include "forensics/dkim_arc.h"
 #include "mocks/loopback_servers.h"
 #include "mocks/mock_dns.h"
+#include "net/child_process.h"
+#include "net/platform_socket.h"
 #include "net/reactor.h"
 #include "parser/mime_parser.h"
 #include "store/blob_store.h"
 #include "store/db.h"
+#include "test_platform.h"
 
 #include <nuski/core/json.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#ifdef _WIN32
+#include <shlobj.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -47,15 +46,13 @@
 #include <utility>
 #include <vector>
 
-extern char** environ;
-
 namespace {
 
 using namespace std::chrono_literals;
 using namespace spamsheriff;
 using nuski::core::JsonValue;
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 void checkImpl(bool cond, const char* expr, int line) {
     if (!cond) {
@@ -72,7 +69,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamsheriff_cli_e2e_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_cli_e2e_" + tag + "_" + std::to_string(test::currentPid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -172,33 +169,17 @@ public:
     };
 
     LoopbackDnsResponder() {
-        udp_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (::bind(udp_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            socklen_t len = sizeof(addr);
-            if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-                port_ = ntohs(addr.sin_port);
-            }
-        }
-        thread_ = std::thread([this]() { run(); });
+        thread_ = std::thread([this] {
+            udp_.serveUdp(stopping_, [this](const auto& query) { return buildResp(query); });
+        });
     }
 
     ~LoopbackDnsResponder() {
-        stopping_.store(true, std::memory_order_release);
-        if (udp_fd_ >= 0) {
-            (void)::shutdown(udp_fd_, SHUT_RDWR);
-            ::close(udp_fd_);
-            udp_fd_ = -1;
-        }
-        if (thread_.joinable()) {
-            thread_.join();
-        }
+        stopping_ = true;
+        thread_.join();
     }
 
-    [[nodiscard]] uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] uint16_t port() const noexcept { return udp_.port(); }
 
     void addMx(const std::string& name, const std::string& host, uint16_t prio = 10) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -264,9 +245,8 @@ private:
             appendBe32(resp, a.ttl);
             std::vector<uint8_t> rdata;
             if (a.type == 1U) {
-                in_addr ip{};
-                if (::inet_pton(AF_INET, a.value.c_str(), &ip) == 1) {
-                    const auto* bytes = reinterpret_cast<const uint8_t*>(&ip);
+                uint8_t bytes[4]{};
+                if (net::parseIpv4Address(a.value, bytes)) {
                     rdata.insert(rdata.end(), bytes, bytes + 4U);
                 }
             } else if (a.type == 15U) {
@@ -279,27 +259,7 @@ private:
         return resp;
     }
 
-    void run() {
-        while (!stopping_.load(std::memory_order_acquire)) {
-            uint8_t buf[2048];
-            sockaddr_in peer{};
-            socklen_t plen = sizeof(peer);
-            const ssize_t n = ::recvfrom(
-                udp_fd_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &plen);
-            if (n <= 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            const auto resp = buildResp(std::vector<uint8_t>(buf, buf + n));
-            if (!resp.empty()) {
-                (void)::sendto(
-                    udp_fd_, resp.data(), resp.size(), 0, reinterpret_cast<const sockaddr*>(&peer), plen);
-            }
-        }
-    }
-
-    int udp_fd_ = -1;
-    uint16_t port_ = 0;
+    test::LoopbackDnsSocket udp_;
     std::atomic<bool> stopping_{false};
     std::thread thread_;
     std::mutex mu_;
@@ -308,186 +268,22 @@ private:
 
 // --- Headless Subprocess Helpers (DISPLAY and WAYLAND_DISPLAY explicitly unset) ---
 
-struct SpawnedChild {
-    pid_t pid = -1;
-    int stdout_fd = -1;
-    int stderr_fd = -1;
-};
-
-struct ProcessResult {
-    int exit_code = -1;
-    std::string stdout_text;
-    std::string stderr_text;
-};
-
-SpawnedChild spawnHeadlessProcess(
+net::ChildProcessResult runHeadlessProcess(
     const std::string& binary,
     const std::vector<std::string>& args,
     const std::unordered_map<std::string, std::string>& env_overrides) {
-    SpawnedChild child;
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (::pipe2(out_pipe, O_CLOEXEC) != 0 || ::pipe2(err_pipe, O_CLOEXEC) != 0) {
-        if (out_pipe[0] >= 0) ::close(out_pipe[0]);
-        if (out_pipe[1] >= 0) ::close(out_pipe[1]);
-        if (err_pipe[0] >= 0) ::close(err_pipe[0]);
-        if (err_pipe[1] >= 0) ::close(err_pipe[1]);
-        return child;
+    net::ChildProcessOptions opts;
+    opts.executable = core::utf8ToPath(binary);
+    opts.args = args;
+    opts.env_unset = {"DISPLAY", "WAYLAND_DISPLAY"};
+    opts.env_overrides.assign(env_overrides.begin(), env_overrides.end());
+    net::ChildProcessResult result;
+    if (!net::ChildProcess::runAndCapture(opts, {}, 16U * 1024U * 1024U, 1024U * 1024U, 60s, &result) ||
+        result.stdout_truncated || result.stderr_truncated) {
+        std::cerr << "Child process failed or output was truncated: " << result.error << "\n";
+        result.exit_code = -1;
     }
-
-    std::vector<std::string> argv_storage;
-    argv_storage.push_back(binary);
-    for (const auto& a : args) {
-        argv_storage.push_back(a);
-    }
-    std::vector<char*> argv_ptrs;
-    argv_ptrs.reserve(argv_storage.size() + 1U);
-    for (auto& s : argv_storage) {
-        argv_ptrs.push_back(s.data());
-    }
-    argv_ptrs.push_back(nullptr);
-
-    // Copy current environment while explicitly removing DISPLAY and WAYLAND_DISPLAY.
-    std::vector<std::string> env_storage;
-    for (char** ep = environ; ep != nullptr && *ep != nullptr; ++ep) {
-        const std::string_view entry(*ep);
-        const std::size_t eq = entry.find('=');
-        const std::string_view key = (eq == std::string_view::npos) ? entry : entry.substr(0, eq);
-        if (key == "DISPLAY" || key == "WAYLAND_DISPLAY") {
-            continue;
-        }
-        if (env_overrides.find(std::string(key)) != env_overrides.end()) {
-            continue;
-        }
-        env_storage.emplace_back(entry);
-    }
-    for (const auto& [k, v] : env_overrides) {
-        env_storage.push_back(k + "=" + v);
-    }
-    std::vector<char*> envp_ptrs;
-    envp_ptrs.reserve(env_storage.size() + 1U);
-    for (auto& s : env_storage) {
-        envp_ptrs.push_back(s.data());
-    }
-    envp_ptrs.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions{};
-    (void)::posix_spawn_file_actions_init(&actions);
-    (void)::posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-    (void)::posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
-    (void)::posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    (void)::posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
-    (void)::posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
-    (void)::posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
-
-    pid_t pid = -1;
-    const int rc = ::posix_spawn(
-        &pid, binary.c_str(), &actions, nullptr, argv_ptrs.data(), envp_ptrs.data());
-    (void)::posix_spawn_file_actions_destroy(&actions);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-
-    if (rc != 0) {
-        ::close(out_pipe[0]);
-        ::close(err_pipe[0]);
-        return child;
-    }
-
-    child.pid = pid;
-    child.stdout_fd = out_pipe[0];
-    child.stderr_fd = err_pipe[0];
-    return child;
-}
-
-ProcessResult waitHeadlessProcess(SpawnedChild child) {
-    ProcessResult res;
-    if (child.pid < 0) {
-        return res;
-    }
-
-    auto setNb = [](int fd) {
-        const int fl = ::fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    };
-    setNb(child.stdout_fd);
-    setNb(child.stderr_fd);
-
-    bool out_open = (child.stdout_fd >= 0);
-    bool err_open = (child.stderr_fd >= 0);
-    char buf[4096];
-
-    while (out_open || err_open) {
-        struct pollfd pfds[2]{};
-        nfds_t nfds = 0;
-        int out_idx = -1;
-        int err_idx = -1;
-        if (out_open) {
-            out_idx = static_cast<int>(nfds);
-            pfds[nfds].fd = child.stdout_fd;
-            pfds[nfds].events = POLLIN;
-            ++nfds;
-        }
-        if (err_open) {
-            err_idx = static_cast<int>(nfds);
-            pfds[nfds].fd = child.stderr_fd;
-            pfds[nfds].events = POLLIN;
-            ++nfds;
-        }
-        const int prc = ::poll(pfds, nfds, 100);
-        if (prc < 0 && errno == EINTR) {
-            continue;
-        }
-        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            for (;;) {
-                const ssize_t n = ::read(child.stdout_fd, buf, sizeof(buf));
-                if (n > 0) {
-                    res.stdout_text.append(buf, static_cast<std::size_t>(n));
-                } else if (n == 0) {
-                    ::close(child.stdout_fd);
-                    child.stdout_fd = -1;
-                    out_open = false;
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else {
-                    break;
-                }
-            }
-        }
-        if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            for (;;) {
-                const ssize_t n = ::read(child.stderr_fd, buf, sizeof(buf));
-                if (n > 0) {
-                    res.stderr_text.append(buf, static_cast<std::size_t>(n));
-                } else if (n == 0) {
-                    ::close(child.stderr_fd);
-                    child.stderr_fd = -1;
-                    err_open = false;
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    int status = 0;
-    while (::waitpid(child.pid, &status, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(status)) {
-        res.exit_code = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        res.exit_code = 128 + WTERMSIG(status);
-    }
-    return res;
-}
-
-ProcessResult runHeadlessProcess(
-    const std::string& binary,
-    const std::vector<std::string>& args,
-    const std::unordered_map<std::string, std::string>& env_overrides) {
-    return waitHeadlessProcess(spawnHeadlessProcess(binary, args, env_overrides));
+    return result;
 }
 
 // --- OpenSSL Runtime RSA-2048 DKIM Signing Helper ---
@@ -605,28 +401,73 @@ std::string signMessageRsaSha256Relaxed(
     return dkim_prefix + core::base64Encode(sig) + "\r\n" + raw_email;
 }
 
+void testPortalLauncherAndUtc() {
+    CHECK(dispatch::formatRfc5322UtcDate(946684800) == "Sat, 01 Jan 2000 00:00:00 +0000");
+    const std::string url = "https://example.test/portal?one=1&two=2";
+    std::vector<std::string> argv;
+    const auto capture = [&](const auto& args) {
+        argv = args;
+        return 0;
+    };
+    CHECK(dispatch::WebformDossierExporter::openCuratedPortal(url, {url}, nullptr, capture));
+#ifdef _WIN32
+    constexpr auto launcher = "ShellExecuteExW";
+#elif defined(__APPLE__)
+    constexpr auto launcher = "open";
+#else
+    constexpr auto launcher = "xdg-open";
+#endif
+    CHECK(argv.size() == 2 && argv[0] == launcher && argv[1] == url);
+    argv.clear();
+    const auto invalid = url + std::string(1, '\0');
+    CHECK(!dispatch::WebformDossierExporter::openCuratedPortal(invalid, {invalid}, nullptr, capture));
+    CHECK(argv.empty());
+    std::string error;
+    CHECK(!dispatch::WebformDossierExporter::openCuratedPortal(
+        url, {url}, &error, [](const auto&) { return 1; }));
+    CHECK(!error.empty());
+}
+
 void testStateDirectories() {
     TempDir tmp("state_paths");
     const auto xdg = tmp.path / "xdg";
     const auto custom = tmp.path / "custom";
     const auto explicit_dir = tmp.path / "explicit";
     std::unordered_map<std::string, std::string> env = {
-        {"HOME", tmp.path.string()}, {"XDG_DATA_HOME", xdg.string()}, {"SPAMSHERIFF_STATE_DIR", custom.string()},
+        {"HOME", core::pathToUtf8(tmp.path)},
+        {"XDG_DATA_HOME", core::pathToUtf8(xdg)},
+        {"SPAMSHERIFF_STATE_DIR", core::pathToUtf8(custom)},
     };
     const auto override = runHeadlessProcess(
-        SPAMSHERIFF_CLI_BIN, {"--data-dir", explicit_dir.string(), "--json"}, env);
+        SPAMSHERIFF_CLI_BIN, {"--data-dir", core::pathToUtf8(explicit_dir), "--json"}, env);
     CHECK(override.exit_code == 0);
     CHECK(std::filesystem::exists(explicit_dir / "state.db"));
     CHECK(!std::filesystem::exists(custom));
     CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
     CHECK(std::filesystem::exists(custom / "state.db"));
     CHECK(!std::filesystem::exists(xdg));
+#ifdef _WIN32
+    // The known folder API ignores HOME. Avoid writing to the real profile.
+    test::ScopedEnvVar state("SPAMSHERIFF_STATE_DIR", nullptr);
+    PWSTR base = nullptr;
+    const auto rc = ::SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base);
+    CHECK(SUCCEEDED(rc) && base);
+    if (SUCCEEDED(rc) && base) {
+        CHECK(core::defaultDataDir() == std::filesystem::path(base) / L"SpamSheriff");
+    }
+    ::CoTaskMemFree(base);
+#else
     env["SPAMSHERIFF_STATE_DIR"] = "";
     CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
+#ifdef __APPLE__
+    CHECK(std::filesystem::exists(tmp.path / "Library" / "Application Support" / "SpamSheriff" / "state.db"));
+#else
     CHECK(std::filesystem::exists(xdg / "spamsheriff" / "state.db"));
     env["XDG_DATA_HOME"] = "";
     CHECK(runHeadlessProcess(SPAMSHERIFF_CLI_BIN, {"--json"}, env).exit_code == 0);
     CHECK(std::filesystem::exists(tmp.path / ".local" / "share" / "spamsheriff" / "state.db"));
+#endif
+#endif
 }
 
 // --- Test (a): Headless CLI & GUI Binaries with DISPLAY & WAYLAND_DISPLAY Unset ---
@@ -659,20 +500,23 @@ void testHeadlessBothBinariesAnalyze() {
     for (const auto& [label, bin_path] : binaries) {
         const auto help = runHeadlessProcess(bin_path, {"--help"}, {});
         CHECK(help.exit_code == 0);
-        CHECK(help.stdout_text.starts_with("SpamSheriff " SPAMSHERIFF_VERSION));
-        CHECK(help.stdout_text.find("Usage: " + label + " [options]") != std::string::npos);
+        CHECK(help.stdout_data.starts_with("SpamSheriff " SPAMSHERIFF_VERSION));
+        const auto basename = core::pathToUtf8(core::utf8ToPath(bin_path).filename());
+        CHECK(help.stdout_data.find("Usage: " + basename + " [options]") != std::string::npos ||
+              help.stdout_data.find("Usage: " + label + " [options]") != std::string::npos);
         const auto version = runHeadlessProcess(bin_path, {"--version"}, {});
         CHECK(version.exit_code == 0);
-        CHECK(version.stdout_text == "SpamSheriff " SPAMSHERIFF_VERSION "\n");
+        CHECK(version.stdout_data == "SpamSheriff " SPAMSHERIFF_VERSION "\n" ||
+              version.stdout_data == "SpamSheriff " SPAMSHERIFF_VERSION "\r\n");
 
         TempDir tmp("headless_" + label);
         const auto data_dir = tmp.path / "data";
         const auto fix_dir = tmp.path / "fixtures";
         const auto arf_dir = tmp.path / "arf_out";
         const auto invalid_watch = runHeadlessProcess(
-            bin_path, {"--data-dir", data_dir.string(), "--watch-dir", fix_dir.string()}, {});
+            bin_path, {"--data-dir", core::pathToUtf8(data_dir), "--watch-dir", core::pathToUtf8(fix_dir)}, {});
         CHECK(invalid_watch.exit_code == 2);
-        CHECK(invalid_watch.stderr_text.find("--watch-dir requires --watch") != std::string::npos);
+        CHECK(invalid_watch.stderr_data.find("--watch-dir requires --watch") != std::string::npos);
         CHECK(!std::filesystem::exists(data_dir));
 
         // Pre-seed DirectIngress mailhost so trust-boundary walk resolves 198.51.100.42 as Class A.
@@ -699,19 +543,19 @@ void testHeadlessBothBinariesAnalyze() {
 
         const auto res = runHeadlessProcess(
             bin_path,
-            {"--data-dir", data_dir.string(),
-             "--analyze", fix_dir.string(),
+            {"--data-dir", core::pathToUtf8(data_dir),
+             "--analyze", core::pathToUtf8(fix_dir),
              "--dry-run",
              "--json",
-             "--arf-out", arf_dir.string()},
+             "--arf-out", core::pathToUtf8(arf_dir)},
             env);
 
         CHECK(res.exit_code == 0);
         if (res.exit_code != 0) {
-            std::cerr << "  [" << label << "] stderr: " << res.stderr_text << "\n";
+            std::cerr << "  [" << label << "] stderr: " << res.stderr_data << "\n";
         }
 
-        const auto parsed = JsonValue::parse(res.stdout_text);
+        const auto parsed = JsonValue::parse(res.stdout_data);
         CHECK(parsed.has_value());
         if (parsed.has_value()) {
             const auto* root = parsed->getIf<JsonValue::Object>();
@@ -764,9 +608,9 @@ void testHeadlessBothBinariesAnalyze() {
         CHECK(eml_files >= 1U);
         CHECK(saw_arf_marker);
         const auto blocked = runHeadlessProcess(
-            bin_path, {"--data-dir", data_dir.string(), "--arf-out", blocked_dir.string()}, env);
+            bin_path, {"--data-dir", core::pathToUtf8(data_dir), "--arf-out", core::pathToUtf8(blocked_dir)}, env);
         CHECK(blocked.exit_code == 1);
-        CHECK(blocked.stderr_text.find("ARF draft export failed") != std::string::npos);
+        CHECK(blocked.stderr_data.find("ARF draft export failed") != std::string::npos);
     }
 }
 
@@ -808,7 +652,7 @@ void testEndToEndDkimSafeArfCryptoVerification() {
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
     opts.dns_override = &mock_dns;
-    opts.whodis_engine_path = SPAMSHERIFF_MOCK_WHODIS;
+    opts.whodis_engine_path = core::utf8ToPath(SPAMSHERIFF_MOCK_WHODIS);
     opts.evaluation_time_override = now_ts;
 
     cli::EngineFacade engine(opts);
@@ -922,13 +766,13 @@ void testCalibrateMailhostsCli() {
 
     const auto res = runHeadlessProcess(
         SPAMSHERIFF_CLI_BIN,
-        {"--data-dir", data_dir.string(),
-         "--calibrate-mailhosts", good_dir.string(),
+        {"--data-dir", core::pathToUtf8(data_dir),
+         "--calibrate-mailhosts", core::pathToUtf8(good_dir),
          "--json"},
         {});
 
     CHECK(res.exit_code == 0);
-    const auto parsed = JsonValue::parse(res.stdout_text);
+    const auto parsed = JsonValue::parse(res.stdout_data);
     CHECK(parsed.has_value());
     if (parsed.has_value()) {
         const auto* root = parsed->getIf<JsonValue::Object>();
@@ -1059,37 +903,34 @@ void testConcurrentTwoProcessDispatchRace() {
     }
 
     const std::vector<std::string> send_args = {
-        "--data-dir", data_dir.string(),
+        "--data-dir", core::pathToUtf8(data_dir),
         "--send",
         "--smtp-profile", std::to_string(smtp_profile_id),
-        "--smtp-ca-file", ca_path.string(),
+        "--smtp-ca-file", core::pathToUtf8(ca_path),
         "--smtp-verify-host", "localhost",
         "--json",
     };
 
     // Launch TWO concurrent spamsheriff-cli --send processes simultaneously!
-    SpawnedChild p1 = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, send_args, {});
-    SpawnedChild p2 = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, send_args, {});
-    CHECK(p1.pid > 0);
-    CHECK(p2.pid > 0);
-
-    const auto r1 = waitHeadlessProcess(p1);
-    const auto r2 = waitHeadlessProcess(p2);
+    auto send = [&] { return runHeadlessProcess(SPAMSHERIFF_CLI_BIN, send_args, {}); };
+    auto p1 = std::async(std::launch::async, send);
+    auto p2 = std::async(std::launch::async, send);
+    const auto r1 = p1.get();
+    const auto r2 = p2.get();
 
     CHECK(r1.exit_code == 0);
     CHECK(r2.exit_code == 0);
-    if (r1.exit_code != 0) std::cerr << "  p1 stderr: " << r1.stderr_text << "\n";
-    if (r2.exit_code != 0) std::cerr << "  p2 stderr: " << r2.stderr_text << "\n";
-    CHECK(JsonValue::parse(r1.stdout_text).has_value());
-    CHECK(JsonValue::parse(r2.stdout_text).has_value());
+    if (r1.exit_code != 0) std::cerr << "  p1 stderr: " << r1.stderr_data << "\n";
+    if (r2.exit_code != 0) std::cerr << "  p2 stderr: " << r2.stderr_data << "\n";
+    CHECK(JsonValue::parse(r1.stdout_data).has_value());
+    CHECK(JsonValue::parse(r2.stdout_data).has_value());
 
     auto resume_args = send_args;
     resume_args[2] = "--resume";
-    auto retry = spawnHeadlessProcess(SPAMSHERIFF_CLI_BIN, resume_args, {});
-    const auto resumed = waitHeadlessProcess(retry);
+    const auto resumed = runHeadlessProcess(SPAMSHERIFF_CLI_BIN, resume_args, {});
     CHECK(resumed.exit_code == 0);
-    CHECK(resumed.stdout_text.find("quota_exceeded") != std::string::npos);
-    CHECK(resumed.stdout_text.find("retry_after_seconds") != std::string::npos);
+    CHECK(resumed.stdout_data.find("quota_exceeded") != std::string::npos);
+    CHECK(resumed.stdout_data.find("retry_after_seconds") != std::string::npos);
 
     // Exactly ONE SMTP delivery must have occurred across both racing processes!
     const auto delivered = smtp_server.receivedMessages();
@@ -1411,6 +1252,9 @@ void testDirectoryWatcherHardening() {
 
     net::NetReactor reactor;
     CHECK(reactor.start());
+#ifdef __linux__
+    const auto before = test::openDescriptorCount();
+#endif
 
     // Subtests 1-3: 250 ms stability debounce, symlink trap rejection, processed/ collision suffixing
     {
@@ -1473,14 +1317,23 @@ void testDirectoryWatcherHardening() {
 
         // 2. Drop a symlink trap (moved into watch_dir to trigger IN_MOVED_TO) -> rejected by O_NOFOLLOW!
         const auto tmp_link = tmp.path / "tmp_trap.eml";
-        std::filesystem::create_symlink(outside_file, tmp_link);
-        std::filesystem::rename(tmp_link, watch_dir / "trap.eml");
-        std::this_thread::sleep_for(400ms);
+        std::error_code link_error;
+        std::filesystem::create_symlink(outside_file, tmp_link, link_error);
+#ifdef _WIN32
+        if (link_error.value() == ERROR_PRIVILEGE_NOT_HELD ||
+            link_error == std::errc::permission_denied) {
+            std::cout << "[SKIP] Creating symlinks requires a Windows privilege\n";
+        } else
+#endif
         {
-            std::lock_guard<std::mutex> lock(mu);
-            CHECK(ingested.size() == 1U);
+            CHECK(!link_error);
+            if (!link_error) {
+                std::filesystem::rename(tmp_link, watch_dir / "trap.eml");
+                CHECK(waitFor([&] { return watcher.stats().rejected_symlink_count >= 1U; }, 3s));
+                std::lock_guard<std::mutex> lock(mu);
+                CHECK(ingested.size() == 1U);
+            }
         }
-        CHECK(watcher.stats().rejected_symlink_count >= 1U);
         CHECK(std::filesystem::exists(outside_file));
 
         // 3. Collision-safe naming in processed/ (never overwrites existing processed file!)
@@ -1500,6 +1353,7 @@ void testDirectoryWatcherHardening() {
         CHECK(readFileText(watch_dir / "processed" / "dup.eml") == "EXISTING-SENTINEL-0");
         CHECK(readFileText(watch_dir / "processed" / "dup-1.eml") == "NEW-PAYLOAD-1");
         CHECK(readFileText(watch_dir / "processed" / "dup-2.eml") == "NEW-PAYLOAD-2");
+        CHECK(watcher.stats().rejected_other_count == 0);
 
         watcher.stop();
     }
@@ -1538,6 +1392,141 @@ void testDirectoryWatcherHardening() {
         watcher.stop();
     }
 
+    // A retained file is ingested once per change. Stop must discard a pending
+    // debounce, including when the next session watches the same path.
+    {
+        TempDir tmp("watcher_restart");
+        cli::DirectoryWatcherOptions opts;
+        opts.watch_dir = tmp.path;
+        opts.move_to_processed = false;
+        opts.max_file_bytes = 5;
+        const std::string filename = "mail-\xe9\x9b\xaa.MBOX";
+        const auto path = tmp.path / core::utf8ToPath(filename);
+        const std::string binary("a\0b\r\n", 5);
+        writeFileText(path, binary);
+        writeFileText(tmp.path / "too-big.eml", "123456");
+        std::atomic<int> calls{0};
+        cli::DirectoryWatcher watcher(reactor, opts, [&](auto received, auto raw, auto original) {
+            CHECK(reactor.isReactorThread());
+            CHECK(received == path && original == filename);
+            CHECK(raw == binary || raw == "new");
+            if (calls.load() == 1) {
+                watcher.stop();
+            }
+            ++calls;
+        });
+        CHECK(watcher.start());
+        CHECK(waitFor([&] { return calls.load() == 1; }));
+        CHECK(watcher.stats().rejected_other_count >= 1U);
+        std::this_thread::sleep_for(400ms);
+        CHECK(calls.load() == 1);
+        writeFileText(path, "new");
+        CHECK(waitFor([&] { return watcher.stats().pending_count == 1; }));
+        watcher.stop();
+        CHECK(watcher.stats().pending_count == 0);
+        CHECK(watcher.start());
+        CHECK(waitFor([&] { return calls.load() == 2; }));
+        CHECK(!watcher.isRunning());
+        CHECK(std::filesystem::exists(path));
+    }
+
+    // An exception must release the worker for the next file. A stop from
+    // that next callback must still be visible to off-thread teardown.
+    for (const bool restart : {false, true}) {
+        TempDir tmp("watcher_retire");
+        cli::DirectoryWatcherOptions opts;
+        opts.watch_dir = tmp.path;
+        opts.debounce_ms = 10ms;
+        writeFileText(tmp.path / "one.eml", "one");
+        writeFileText(tmp.path / "two.eml", "two");
+        std::promise<void> retired, release, stopping;
+        std::atomic<int> calls{0};
+        std::unique_ptr<cli::DirectoryWatcher> watcher;
+        watcher = std::make_unique<cli::DirectoryWatcher>(reactor, opts, [&](auto, auto, auto) {
+            if (++calls == 1) {
+                throw std::runtime_error("test ingest failure");
+            }
+            watcher->stop();
+            if (restart) {
+                CHECK(watcher->start());
+            }
+            retired.set_value();
+            CHECK(release.get_future().wait_for(5s) == std::future_status::ready);
+        });
+        CHECK(watcher->start());
+        const auto ready = retired.get_future().wait_for(3s);
+        CHECK(ready == std::future_status::ready);
+        if (ready == std::future_status::ready) {
+            auto teardown = std::async(std::launch::async, [&] {
+                stopping.set_value();
+                if (restart) {
+                    watcher->stop();
+                } else {
+                    watcher.reset();
+                }
+            });
+            stopping.get_future().wait();
+            CHECK(teardown.wait_for(50ms) == std::future_status::timeout);
+            release.set_value();
+            teardown.get();
+        } else {
+            release.set_value();
+        }
+        CHECK(calls == 2);
+    }
+
+#ifdef __linux__
+    // Delay removal in the task queue. The still-registered fd must not be
+    // recycled when the worker exits, even if the watcher is already stopped.
+    {
+        TempDir tmp("watcher_fd");
+        cli::DirectoryWatcherOptions opts;
+        opts.watch_dir = tmp.path;
+        cli::DirectoryWatcher watcher(reactor, opts, {});
+        CHECK(waitFor([&] {
+            return reactor.watchCountForTest() == 0 && test::openDescriptorCount() == before;
+        }));
+        CHECK(watcher.start());
+        std::promise<void> entered, release;
+        reactor.post([&] {
+            entered.set_value();
+            CHECK(release.get_future().wait_for(5s) == std::future_status::ready);
+        });
+        entered.get_future().wait();
+        watcher.stop();
+        CHECK(reactor.watchCountForTest() == 1);
+        CHECK(test::openDescriptorCount() > before);
+        release.set_value();
+        CHECK(waitFor([&] {
+            return reactor.watchCountForTest() == 0 && test::openDescriptorCount() == before;
+        }));
+    }
+#elif defined(_WIN32)
+    // A reader that denies delete access should delay the move without
+    // counting a rejected file or requiring another write to trigger a retry.
+    {
+        TempDir tmp("watcher_sharing");
+        cli::DirectoryWatcherOptions opts;
+        opts.watch_dir = tmp.path;
+        opts.debounce_ms = 50ms;
+        const auto source = tmp.path / "busy.eml";
+        writeFileText(source, "busy");
+        const auto reader = ::CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(reader != INVALID_HANDLE_VALUE);
+        if (reader != INVALID_HANDLE_VALUE) {
+            cli::DirectoryWatcher watcher(reactor, opts, {});
+            CHECK(watcher.start());
+            CHECK(waitFor([&] { return std::filesystem::exists(tmp.path / "processed"); }));
+            CHECK(watcher.stats().ingested_count == 0);
+            ::CloseHandle(reader);
+            CHECK(waitFor([&] { return watcher.stats().ingested_count == 1; }));
+            CHECK(watcher.stats().rejected_other_count == 0);
+            CHECK(readFileText(tmp.path / "processed" / "busy.eml") == "busy");
+        }
+    }
+#endif
+    CHECK(waitFor([&] { return reactor.watchCountForTest() == 0 && reactor.timerCountForTest() == 0; }));
     reactor.stop();
 }
 
@@ -1600,7 +1589,7 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
     opts.dns_override = &mock_dns;
-    opts.whodis_engine_path = SPAMSHERIFF_MOCK_WHODIS;
+    opts.whodis_engine_path = core::utf8ToPath(SPAMSHERIFF_MOCK_WHODIS);
     opts.evaluation_time_override = now_ts;
 
     cli::EngineFacade engine(opts);
@@ -3530,14 +3519,9 @@ void testQueueActions() {
     opts.auto_start_whodis = false;
     opts.enable_whodis_cli_fallback = false;
     writeFileText(tmp.path / "abuse_routing.json", R"({"freemail_domains":["mail.example"]})");
-    const char* old_dir = std::getenv("SPAMSHERIFF_DATA_DIR");
-    const std::string saved = old_dir ? old_dir : "";
-    const bool had_dir = old_dir != nullptr;
     auto initialize = [&](cli::EngineFacade& engine) {
-        ::setenv("SPAMSHERIFF_DATA_DIR", tmp.path.c_str(), 1);
+        test::ScopedEnvVar data("SPAMSHERIFF_DATA_DIR", core::pathToUtf8(tmp.path));
         CHECK(engine.initialize());
-        if (had_dir) ::setenv("SPAMSHERIFF_DATA_DIR", saved.c_str(), 1);
-        else ::unsetenv("SPAMSHERIFF_DATA_DIR");
     };
     auto ingest = [](cli::EngineFacade& engine, const std::string& sender, const std::string& subject) {
         const std::string raw =
@@ -4026,6 +4010,8 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
 int main() {
     spamsheriff::core::initProcessRuntime();
 
+    testPortalLauncherAndUtc();
+    testDirectoryWatcherHardening();
     testQueueActions();
     testStateDirectories();
     testHeadlessBothBinariesAnalyze();
@@ -4033,7 +4019,6 @@ int main() {
     testCalibrateMailhostsCli();
     testConcurrentTwoProcessDispatchRace();
     testDispatchDigestMissingBlobMultiProfileAndRestart();
-    testDirectoryWatcherHardening();
     testZeroConfigEspSaasDedupAndDkimCanary();
     testHostingIpAndFcrdnsHeloAttribution();
     testCorpusAttributionConsolidationAndUxGaps();

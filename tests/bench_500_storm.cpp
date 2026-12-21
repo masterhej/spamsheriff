@@ -10,14 +10,12 @@
 #include "net/reactor.h"
 #include "net/whodis_client.h"
 #include "parser/mime_parser.h"
+#include "test_platform.h"
 
 #include <nuski/core/json.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <zlib.h>
-
-#include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -58,7 +56,7 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("spamsheriff_bench_storm_" + tag + "_" + std::to_string(::getpid()) + "_" +
+               ("spamsheriff_bench_storm_" + tag + "_" + std::to_string(test::currentPid()) + "_" +
                 std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -69,34 +67,6 @@ struct TempDir {
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
     }
-};
-
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const char* value) : name_(name) {
-        if (const char* prior = std::getenv(name)) {
-            had_old_ = true;
-            old_ = prior;
-        }
-        if (value != nullptr) {
-            ::setenv(name, value, 1);
-        } else {
-            ::unsetenv(name);
-        }
-    }
-
-    ~ScopedEnv() {
-        if (had_old_) {
-            ::setenv(name_.c_str(), old_.c_str(), 1);
-        } else {
-            ::unsetenv(name_.c_str());
-        }
-    }
-
-private:
-    std::string name_;
-    std::string old_;
-    bool had_old_ = false;
 };
 
 // Wraps a real net::WhodisClient talking JSON-RPC v5 over non-blocking pipes to
@@ -316,7 +286,7 @@ bool isEligibleTargetState(core::DecisionState st) noexcept {
 
 int main() {
     spamsheriff::core::initProcessRuntime();
-    ScopedEnv fast_mock_delay("MOCK_WHODIS_RUN_DELAY", "0.001");
+    test::ScopedEnvVar fast_mock_delay("MOCK_WHODIS_RUN_DELAY", "0.001");
 
     TempDir tmp("500");
     const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
@@ -450,7 +420,7 @@ int main() {
 
     CHECK(storm_messages.size() == 500U);
 
-    SnowshoeWhodisAdapter whodis_adapter(SPAMSHERIFF_MOCK_WHODIS);
+    SnowshoeWhodisAdapter whodis_adapter(core::utf8ToPath(SPAMSHERIFF_MOCK_WHODIS));
 
     cli::EngineOptions opts;
     opts.data_dir = tmp.path / "data";
@@ -568,10 +538,8 @@ int main() {
         static_cast<double>(std::max<uint64_t>(1U, metrics.whodis_targets_queried));
     CHECK(reduction_factor >= 5.0);
 
-    // Measure peak RSS via getrusage(RUSAGE_SELF) (ru_maxrss is in KiB on Linux).
-    struct rusage ru{};
-    CHECK(::getrusage(RUSAGE_SELF, &ru) == 0);
-    const double peak_rss_mib = static_cast<double>(ru.ru_maxrss) / 1024.0;
+    const double peak_rss_mib = test::peakMemoryMiB();
+    CHECK(peak_rss_mib > 0.0);
 
     std::cout << std::fixed << std::setprecision(3)
               << "bench_500_storm: wall=" << wall_seconds << "s"
