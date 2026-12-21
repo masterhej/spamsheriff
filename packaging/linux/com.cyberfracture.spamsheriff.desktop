@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SpamSheriff
+Comment=Trace spam and prepare abuse reports
+Exec=spamsheriff
+Icon=spamsheriff
+Terminal=false
+Categories=Network;Email;
+Keywords=Spam;Email;Abuse;Forensics;
+StartupWMClass=com.cyberfracture.spamsheriff

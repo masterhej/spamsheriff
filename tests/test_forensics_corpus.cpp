@@ -1,4 +1,4 @@
-#include "core/paths.h"
+#include "test_platform.h"
 #include "core/psl.h"
 #include "core/sanitize.h"
 #include "core/types.h"
@@ -69,7 +69,8 @@ struct EvpMdCtxDeleter {
 using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 
 std::filesystem::path corpusPath(std::string_view name) {
-    return std::filesystem::path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "corpus" / name;
+    using spamsheriff::test::stringToUtf8Path;
+    return stringToUtf8Path(SPAMSHERIFF_TEST_FIXTURES_DIR) / "corpus" / stringToUtf8Path(name);
 }
 
 std::string readWholeFile(const std::filesystem::path& p) {

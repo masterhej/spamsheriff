@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1219,6 +1220,7 @@ struct MimeWalkContext {
 std::string decodeCharsetToUtf8(
     std::span<const uint8_t> bytes,
     std::string_view charset) {
+    if (bytes.empty()) return {};
     const std::string cs = core::toLowerAscii(trimAscii(charset));
     if (cs.empty() || cs == "utf-8" || cs == "utf8" || cs == "us-ascii" || cs == "ascii") {
         return core::sanitizeUtf8(
@@ -1255,7 +1257,7 @@ std::string decodeCharsetToUtf8(
 
     // General POSIX iconv transcoding for CJK/legacy charsets (Big5, GBK/GB2312/GB18030,
     // Shift_JIS, EUC-KR, KOI8-R, Windows-125x, ISO-8859-2..15, etc.).
-    if (!bytes.empty()) {
+    if (cs.find('\0') == cs.npos) {
         std::string iconv_cs = cs;
         if (cs == "big5" || cs == "big-5" || cs == "csbig5" || cs == "cn-big5") {
             iconv_cs = "BIG5-HKSCS";
@@ -1274,11 +1276,17 @@ std::string decodeCharsetToUtf8(
         auto tryIconv = [&](const char* from_enc) -> std::optional<std::string> {
             iconv_t cd = ::iconv_open("UTF-8//IGNORE", from_enc);
             if (cd == reinterpret_cast<iconv_t>(-1)) {
-                return std::nullopt;
+                cd = ::iconv_open("UTF-8", from_enc);
+                if (cd == reinterpret_cast<iconv_t>(-1)) return std::nullopt;
             }
-            const std::size_t max_out = std::min<std::size_t>(bytes.size() * 4U + 64U, 4U * 1024U * 1024U);
-            std::string out(max_out, '\0');
-            char* in_ptr = const_cast<char*>(reinterpret_cast<const char*>(bytes.data()));
+            constexpr std::size_t cap = 4U * 1024U * 1024U;
+            std::string out(std::min(bytes.size(), (cap - 64U) / 4U) * 4U + 64U, '\0');
+            // POSIX iconv takes char**, some libiconv headers take const char**.
+            // Neither writes to the input bytes.
+            using Input = std::conditional_t<
+                std::is_invocable_v<decltype(&::iconv), iconv_t, const char**, std::size_t*,
+                                    char**, std::size_t*>, const char, char>;
+            auto* in_ptr = const_cast<Input*>(reinterpret_cast<const char*>(bytes.data()));
             std::size_t in_left = bytes.size();
             char* out_ptr = out.data();
             std::size_t out_left = out.size();
@@ -1288,7 +1296,8 @@ std::string decodeCharsetToUtf8(
                 if (rc != static_cast<std::size_t>(-1)) {
                     break;
                 }
-                if (errno == EILSEQ || errno == EINVAL) {
+                // Some //IGNORE implementations report EILSEQ after consuming all input.
+                if (in_left != 0U && (errno == EILSEQ || errno == EINVAL)) {
                     // Skip invalid byte sequence and emit replacement char so we never spin.
                     ++in_ptr;
                     --in_left;

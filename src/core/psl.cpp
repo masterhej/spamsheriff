@@ -1,5 +1,6 @@
 #include "core/psl.h"
 
+#include "core/paths.h"
 #include "core/sanitize.h"
 
 #include <idn2.h>
@@ -102,7 +103,7 @@ bool PslLookup::loadFromFile(const std::filesystem::path& path, std::string* err
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
         if (error != nullptr) {
-            *error = "failed to open PSL file: " + path.string();
+            *error = "failed to open PSL file: " + core::pathToUtf8(path);
         }
         return false;
     }

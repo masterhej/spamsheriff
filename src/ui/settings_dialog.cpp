@@ -1,5 +1,6 @@
 #include "ui/settings_dialog.h"
 
+#include "core/paths.h"
 #include "core/sanitize.h"
 #include "ui/triage_view.h"
 
@@ -1438,11 +1439,11 @@ void SettingsDialog::onAutoCalibrate() {
         return;
     }
     const std::string dir = trimAscii(cal_dir_ ? cal_dir_->text() : std::string{});
-    if (dir.empty()) {
+    if (dir.empty() || dir.find('\0') != dir.npos || !core::isValidUtf8(dir)) {
         if (mh_status_) mh_status_->accessibleName = "Enter a sample directory path first.";
         return;
     }
-    const auto res = engine_->calibrateMailhostsFromDir(std::filesystem::path(dir), true);
+    const auto res = engine_->calibrateMailhostsFromDir(core::utf8ToPath(dir), true);
     refreshMailhostsAndIdentitiesSummary();
     refreshAutomationStatus();
     autoSendEligibilityChanged.emit(engine_->canEnableAutoSend());
@@ -1585,16 +1586,21 @@ void SettingsDialog::onStartWatch() {
         return;
     }
     const std::string dir = trimAscii(watch_dir_ ? watch_dir_->text() : std::string{});
-    if (dir.empty()) {
+    if (dir.empty() || dir.find('\0') != dir.npos || !core::isValidUtf8(dir)) {
         if (watch_status_) watch_status_->accessibleName = "Watch Folder: Enter a directory path.";
         return;
     }
     std::string err;
-    const bool ok = engine_->startWatchFolder(std::filesystem::path(dir), &err);
+    const auto path = core::utf8ToPath(dir);
+    const bool ok = engine_->startWatchFolder(path, &err);
     if (watch_status_) {
-        watch_status_->accessibleName = ok
-            ? ("Watch Folder: Running on " + toSafeAsciiLine(dir, 64U))
-            : ("Watch Folder error: " + toSafeAsciiLine(err, 80U));
+        if (ok) {
+            auto label = core::stripCrLf(core::pathToUtf8(path));
+            label.resize(utf8ByteOffsetForIndex(label, 64U));
+            watch_status_->accessibleName = "Watch Folder: Running on " + label;
+        } else {
+            watch_status_->accessibleName = "Watch Folder error: " + toSafeAsciiLine(err, 80U);
+        }
     }
 }
 

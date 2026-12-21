@@ -10,7 +10,6 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
-#include <csignal>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -18,6 +17,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <csignal>
+#endif
 
 namespace spamsheriff::cli {
 
@@ -27,9 +32,53 @@ using nuski::core::JsonValue;
 
 std::atomic<bool> g_watch_stop_requested{false};
 
+#ifdef _WIN32
+BOOL WINAPI handleWatchStopSignal(DWORD event) noexcept {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
+        return FALSE;
+    }
+    g_watch_stop_requested.store(true, std::memory_order_release);
+    return TRUE;
+}
+#else
 void handleWatchStopSignal(int /*sig*/) noexcept {
     g_watch_stop_requested.store(true, std::memory_order_release);
 }
+#endif
+
+class WatchStopHandler {
+public:
+    WatchStopHandler() {
+        g_watch_stop_requested.store(false, std::memory_order_release);
+#ifdef _WIN32
+        installed = ::SetConsoleCtrlHandler(handleWatchStopSignal, TRUE) != FALSE;
+#else
+        prev_int_ = std::signal(SIGINT, handleWatchStopSignal);
+        prev_term_ = std::signal(SIGTERM, handleWatchStopSignal);
+        installed = prev_int_ != SIG_ERR && prev_term_ != SIG_ERR;
+#endif
+    }
+
+    ~WatchStopHandler() {
+#ifdef _WIN32
+        if (installed) (void)::SetConsoleCtrlHandler(handleWatchStopSignal, FALSE);
+#else
+        if (prev_int_ != SIG_ERR) (void)std::signal(SIGINT, prev_int_);
+        if (prev_term_ != SIG_ERR) (void)std::signal(SIGTERM, prev_term_);
+#endif
+    }
+
+    WatchStopHandler(const WatchStopHandler&) = delete;
+    WatchStopHandler& operator=(const WatchStopHandler&) = delete;
+
+    bool installed = false;
+
+private:
+#ifndef _WIN32
+    void (*prev_int_)(int) = SIG_ERR;
+    void (*prev_term_)(int) = SIG_ERR;
+#endif
+};
 
 std::optional<int64_t> parsePositiveInt64(std::string_view sv) noexcept {
     if (sv.empty()) {
@@ -79,7 +128,7 @@ void printCliUsage(std::ostream& out, std::string_view program_name) {
         << "  --version                     Show version information\n";
 }
 
-CliOptions parseCliArgs(int argc, const char* const* argv) {
+CliOptions parseCliArgs(const std::vector<std::string>& args) {
     CliOptions opts;
 
     nuski::CliParser parser;
@@ -102,11 +151,30 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
     parser.addOption("smtp-ca-file");
     parser.addOption("smtp-verify-host");
 
-    const nuski::CliResult parsed = parser.parse(argc, argv);
-    if (parsed.helpRequested()) {
-        if (argc > 0 && argv[0] && argv[0][0]) {
-            opts.program_name = std::filesystem::path(argv[0]).filename().string();
+    std::vector<std::string_view> options;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        if (arg.find('\0') != arg.npos || !core::isValidUtf8(arg)) {
+            opts.parse_error = "expected UTF-8 command-line arguments";
+            return opts;
         }
+        if (i == 0) {
+            auto name = core::utf8ToPath(arg).filename();
+            if (core::toLowerAscii(core::pathToUtf8(name.extension())) == ".exe") {
+                name.replace_extension();
+            }
+            if (!name.empty()) {
+                opts.program_name = core::pathToUtf8(name);
+            }
+#ifdef __APPLE__
+            if (opts.program_name == "SpamSheriff") opts.program_name = "spamsheriff";
+#endif
+        } else {
+            options.emplace_back(arg);
+        }
+    }
+    const nuski::CliResult parsed = parser.parse(options);
+    if (parsed.helpRequested()) {
         opts.help_requested = true;
         return opts;
     }
@@ -127,26 +195,26 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
     opts.watch = parsed.has("watch");
 
     if (const auto v = parsed.value("analyze"); v.has_value()) {
-        opts.analyze_path = std::filesystem::path(*v);
+        opts.analyze_path = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("calibrate-mailhosts"); v.has_value()) {
-        opts.calibrate_mailhosts_dir = std::filesystem::path(*v);
+        opts.calibrate_mailhosts_dir = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("arf-out"); v.has_value()) {
-        opts.arf_out_dir = std::filesystem::path(*v);
+        opts.arf_out_dir = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("data-dir"); v.has_value()) {
-        opts.data_dir = std::filesystem::path(*v);
+        opts.data_dir = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("watch-dir"); v.has_value()) {
         if (!opts.watch) {
             opts.parse_error = "--watch-dir requires --watch";
             return opts;
         }
-        opts.watch_dir = std::filesystem::path(*v);
+        opts.watch_dir = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("smtp-ca-file"); v.has_value()) {
-        opts.smtp_ca_file = std::filesystem::path(*v);
+        opts.smtp_ca_file = core::utf8ToPath(*v);
     }
     if (const auto v = parsed.value("smtp-verify-host"); v.has_value()) {
         opts.smtp_verify_host = std::string(*v);
@@ -186,7 +254,7 @@ CliOptions parseCliArgs(int argc, const char* const* argv) {
     }
 
     for (const auto& pos : parsed.positionals) {
-        opts.positional_paths.emplace_back(pos);
+        opts.positional_paths.push_back(core::utf8ToPath(pos));
     }
 
     return opts;
@@ -225,7 +293,7 @@ int runCli(
     if (opts.smtp_ca_file.has_value() || opts.smtp_verify_host.has_value()) {
         dispatch::TlsClientConfig tls_cfg;
         if (opts.smtp_ca_file.has_value()) {
-            tls_cfg.ca_file = opts.smtp_ca_file->string();
+            tls_cfg.ca_file = core::pathToUtf8(*opts.smtp_ca_file);
             tls_cfg.use_default_verify_paths = false;
         }
         if (opts.smtp_verify_host.has_value()) {
@@ -284,7 +352,7 @@ int runCli(
         for (const auto& p : paths) {
             std::error_code ec;
             if (!std::filesystem::exists(p, ec) || ec) {
-                stderr_stream << "Error: input path does not exist: " << p.string() << "\n";
+                stderr_stream << "Error: input path does not exist: " << core::pathToUtf8(p) << "\n";
                 exit_code = 1;
                 break;
             }
@@ -339,18 +407,17 @@ int runCli(
             ? *opts.watch_dir
             : ((opts.data_dir.has_value() ? *opts.data_dir : core::defaultDataDir()) / "watch");
         std::string werr;
-        if (!engine.startWatchFolder(wdir, &werr)) {
+        const WatchStopHandler handler;
+        if (!handler.installed) {
+            stderr_stream << "Error: cannot install watch stop handler\n";
+            exit_code = 1;
+        } else if (!engine.startWatchFolder(wdir, &werr)) {
             stderr_stream << "Error: failed to start watch folder: " << werr << "\n";
             exit_code = 1;
         } else {
-            g_watch_stop_requested.store(false, std::memory_order_release);
-            auto prev_int = std::signal(SIGINT, handleWatchStopSignal);
-            auto prev_term = std::signal(SIGTERM, handleWatchStopSignal);
             while (!g_watch_stop_requested.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            (void)std::signal(SIGINT, prev_int);
-            (void)std::signal(SIGTERM, prev_term);
             engine.stopWatchFolder();
             (void)engine.waitUntilIdle(std::chrono::seconds(30));
         }

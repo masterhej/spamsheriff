@@ -1,5 +1,6 @@
 #include "ui/app_shell.h"
 
+#include "core/paths.h"
 #include "core/sanitize.h"
 
 #include <nuski/a11y/platform_a11y.h>
@@ -17,6 +18,17 @@
 
 namespace spamsheriff::ui {
 namespace {
+
+std::vector<std::filesystem::path> inputPaths(const std::vector<std::string>& names) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(names.size());
+    for (const auto& name : names) {
+        if (!name.empty() && name.find('\0') == name.npos && core::isValidUtf8(name)) {
+            paths.push_back(core::utf8ToPath(name));
+        }
+    }
+    return paths;
+}
 
 void configureMonospaceFont(nuski::ui::UiContext& ctx) {
     auto candidates = nuski::gfx::discoverSystemFonts();
@@ -69,6 +81,21 @@ AppShell::AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui:
     registerActions();
     buildChrome();
     actions_.bindShortcuts(ctx_);
+#ifdef __APPLE__
+    // Keep Ctrl bindings for external keyboards and expose Command in menus.
+    const nuski::WeakRef<nuski::ui::ActionRegistry> registry(actions_);
+    for (const auto& action : actions_.all()) {
+        if (!(action.mods & nuski::window::ModCtrl)) continue;
+        const auto mods = static_cast<std::uint8_t>(
+            (action.mods & ~nuski::window::ModCtrl) | nuski::window::ModSuper);
+        ctx_.shortcut(action.key, mods, [registry, id = action.id] {
+            registry.invoke([id](auto& actions) { actions.trigger(id); });
+        });
+        if (action.shortcutHint.starts_with("Ctrl+")) {
+            actions_.find(action.id)->shortcutHint.replace(0, 4, "Cmd");
+        }
+    }
+#endif
     wireEngineObservers();
 
     refreshSmtpProfiles();
@@ -1027,7 +1054,10 @@ bool AppShell::undoLastAction() {
 
 void AppShell::showUndoBanner(std::string text) {
     if (!std::holds_alternative<UndoSuppressionState>(last_action_)) last_suppressed_contact_.clear();
-    undo_banner_label_->accessibleName = std::move(text) + "  (Ctrl+Z to undo)";
+    if (const auto* undo = actions_.find("triage.undo_suppress")) {
+        text += "  (" + undo->shortcutHint + " to undo)";
+    }
+    undo_banner_label_->accessibleName = std::move(text);
     undo_banner_->visible = true;
 }
 
@@ -1123,14 +1153,8 @@ void AppShell::openFilePicker() {
     opts.multiple = true;
     opts.filters = {{"Email files", {"eml", "mbox"}}};
     const auto picked = nuski::window::openFileDialog(ctx_.window, opts);
-    if (picked.empty()) {
-        return;
-    }
-    std::vector<std::filesystem::path> paths;
-    paths.reserve(picked.size());
-    for (const auto& p : picked) {
-        paths.emplace_back(p);
-    }
+    auto paths = inputPaths(picked);
+    if (paths.empty()) return;
     select_newest_on_next_snapshot_ = true;
     engine_.ingestFiles(std::move(paths), core::IngestSource::FilePicker);
 }
@@ -1363,16 +1387,7 @@ void AppShell::paint(nuski::ui::Painter& p, nuski::ui::UiContext& c) {
 }
 
 bool AppShell::onFileDrop(const nuski::window::FileDropEvent& e, nuski::ui::UiContext&) {
-    if (e.paths.empty()) {
-        return false;
-    }
-    std::vector<std::filesystem::path> paths;
-    paths.reserve(e.paths.size());
-    for (const auto& p : e.paths) {
-        if (!p.empty()) {
-            paths.emplace_back(p);
-        }
-    }
+    auto paths = inputPaths(e.paths);
     if (paths.empty()) {
         return false;
     }
@@ -1565,7 +1580,7 @@ int runGuiShell(const cli::CliOptions& opts) {
     nuski::EventLoop loop;
     nuski::window::WindowConfig cfg;
     cfg.title = "SpamSheriff";
-    cfg.appId = "spamsheriff";
+    cfg.appId = "com.cyberfracture.spamsheriff";
     cfg.width = 1280;
     cfg.height = 800;
     cfg.minWidth = 1024;
