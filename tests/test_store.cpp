@@ -1,35 +1,47 @@
 #include "core/interfaces.h"
 #include "core/paths.h"
+#include "core/platform_file.h"
 #include "core/psl.h"
 #include "core/sanitize.h"
 #include "core/types.h"
 #include "core/vault.h"
+#include "net/child_process.h"
 #include "store/blob_store.h"
 #include "store/db.h"
+#include "test_platform.h"
 
 #include <nuski/core/json.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <semaphore>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/stat.h>
-#include <sys/wait.h>
+#include <string_view>
 #include <system_error>
 #include <thread>
-#include <unistd.h>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <aclapi.h>
+#include <sddl.h>
+#include <shellapi.h>
+#else
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -50,9 +62,9 @@ struct TempDir {
     explicit TempDir(const std::string& tag) {
         static std::atomic<uint64_t> seq{0};
         const auto base = std::filesystem::temp_directory_path();
-        path = base / ("spamsheriff_test_" + tag + "_" +
-                       std::to_string(::getpid()) + "_" +
-                       std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+        path =
+            base / ("spamsheriff_test_" + tag + "_" + std::to_string(spamsheriff::test::currentPid()) +
+                    "_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
         std::filesystem::create_directories(path, ec);
@@ -71,12 +83,75 @@ std::string readWholeFile(const std::filesystem::path& p) {
     return oss.str();
 }
 
-unsigned int getPosixMode(const std::filesystem::path& p) {
-    struct stat st{};
-    if (::stat(p.c_str(), &st) != 0) {
-        return 0U;
+bool hasPrivatePermissions(const std::filesystem::path& path, unsigned int mode) {
+#ifdef _WIN32
+    if (mode == 0600U) {
+        return spamsheriff::core::verifySecureFilePermissions(path);
     }
-    return static_cast<unsigned int>(st.st_mode & 0777U);
+    if (!std::filesystem::is_directory(path)) {
+        return false;
+    }
+    // Check the directory's protected DACL and its single inheritable user ACE.
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    const bool got_user = ::GetTokenInformation(token, TokenUser, user, sizeof(user), &size) != 0;
+    ::CloseHandle(token);
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    auto name = path.native();
+    if (!got_user ||
+        ::GetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL flags{};
+    DWORD revision = 0;
+    void* raw = nullptr;
+    bool ok = acl && acl->AceCount == 1 &&
+              ::GetSecurityDescriptorControl(descriptor, &flags, &revision) &&
+              (flags & SE_DACL_PROTECTED) && ::GetAce(acl, 0, &raw);
+    if (ok) {
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        constexpr auto inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        ok = ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+             (ace->Header.AceFlags & inherit) == inherit &&
+             (ace->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS &&
+             ::EqualSid(&ace->SidStart, reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
+    }
+    ::LocalFree(descriptor);
+    return ok;
+#else
+    struct stat st{};
+    return ::lstat(path.c_str(), &st) == 0 && (st.st_mode & 07777U) == mode;
+#endif
+}
+
+bool makePermissive(const std::filesystem::path& path) {
+#ifdef _WIN32
+    // Keep full owner rights and add read access for Everyone.
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;OW)(A;;FR;;;WD)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL acl = nullptr;
+    auto name = path.native();
+    const bool ok =
+        ::GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) && present && acl &&
+        ::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+    ::LocalFree(descriptor);
+    return ok;
+#else
+    return ::chmod(path.c_str(), static_cast<mode_t>(0644)) == 0;
+#endif
 }
 
 void testPathsAndDataAssets() {
@@ -111,14 +186,11 @@ void testPathsAndDataAssets() {
     // Test SPAMSHERIFF_DATA_DIR override precedence
     TempDir override_dir("asset_override");
     {
-        std::ofstream ofs(override_dir.path / "custom_probe.txt");
+        std::ofstream ofs(override_dir.path / "custom_probe.txt", std::ios::binary);
         ofs << "override-ok\n";
     }
-    const char* prev_env = std::getenv("SPAMSHERIFF_DATA_DIR");
-    std::string saved_env = (prev_env != nullptr) ? std::string(prev_env) : std::string();
-    const bool had_env = (prev_env != nullptr);
-
-    ::setenv("SPAMSHERIFF_DATA_DIR", override_dir.path.c_str(), 1);
+    const spamsheriff::test::ScopedEnvVar data_override(
+        "SPAMSHERIFF_DATA_DIR", spamsheriff::test::utf8PathToString(override_dir.path));
     const auto found_override = spamsheriff::core::resolveAssetPath("custom_probe.txt");
     CHECK(found_override.has_value());
     if (found_override) {
@@ -130,24 +202,12 @@ void testPathsAndDataAssets() {
     std::filesystem::create_directories(override_dir.path / "dir_not_a_file", dir_ec);
     CHECK(!spamsheriff::core::resolveAssetPath("dir_not_a_file").has_value());
 
-    const char* prev_engine_env = std::getenv("SPAMSHERIFF_WHODIS_ENGINE");
-    std::string saved_engine_env = (prev_engine_env != nullptr) ? std::string(prev_engine_env) : std::string();
-    const bool had_engine_env = (prev_engine_env != nullptr);
-    ::setenv("SPAMSHERIFF_WHODIS_ENGINE", (override_dir.path / "dir_not_a_file").c_str(), 1);
+    const spamsheriff::test::ScopedEnvVar engine_override(
+        "SPAMSHERIFF_WHODIS_ENGINE",
+        spamsheriff::test::utf8PathToString(override_dir.path / "dir_not_a_file"));
     const auto engine_cand = spamsheriff::core::resolveWhodisEnginePath();
     if (engine_cand.has_value()) {
         CHECK(std::filesystem::is_regular_file(*engine_cand));
-    }
-    if (had_engine_env) {
-        ::setenv("SPAMSHERIFF_WHODIS_ENGINE", saved_engine_env.c_str(), 1);
-    } else {
-        ::unsetenv("SPAMSHERIFF_WHODIS_ENGINE");
-    }
-
-    if (had_env) {
-        ::setenv("SPAMSHERIFF_DATA_DIR", saved_env.c_str(), 1);
-    } else {
-        ::unsetenv("SPAMSHERIFF_DATA_DIR");
     }
 }
 
@@ -379,6 +439,160 @@ void testDomainCanonicalizationPslAndCanary() {
     CHECK(detectCanarySubdomain(split_hash_sub, identities).is_canary);
 }
 
+void testNativeFileLock() {
+    using spamsheriff::core::NativeFileLock;
+
+    TempDir dir("native_lock");
+    const auto path = dir.path / "lock";
+    const auto other = dir.path / "other.lock";
+    std::string error;
+    NativeFileLock second;
+    {
+        NativeFileLock first;
+        CHECK(!first.isLocked());
+        CHECK(!first.acquire(dir.path, false, &error));
+        CHECK(!first.verifyPathIdentity(path));
+        CHECK(first.acquire(path, false, &error));
+        CHECK(first.acquire(path, true, &error));
+        CHECK(!first.acquire(other, false, &error));
+        const auto id = first.lockedIdentity();
+        CHECK(id.valid && first.verifyPathIdentity(path));
+        CHECK(hasPrivatePermissions(path, 0600U));
+        CHECK(!second.acquire(path, false, &error));
+        CHECK(!second.isLocked());
+
+        NativeFileLock moved(std::move(first));
+        CHECK(moved.lockedIdentity() == id);
+        CHECK(second.acquire(other, true));
+        second = std::move(moved);
+        CHECK(second.lockedIdentity() == id);
+    }
+    // Destruction of both move sources must leave the transferred lock held.
+    CHECK(second.verifyPathIdentity(path));
+    NativeFileLock contender;
+    CHECK(contender.acquire(other, false));
+    contender.release();
+    CHECK(!contender.acquire(path, false));
+
+    std::error_code ec;
+    const auto stale = dir.path / "stale";
+    std::filesystem::rename(path, stale, ec);
+    CHECK(!ec);
+    CHECK(!second.verifyPathIdentity(path));
+    CHECK(second.verifyPathIdentity(stale));
+    CHECK(contender.acquire(path, false));
+    CHECK(contender.lockedIdentity() != second.lockedIdentity());
+    CHECK(!second.acquire(path, false));
+    second.release();
+    second.release();
+    CHECK(!second.lockedIdentity().valid);
+    contender.release();
+    CHECK(second.acquire(path, false));
+}
+
+void testSecureFiles() {
+    using namespace spamsheriff::core;
+
+    TempDir dir("secure_files");
+    CHECK(ensureSecureDir(dir.path));
+    const auto path = dir.path / u8"binary \u2603";
+    const std::array<uint8_t, 5> original{'a', 0, '\r', '\n', 0xff};
+    const std::array<uint8_t, 1> replacement{'b'};
+    const std::string expected("a\0\r\n\xff", 5);
+    std::string bytes;
+    std::string error;
+    CHECK(!readSecureFileBounded(path, 10, true, &bytes, &error));
+    CHECK(!error.empty());
+    CHECK(!writeFileAtomicallySecure(dir.path, original, true));
+    CHECK(writeFileAtomicallySecure(path, original, false));
+    CHECK(hasPrivatePermissions(path, 0600U));
+    CHECK(!writeFileAtomicallySecure(path, replacement, false));
+    CHECK(!readSecureFileBounded(path, 10, true, nullptr));
+    CHECK(readSecureFileBounded(path, original.size(), true, &bytes));
+    CHECK(bytes == expected);
+    CHECK(!readSecureFileBounded(path, original.size() - 1, true, &bytes));
+    CHECK(bytes.empty());
+    CHECK(!readSecureFileBounded(dir.path, 10, false, &bytes));
+
+    auto invalid_path = path;
+    invalid_path += std::filesystem::path::value_type{};
+    invalid_path += "trailing";
+    CHECK(!readSecureFileBounded(invalid_path, 10, true, &bytes));
+    CHECK(!writeFileAtomicallySecure(invalid_path, replacement, true));
+    CHECK(makePermissive(path));
+    CHECK(!readSecureFileBounded(path, 10, true, &bytes));
+    CHECK(bytes.empty());
+    CHECK(readSecureFileBounded(path, 10, false, &bytes) && bytes == expected);
+    CHECK(repairSecureFilePermissions(path, 0600U));
+    CHECK(verifySecureFilePermissions(path));
+
+    const auto fresh = dir.path / "new";
+    {
+        detail::ScopedPublicationSyncHook fail([](const std::filesystem::path&) { return false; });
+        CHECK(!writeFileAtomicallySecure(fresh, replacement, false, &error));
+        CHECK(!std::filesystem::exists(fresh));
+        CHECK(!writeFileAtomicallySecure(path, replacement, true, &error));
+        CHECK(readWholeFile(path) == expected);
+    }
+    CHECK(writeFileAtomicallySecure(path, replacement, true));
+    CHECK(readWholeFile(path) == "b");
+    CHECK(writeFileAtomicallySecure(path, {}, true));
+    CHECK(readSecureFileBounded(path, 0, true, &bytes) && bytes.empty());
+
+    // On sync failure, do not unlink a different file now occupying the path.
+    {
+        detail::ScopedPublicationSyncHook swap([](const std::filesystem::path& target) {
+            std::error_code ec;
+            std::filesystem::rename(target, target.parent_path() / "moved", ec);
+            if (!ec) {
+                std::ofstream(target, std::ios::binary) << "new owner";
+            }
+            return false;
+        });
+        CHECK(!writeFileAtomicallySecure(fresh, original, false));
+        CHECK(readWholeFile(fresh) == "new owner");
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+        CHECK(!pathToUtf8(entry.path().filename()).starts_with(".tmp."));
+    }
+
+    const auto link = dir.path / "dispatch.lock";
+    std::error_code ec;
+    std::filesystem::create_symlink(path, link, ec);
+#ifdef _WIN32
+    // Windows may require Developer Mode or the symlink privilege.
+    if (ec.value() == static_cast<int>(ERROR_PRIVILEGE_NOT_HELD)) {
+        return;
+    }
+#endif
+    CHECK(!ec);
+    if (!ec) {
+        NativeFileLock lock;
+        CHECK(!lock.acquire(link, false));
+        spamsheriff::store::DispatchLock dispatch(link);
+        CHECK(!dispatch.tryAcquire());
+        CHECK(!repairSecureFilePermissions(link, 0600U));
+        CHECK(!readSecureFileBounded(link, 10, false, &bytes));
+        CHECK(!writeFileAtomicallySecure(link, original, true));
+        CHECK(std::filesystem::is_symlink(link));
+        CHECK(readWholeFile(path).empty());
+
+        // Reject links before SQLite touches an existing database or sidecar.
+        spamsheriff::store::Store store;
+        for (const char* name : {"state.db", "state.db-wal", "state.db-shm"}) {
+            const auto db_link = dir.path / name;
+            std::filesystem::rename(link, db_link, ec);
+            CHECK(!ec);
+            CHECK(!store.open(dir.path, &error));
+            CHECK(!store.isOpen());
+            CHECK(readWholeFile(path).empty());
+            std::filesystem::rename(db_link, link, ec);
+            CHECK(!ec);
+        }
+        CHECK(store.open(dir.path, &error));
+    }
+}
+
 void testSecretVault() {
     using spamsheriff::core::SecretVault;
 
@@ -404,7 +618,7 @@ void testSecretVault() {
     CHECK(v_pass.unlockWithPassphraseFile(salt_path, "correct-horse-battery-staple", 16384, 8, 1, &err));
     CHECK(v_pass.isUnlocked());
     CHECK(v_pass.mode() == SecretVault::KeyMode::PassphraseScrypt);
-    CHECK(getPosixMode(salt_path) == 0600U);
+    CHECK(hasPrivatePermissions(salt_path, 0600U));
 
     const auto ct1 = v_pass.encrypt(42, "smtp_password", "s3cr3t-pass!", &err);
     const auto ct2 = v_pass.encrypt(42, "smtp_password", "s3cr3t-pass!", &err);
@@ -453,11 +667,11 @@ void testSecretVault() {
         CHECK(pt_empty.has_value() && pt_empty->empty());
     }
 
-    // 2. Keyfile mode (0600 enforced)
+    // 2. Keyfile mode (owner-only access enforced)
     SecretVault v_key;
     CHECK(v_key.unlockWithKeyfile(keyfile_path, true, &err));
     CHECK(v_key.mode() == SecretVault::KeyMode::Keyfile);
-    CHECK(getPosixMode(keyfile_path) == 0600U);
+    CHECK(hasPrivatePermissions(keyfile_path, 0600U));
 
     const auto ct_kf = v_key.encrypt(7, "imap_password", "imap-secret", &err);
     CHECK(ct_kf.has_value());
@@ -468,10 +682,13 @@ void testSecretVault() {
         CHECK(pt_kf.has_value() && pt_kf->view() == "imap-secret");
     }
 
-    // Overly permissive keyfile (0644) MUST be rejected
-    CHECK(::chmod(keyfile_path.c_str(), static_cast<mode_t>(0644)) == 0);
+    // Overly permissive keyfile MUST be rejected
+    CHECK(makePermissive(keyfile_path));
+    CHECK(!spamsheriff::core::verifySecureFilePermissions(keyfile_path));
     SecretVault v_key_badperm;
     CHECK(!v_key_badperm.unlockWithKeyfile(keyfile_path, false, &err));
+    CHECK(!v_key_badperm.unlockWithKeyfile(keyfile_path, true, &err));
+    CHECK(!v_key_badperm.isUnlocked());
 
     // 3. Session-ephemeral mode & lock()
     SecretVault v_eph;
@@ -509,7 +726,7 @@ void testSecretVault() {
         // Fail unlockWithPassphraseFile (bad permissions on salt) -> prior key must be cleared
         CHECK(v_clear.unlockEphemeral(&err));
         CHECK(v_clear.isUnlocked());
-        CHECK(!v_clear.unlockWithPassphraseFile(keyfile_path /* mode 0644 */, "pass", 16384, 8, 1, &err));
+        CHECK(!v_clear.unlockWithPassphraseFile(keyfile_path, "pass", 16384, 8, 1, &err));
         CHECK(!v_clear.isUnlocked());
         CHECK(v_clear.mode() == SecretVault::KeyMode::Locked);
     }
@@ -543,10 +760,10 @@ void testSecretVault() {
         for (int i = 0; i < kThreads; ++i) {
             CHECK(ok[i]);
         }
-        CHECK(getPosixMode(race_key_path) == 0600U);
+        CHECK(hasPrivatePermissions(race_key_path, 0600U));
         std::filesystem::path key_lock_path = race_key_path;
         key_lock_path += ".lock";
-        CHECK(getPosixMode(key_lock_path) == 0600U);
+        CHECK(hasPrivatePermissions(key_lock_path, 0600U));
         const std::string key_bytes_before = readWholeFile(race_key_path);
         CHECK(key_bytes_before.size() == SecretVault::kKeyBytes);
 
@@ -571,7 +788,7 @@ void testSecretVault() {
             std::ofstream ofs(bad_existing_key, std::ios::binary | std::ios::trunc);
             ofs << "do-not-clobber";
         }
-        CHECK(::chmod(bad_existing_key.c_str(), static_cast<mode_t>(0600)) == 0);
+        CHECK(spamsheriff::core::repairSecureFilePermissions(bad_existing_key, 0600U));
         SecretVault v_noclub;
         CHECK(!v_noclub.unlockWithKeyfile(bad_existing_key, true, &err));
         CHECK(readWholeFile(bad_existing_key) == "do-not-clobber");
@@ -605,10 +822,10 @@ void testSecretVault() {
         for (int i = 0; i < kSaltThreads; ++i) {
             CHECK(salt_ok[i]);
         }
-        CHECK(getPosixMode(race_salt_path) == 0600U);
+        CHECK(hasPrivatePermissions(race_salt_path, 0600U));
         std::filesystem::path salt_lock_path = race_salt_path;
         salt_lock_path += ".lock";
-        CHECK(getPosixMode(salt_lock_path) == 0600U);
+        CHECK(hasPrivatePermissions(salt_lock_path, 0600U));
         const std::string salt_bytes_before = readWholeFile(race_salt_path);
         CHECK(salt_bytes_before.size() == SecretVault::kSaltBytes);
 
@@ -626,10 +843,9 @@ void testSecretVault() {
         CHECK(readWholeFile(race_salt_path) == salt_bytes_before);
     }
 
-    // 6. Parent directory open()/fsync() failures in readOrCreateSecretFile() MUST propagate as errors
-    //    AND unlink the newly created target file while holding LOCK_EX so retries/readers never observe
-    //    an unsynced secret.
+    // 6. Publication failures must remove unsynced secrets under the lock.
     {
+#ifndef _WIN32
         auto fail_open_dir = [](const char*, int) -> int {
             errno = EACCES;
             return -1;
@@ -651,11 +867,16 @@ void testSecretVault() {
                 CHECK(!std::filesystem::exists(open_fail_key));
             }
         }
-
+#endif
         const auto fsync_fail_key = dir.path / "dir_fsync_fail.key";
         const auto fsync_fail_salt = dir.path / "dir_fsync_fail.salt";
         {
+#ifdef _WIN32
+            spamsheriff::core::detail::ScopedPublicationSyncHook hooks(
+                [](const std::filesystem::path&) { return false; });
+#else
             spamsheriff::core::detail::ScopedDirSyncHooks hooks(nullptr, fail_fsync_dir);
+#endif
             // Repeated retries while fsync fails MUST keep failing and leave no unsynced file on disk.
             for (int attempt = 0; attempt < 2; ++attempt) {
                 SecretVault v_key_fail;
@@ -680,13 +901,13 @@ void testSecretVault() {
         std::string ok_err;
         CHECK(v_after_hooks.unlockWithKeyfile(fsync_fail_key, true, &ok_err));
         CHECK(v_after_hooks.isUnlocked());
-        CHECK(getPosixMode(fsync_fail_key) == 0600U);
+        CHECK(hasPrivatePermissions(fsync_fail_key, 0600U));
 
         SecretVault v_salt_after_hooks;
         CHECK(v_salt_after_hooks.unlockWithPassphraseFile(
             fsync_fail_salt, "test-passphrase", 16384, 8, 1, &ok_err));
         CHECK(v_salt_after_hooks.isUnlocked());
-        CHECK(getPosixMode(fsync_fail_salt) == 0600U);
+        CHECK(hasPrivatePermissions(fsync_fail_salt, 0600U));
     }
 
     // Pause after rename, while the publisher can still roll the file back.
@@ -696,13 +917,12 @@ void testSecretVault() {
         static std::binary_semaphore resume{0};
         static std::atomic<bool> first_sync;
         first_sync = true;
-        spamsheriff::core::detail::ScopedDirSyncHooks hooks(nullptr, [](int) {
+        spamsheriff::core::detail::ScopedPublicationSyncHook hooks([](const std::filesystem::path&) {
             if (first_sync.exchange(false)) {
                 renamed.release();
                 resume.acquire();
             }
-            errno = EIO;
-            return -1;
+            return false;
         });
 
         const auto path = dir.path / (salt ? "pending.salt" : "pending.key");
@@ -735,7 +955,8 @@ void testSecretVault() {
         spamsheriff::core::SecureString s1("top-secret-heap-value");
         CHECK(s1.view() == "top-secret-heap-value");
         spamsheriff::core::SecureString s2(std::move(s1));
-        CHECK(s1.empty());
+        // SecureString guarantees an empty source after a move.
+        CHECK(s1.empty()); // NOLINT(bugprone-use-after-move)
         CHECK(s2.view() == "top-secret-heap-value");
         s2.clear();
         CHECK(s2.empty());
@@ -750,8 +971,8 @@ void testBlobStore() {
     BlobStore store(dir.path / "store_root", kSmallLru);
     std::string err;
     CHECK(store.init(&err));
-    CHECK(getPosixMode(dir.path / "store_root") == 0700U);
-    CHECK(getPosixMode(dir.path / "store_root" / "blobs") == 0700U);
+    CHECK(hasPrivatePermissions(dir.path / "store_root", 0700U));
+    CHECK(hasPrivatePermissions(dir.path / "store_root" / "blobs", 0700U));
 
     // Highly compressible raw email payload
     std::string raw_email = "From: spammer@evil.tld\r\nSubject: Buy now\r\n\r\n";
@@ -774,8 +995,8 @@ void testBlobStore() {
     const auto blob_file = store.blobPath(*key_opt);
     CHECK(blob_file.has_value());
     if (blob_file) {
-        CHECK(getPosixMode(blob_file->parent_path()) == 0700U);
-        CHECK(getPosixMode(*blob_file) == 0600U);
+        CHECK(hasPrivatePermissions(blob_file->parent_path(), 0700U));
+        CHECK(hasPrivatePermissions(*blob_file, 0600U));
         // Verify zlib compression actually shrunk the file on disk
         CHECK(std::filesystem::file_size(*blob_file) < raw_email.size() / 4U);
     }
@@ -797,23 +1018,43 @@ void testBlobStore() {
             std::ofstream corrupt_ofs(*blob_file, std::ios::binary | std::ios::trunc);
             corrupt_ofs << "TRUNCATED_CORRUPT";
         }
-        CHECK(::chmod(blob_file->c_str(), static_cast<mode_t>(0644)) == 0);
+        CHECK(makePermissive(*blob_file));
         store.clearCache();
         CHECK(!store.get(*key_opt, &err).has_value());
 
         const auto repaired_key = store.put(raw_email, &err);
         CHECK(repaired_key.has_value() && *repaired_key == *key_opt);
-        CHECK(getPosixMode(*blob_file) == 0600U);
+        CHECK(hasPrivatePermissions(*blob_file, 0600U));
 
         store.clearCache();
         const auto after_repair = store.get(*key_opt, &err);
         CHECK(after_repair.has_value() && *after_repair == raw_email);
 
         // Permission hardening on an otherwise valid existing blob
-        CHECK(::chmod(blob_file->c_str(), static_cast<mode_t>(0644)) == 0);
+        CHECK(makePermissive(*blob_file));
         const auto hardened_key = store.put(raw_email, &err);
         CHECK(hardened_key.has_value() && *hardened_key == *key_opt);
-        CHECK(getPosixMode(*blob_file) == 0600U);
+        CHECK(hasPrivatePermissions(*blob_file, 0600U));
+    }
+
+    // A corrupt length must be rejected before allocation or narrowing to zlib.
+    if (blob_file) {
+        std::array<uint8_t, 12> oversized{'S', 'K', 'Z', '1', 0, 0, 0, 0, 1, 0, 0, 0};
+        CHECK(spamsheriff::core::writeFileAtomicallySecure(*blob_file, oversized, true));
+        store.clearCache();
+        CHECK(!store.get(*key_opt, &err));
+        BlobStore large_limit(dir.path / "store_root", 0, std::numeric_limits<std::size_t>::max());
+#ifdef _WIN32
+        CHECK(!large_limit.get(*key_opt, &err));
+#endif
+        {
+            spamsheriff::core::detail::ScopedPublicationSyncHook fail(
+                [](const std::filesystem::path&) { return false; });
+            CHECK(!store.put(raw_email, &err));
+            CHECK(!store.get(*key_opt, &err));
+        }
+        CHECK(large_limit.put(raw_email, &err) == key_opt);
+        CHECK(large_limit.get(*key_opt, &err) == raw_email);
     }
 
     // Bounded LRU eviction test: insert 10 distinct 64 KiB blobs into 256 KiB LRU
@@ -857,14 +1098,17 @@ void testWhitelistSchemaUpgrade() {
 
     // Recreate the previous schema while retaining a real message.
     sqlite3* db = nullptr;
-    const int rc = sqlite3_open_v2((dir.path / "state.db").c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
+    const int rc =
+        sqlite3_open_v2(pathToUtf8(dir.path / "state.db").c_str(), &db, SQLITE_OPEN_READWRITE, nullptr);
     CHECK(rc == SQLITE_OK);
     if (rc == SQLITE_OK) {
         CHECK(sqlite3_exec(db, "DROP TABLE whitelists", nullptr, nullptr, nullptr) == SQLITE_OK);
     }
     CHECK(sqlite3_close(db) == SQLITE_OK);
 
+    CHECK(makePermissive(dir.path / "state.db"));
     CHECK(store.open(dir.path));
+    CHECK(hasPrivatePermissions(dir.path / "state.db", 0600U));
     const auto existing = store.getMessageById(id.value_or(0));
     CHECK(existing && existing->sha256 == msg.sha256);
     CHECK(store.addWhitelist("trusted.example", "domain", "upgraded", 123));
@@ -907,9 +1151,12 @@ void testSplitSqliteStoreAndDispatchLock() {
     CHECK(store.isOpen());
 
     // Verify permissions on data dir and both split SQLite DB files
-    CHECK(getPosixMode(dir.path / "data") == 0700U);
-    CHECK(getPosixMode(dir.path / "data" / "cache.db") == 0600U);
-    CHECK(getPosixMode(dir.path / "data" / "state.db") == 0600U);
+    CHECK(hasPrivatePermissions(dir.path / "data", 0700U));
+    for (const char* name : {"cache.db", "state.db"}) {
+        for (const char* suffix : {"", "-wal", "-shm"}) {
+            CHECK(hasPrivatePermissions(dir.path / "data" / (std::string(name) + suffix), 0600U));
+        }
+    }
 
     // Verify permanent PRAGMA configuration (cache.db WAL+NORMAL, state.db WAL+FULL+FK)
     const auto cache_jm = store.queryCachePragma("journal_mode");
@@ -1222,7 +1469,7 @@ void testSplitSqliteStoreAndDispatchLock() {
         CHECK(!err.empty());
         wrong_name_lock.release();
 
-        // Renamed/unlinked stale DispatchLock descriptors MUST be rejected via fstat/lstat (st_dev, st_ino)
+        // A renamed or replaced dispatch lock must fail native file identity validation.
         {
             DispatchLock stale_lock(store.dispatchLockPath());
             CHECK(stale_lock.tryAcquire(&err));
@@ -1233,6 +1480,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             CHECK(!ren_ec);
 
             // Missing path at lock.path() -> rejected
+            CHECK(!stale_lock.tryAcquire(&err));
             CHECK(!store.claimNextOutbox(*smtp_id, stale_lock, &err).has_value());
             CHECK(!err.empty());
             CHECK(!store.recoverOrphanedSending(stale_lock, &err).has_value());
@@ -1242,6 +1490,7 @@ void testSplitSqliteStoreAndDispatchLock() {
             // while fresh_lock passes validation.
             DispatchLock fresh_lock(store.dispatchLockPath());
             CHECK(fresh_lock.tryAcquire(&err));
+            CHECK(!stale_lock.acquire(&err));
             CHECK(!store.claimNextOutbox(*smtp_id, stale_lock, &err).has_value());
             CHECK(!err.empty());
             CHECK(!store.recoverOrphanedSending(stale_lock, &err).has_value());
@@ -1944,19 +2193,77 @@ void testSplitSqliteStoreAndDispatchLock() {
     }
 }
 
-void testMultiProcessDispatchLockAndClaim() {
+std::filesystem::path argumentPath(int index, char** argv) {
+#ifdef _WIN32
+    // main's narrow arguments use the active code page, even for a UTF-16 launch.
+    (void)argv;
+    int count = 0;
+    auto** args = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+    if (!args) {
+        return {};
+    }
+    std::filesystem::path path;
+    if (index < count) {
+        path = args[index];
+    }
+    ::LocalFree(args);
+    return path;
+#else
+    return spamsheriff::test::stringToUtf8Path(argv[index]);
+#endif
+}
+
+int runLockWorker(const std::filesystem::path& data_dir, std::string_view target_claims) {
+    using namespace spamsheriff::store;
+    int limit = 0;
+    const auto* end = target_claims.data() + target_claims.size();
+    const auto parsed = std::from_chars(target_claims.data(), end, limit);
+    if (data_dir.empty() || parsed.ec != std::errc{} || parsed.ptr != end || limit <= 0) {
+        return 2;
+    }
+
+    std::string error;
+    DispatchLock lock(data_dir / "dispatch.lock");
+    if (!lock.tryAcquire(&error)) {
+        std::cerr << error;
+        return 10;
+    }
+    std::cout << 'R' << std::flush;
+    if (std::cin.get() != 'G') {
+        return 11;
+    }
+
+    Store store;
+    if (!store.open(data_dir, &error)) {
+        std::cerr << error;
+        return 12;
+    }
+    const auto profiles = store.listProfiles(spamsheriff::core::ProfileKind::Smtp);
+    if (profiles.size() != 1) {
+        return 13;
+    }
+    for (int i = 0; i < limit; ++i) {
+        if (!store.claimNextOutbox(profiles.front().id, lock, &error) || !error.empty()) {
+            std::cerr << error;
+            return 14;
+        }
+    }
+    return 0;
+}
+
+void testMultiProcessDispatchLockAndClaim(const std::filesystem::path& executable) {
     using namespace spamsheriff::core;
     using namespace spamsheriff::store;
 
     TempDir dir("multiproc");
-    const auto data_dir = dir.path / "data";
+    const auto data_dir = dir.path / u8"data \u2603";
     std::string err;
 
     int64_t smtp_id = 0;
     constexpr int kTotalRows = 12;
     constexpr int kChildClaimLimit = 5;
 
-    // Seed DB and close Store completely BEFORE fork() so no background threads exist during fork.
+    // Seed the database before launching the competing process.
     {
         Store seed;
         CHECK(seed.open(data_dir, &err));
@@ -1997,82 +2304,55 @@ void testMultiProcessDispatchLockAndClaim() {
         seed.close();
     }
 
-    int c2p[2]{-1, -1};
-    int p2c[2]{-1, -1};
-    CHECK(::pipe(c2p) == 0);
-    CHECK(::pipe(p2c) == 0);
+    using namespace std::chrono_literals;
+    spamsheriff::net::ChildProcessOptions options;
+    options.executable = executable;
+    options.args = {"--lock-worker", pathToUtf8(data_dir), std::to_string(kChildClaimLimit)};
 
-    const pid_t child = ::fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        ::close(c2p[0]);
-        ::close(p2c[1]);
-
-        int rc = 0;
-        std::string cerr;
-        DispatchLock child_lock(data_dir / "dispatch.lock");
-        if (!child_lock.tryAcquire(&cerr)) {
-            ::_exit(10);
-        }
-        const char ready = 'R';
-        if (::write(c2p[1], &ready, 1) != 1) {
-            ::_exit(11);
-        }
-
-        char go = 0;
-        if (::read(p2c[0], &go, 1) != 1) {
-            ::_exit(12);
-        }
-
-        Store child_store;
-        if (!child_store.open(data_dir, &cerr)) {
-            ::_exit(13);
-        }
-        int claimed = 0;
-        for (int i = 0; i < kChildClaimLimit; ++i) {
-            std::string werr;
-            auto rec = child_store.claimNextOutbox(smtp_id, child_lock, &werr);
-            if (!werr.empty() || !rec.has_value()) {
-                rc = 14;
-                break;
+    DispatchLock parent_lock(data_dir / "dispatch.lock");
+    std::promise<bool> ready;
+    std::promise<int> exited;
+    bool signaled = false; // Output and exit callbacks are serialized.
+    spamsheriff::net::ChildProcess child;
+    const bool launched = child.start(
+        options,
+        [&](std::string_view chunk) {
+            if (!signaled) {
+                signaled = true;
+                ready.set_value(chunk == "R");
             }
-            ++claimed;
-        }
-        child_lock.release();
-        child_store.close();
-
-        const uint8_t count_byte = static_cast<uint8_t>(claimed);
-        if (::write(c2p[1], &count_byte, 1) != 1) {
-            rc = 15;
-        }
-        ::close(c2p[1]);
-        ::close(p2c[0]);
-        ::_exit(rc);
+        },
+        [](std::string_view chunk) { std::cerr << chunk; },
+        [&](int code) {
+            if (!signaled) {
+                ready.set_value(false);
+            }
+            exited.set_value(code);
+        },
+        &err);
+    CHECK(launched);
+    if (!launched) {
+        std::cerr << err << '\n';
+        return;
     }
 
-    ::close(c2p[1]);
-    ::close(p2c[0]);
-
-    char ready = 0;
-    CHECK(::read(c2p[0], &ready, 1) == 1 && ready == 'R');
-
-    // While child process holds dispatch.lock, parent's non-blocking tryAcquire MUST fail
-    DispatchLock parent_lock(data_dir / "dispatch.lock");
+    auto locked = ready.get_future();
+    const bool holding = locked.wait_for(10s) == std::future_status::ready && locked.get();
+    CHECK(holding);
+    if (!holding) {
+        return;
+    }
     CHECK(!parent_lock.tryAcquire(&err));
-
-    // Tell child to claim its batch and release lock
-    const char go = 'G';
-    CHECK(::write(p2c[1], &go, 1) == 1);
-
-    uint8_t child_claimed = 0;
-    CHECK(::read(c2p[0], &child_claimed, 1) == 1);
-    ::close(c2p[0]);
-    ::close(p2c[1]);
-
-    int status = 0;
-    CHECK(::waitpid(child, &status, 0) == child);
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(child_claimed == static_cast<uint8_t>(kChildClaimLimit));
+    CHECK(!err.empty());
+    CHECK(child.writeStdin("G\n"));
+    child.closeStdin();
+    auto status = exited.get_future();
+    const bool completed = status.wait_for(15s) == std::future_status::ready;
+    CHECK(completed);
+    if (!completed) {
+        return;
+    }
+    CHECK(status.get() == 0);
 
     // Parent can now acquire dispatch.lock and claim the remaining rows with zero SQLite errors
     CHECK(parent_lock.tryAcquire(&err));
@@ -2096,16 +2376,25 @@ void testMultiProcessDispatchLockAndClaim() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    spamsheriff::core::initProcessRuntime();
+    if (argc > 1 && std::string_view(argv[1]) == "--lock-worker") {
+        return argc == 4 ? runLockWorker(argumentPath(2, argv), argv[3]) : 2;
+    }
+    if (argc == 0) {
+        return 2;
+    }
     testPathsAndDataAssets();
     testSanitizeUtf8AndJson();
     testDomainCanonicalizationPslAndCanary();
+    testNativeFileLock();
+    testSecureFiles();
     testSecretVault();
     testBlobStore();
     testWhitelistSchemaUpgrade();
     testDeleteDigestMember();
     testSplitSqliteStoreAndDispatchLock();
-    testMultiProcessDispatchLockAndClaim();
+    testMultiProcessDispatchLockAndClaim(std::filesystem::absolute(argumentPath(0, argv)));
 
     if (g_failures > 0) {
         std::cerr << "test_store FAILED with " << g_failures << " error(s).\n";

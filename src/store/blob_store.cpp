@@ -1,18 +1,16 @@
 #include "store/blob_store.h"
 
 #include "core/paths.h"
+#include "core/platform_file.h"
 #include "core/sanitize.h"
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <array>
-#include <atomic>
-#include <cerrno>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <system_error>
-#include <unistd.h>
+#include <limits>
+#include <utility>
 #include <vector>
 
 namespace spamsheriff::store {
@@ -21,7 +19,22 @@ namespace {
 
 constexpr std::array<uint8_t, 4> kMagic = {'S', 'K', 'Z', '1'};
 constexpr std::size_t kHeaderBytes = 12U; // 4B magic + 8B little-endian raw length
-std::atomic<uint64_t> g_blob_tmp_seq{0};
+constexpr std::size_t kMaxPayload = std::min<std::size_t>(
+    std::numeric_limits<uLong>::max(),
+    std::numeric_limits<std::size_t>::max() - kHeaderBytes);
+
+// On Windows x64 zlib lengths are 32-bit. compressBound itself can also
+// wrap when the input is close to the maximum representable uLong.
+std::optional<std::size_t> compressedBound(std::size_t size) {
+    if (!std::in_range<uLong>(size)) {
+        return std::nullopt;
+    }
+    const auto bound = compressBound(static_cast<uLong>(size));
+    if (bound < size || bound > kMaxPayload) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(bound);
+}
 
 void encodeU64Le(uint64_t v, uint8_t* out) noexcept {
     for (int i = 0; i < 8; ++i) {
@@ -37,62 +50,21 @@ uint64_t decodeU64Le(const uint8_t* in) noexcept {
     return v;
 }
 
-bool writeAllFd(int fd, const uint8_t* data, std::size_t len) noexcept {
-    std::size_t written = 0;
-    while (written < len) {
-        const ssize_t n = ::write(fd, data + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        written += static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-bool readAllFd(int fd, std::size_t max_bytes, std::vector<uint8_t>& out) {
-    out.clear();
-    std::array<uint8_t, 16384> chunk{};
-    for (;;) {
-        const ssize_t n = ::read(fd, chunk.data(), chunk.size());
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return true;
-        }
-        if (out.size() + static_cast<std::size_t>(n) > max_bytes) {
-            return false;
-        }
-        out.insert(out.end(), chunk.begin(), chunk.begin() + n);
-    }
-}
-
-bool readAndVerifyBlobFd(
-    int fd,
+bool readAndVerifyBlob(
+    const std::filesystem::path& path,
     std::string_view expected_sha256,
     std::size_t max_blob_bytes,
-    std::string* out_raw,
+    std::string& out_raw,
     std::string* error) {
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        if (error != nullptr) {
-            *error = "blob is not a regular file";
-        }
+    const auto bound = compressedBound(max_blob_bytes).value_or(kMaxPayload);
+    const auto max_disk_bytes = kHeaderBytes + std::min(bound, kMaxPayload - 64U) + 64U;
+    std::string framed;
+    if (!core::readSecureFileBounded(path, max_disk_bytes, true, &framed, error)) {
         return false;
     }
-
-    std::vector<uint8_t> framed;
-    const std::size_t max_disk_bytes =
-        kHeaderBytes + static_cast<std::size_t>(compressBound(static_cast<uLong>(max_blob_bytes))) + 64U;
-    if (!readAllFd(fd, max_disk_bytes, framed) || framed.size() < kHeaderBytes) {
+    if (framed.size() < kHeaderBytes) {
         if (error != nullptr) {
-            *error = "failed reading blob or blob truncated";
+            *error = "blob truncated";
         }
         return false;
     }
@@ -104,8 +76,10 @@ bool readAndVerifyBlobFd(
         return false;
     }
 
-    const uint64_t expected_size = decodeU64Le(framed.data() + 4U);
-    if (expected_size > max_blob_bytes) {
+    const auto* data = reinterpret_cast<const uint8_t*>(framed.data());
+    const uint64_t expected_size = decodeU64Le(data + 4U);
+    if (expected_size > max_blob_bytes || !std::in_range<uLongf>(expected_size) ||
+        expected_size > out_raw.max_size()) {
         if (error != nullptr) {
             *error = "blob uncompressed size exceeds limit";
         }
@@ -118,10 +92,7 @@ bool readAndVerifyBlobFd(
     Bytef* dest_ptr = raw.empty() ? &empty_dummy : reinterpret_cast<Bytef*>(raw.data());
 
     const int zrc = uncompress(
-        dest_ptr,
-        &dest_len,
-        framed.data() + kHeaderBytes,
-        static_cast<uLong>(framed.size() - kHeaderBytes));
+        dest_ptr, &dest_len, data + kHeaderBytes, static_cast<uLong>(framed.size() - kHeaderBytes));
     if (zrc != Z_OK || static_cast<uint64_t>(dest_len) != expected_size) {
         if (error != nullptr) {
             *error = "zlib uncompress failed or length mismatch";
@@ -136,9 +107,7 @@ bool readAndVerifyBlobFd(
         return false;
     }
 
-    if (out_raw != nullptr) {
-        *out_raw = std::move(raw);
-    }
+    out_raw = std::move(raw);
     return true;
 }
 
@@ -169,13 +138,13 @@ bool BlobStore::isValidSha256Hex(std::string_view key) noexcept {
 bool BlobStore::init(std::string* error) {
     if (!core::ensureSecureDir(root_dir_, 0700U)) {
         if (error != nullptr) {
-            *error = "failed to create/secure blob root dir: " + root_dir_.string();
+            *error = "failed to create/secure blob root dir: " + core::pathToUtf8(root_dir_);
         }
         return false;
     }
     if (!core::ensureSecureDir(blobs_dir_, 0700U)) {
         if (error != nullptr) {
-            *error = "failed to create/secure blobs dir: " + blobs_dir_.string();
+            *error = "failed to create/secure blobs dir: " + core::pathToUtf8(blobs_dir_);
         }
         return false;
     }
@@ -195,8 +164,7 @@ bool BlobStore::exists(std::string_view sha256_hex) const {
     if (!path.has_value()) {
         return false;
     }
-    std::error_code ec;
-    return std::filesystem::is_regular_file(*path, ec) && !ec;
+    return core::verifySecureFilePermissions(*path);
 }
 
 void BlobStore::cachePutLocked(const std::string& key, const std::string& value) {
@@ -225,7 +193,8 @@ void BlobStore::cachePutLocked(const std::string& key, const std::string& value)
 }
 
 std::optional<std::string> BlobStore::put(std::string_view raw_bytes, std::string* error) {
-    if (raw_bytes.size() > max_blob_bytes_) {
+    const auto bound = compressedBound(raw_bytes.size());
+    if (raw_bytes.size() > max_blob_bytes_ || !bound) {
         if (error != nullptr) {
             *error = "blob exceeds maximum allowed size";
         }
@@ -245,34 +214,25 @@ std::optional<std::string> BlobStore::put(std::string_view raw_bytes, std::strin
 
     if (!core::ensureSecureDir(shard_dir, 0700U)) {
         if (error != nullptr) {
-            *error = "failed to secure blob shard directory: " + shard_dir.string();
+            *error = "failed to secure blob shard directory: " + core::pathToUtf8(shard_dir);
         }
         return std::nullopt;
     }
 
-    bool needs_write = true;
-    {
-        const int existing_fd = ::open(final_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (existing_fd >= 0) {
-            struct stat st{};
-            std::string existing_raw;
-            if (::fstat(existing_fd, &st) == 0 &&
-                S_ISREG(st.st_mode) &&
-                readAndVerifyBlobFd(existing_fd, sha256, max_blob_bytes_, &existing_raw, nullptr) &&
-                existing_raw == raw_bytes) {
-                if ((st.st_mode & 0777U) == 0600U ||
-                    ::fchmod(existing_fd, static_cast<mode_t>(0600)) == 0) {
-                    needs_write = false;
-                }
-            }
-            ::close(existing_fd);
-        }
+    // Serialize verification and replacement, including a failed sync's
+    // rollback, without leaving a lock file per message.
+    core::NativeFileLock writer;
+    const auto lock_path = shard_dir / ".write.lock";
+    if (!writer.acquire(lock_path, true, error)) {
+        return std::nullopt;
     }
-
-    if (needs_write) {
+    // An existing match cannot expand beyond the input we are storing.
+    std::string existing_raw;
+    if (!readAndVerifyBlob(final_path, sha256, raw_bytes.size(), existing_raw, nullptr) ||
+        existing_raw != raw_bytes) {
         const uLong src_len = static_cast<uLong>(raw_bytes.size());
-        uLongf dest_len = compressBound(src_len);
-        std::vector<uint8_t> framed(kHeaderBytes + static_cast<std::size_t>(dest_len));
+        uLongf dest_len = static_cast<uLongf>(*bound);
+        std::vector<uint8_t> framed(kHeaderBytes + *bound);
         std::memcpy(framed.data(), kMagic.data(), kMagic.size());
         encodeU64Le(static_cast<uint64_t>(raw_bytes.size()), framed.data() + 4U);
 
@@ -295,47 +255,9 @@ std::optional<std::string> BlobStore::put(std::string_view raw_bytes, std::strin
         }
         framed.resize(kHeaderBytes + static_cast<std::size_t>(dest_len));
 
-        const uint64_t seq = g_blob_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        const std::filesystem::path tmp_path =
-            shard_dir / (".tmp." + sha256 + "." + std::to_string(::getpid()) + "." + std::to_string(seq));
-
-        const int fd = ::open(
-            tmp_path.c_str(),
-            O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
-            static_cast<mode_t>(0600));
-        if (fd < 0) {
-            if (error != nullptr) {
-                *error = "failed to create temp blob file: " + std::string(std::strerror(errno));
-            }
+        if (!writer.verifyPathIdentity(lock_path, error) ||
+            !core::writeFileAtomicallySecure(final_path, framed, true, error)) {
             return std::nullopt;
-        }
-
-        bool ok = (::fchmod(fd, static_cast<mode_t>(0600)) == 0) &&
-                  writeAllFd(fd, framed.data(), framed.size()) &&
-                  (::fsync(fd) == 0);
-        const int close_rc = ::close(fd);
-        ok = ok && (close_rc == 0);
-
-        if (!ok) {
-            ::unlink(tmp_path.c_str());
-            if (error != nullptr) {
-                *error = "failed writing/fsyncing temp blob file";
-            }
-            return std::nullopt;
-        }
-
-        if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-            ::unlink(tmp_path.c_str());
-            if (error != nullptr) {
-                *error = "failed atomically renaming blob file";
-            }
-            return std::nullopt;
-        }
-
-        const int dir_fd = ::open(shard_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir_fd >= 0) {
-            (void)::fsync(dir_fd);
-            ::close(dir_fd);
         }
     }
 
@@ -371,18 +293,8 @@ std::optional<std::string> BlobStore::get(std::string_view sha256_hex, std::stri
         return std::nullopt;
     }
 
-    const int fd = ::open(path_opt->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        if (error != nullptr) {
-            *error = "blob not found: " + key;
-        }
-        return std::nullopt;
-    }
-
     std::string raw;
-    const bool valid = readAndVerifyBlobFd(fd, key, max_blob_bytes_, &raw, error);
-    ::close(fd);
-    if (!valid) {
+    if (!readAndVerifyBlob(*path_opt, key, max_blob_bytes_, raw, error)) {
         return std::nullopt;
     }
 

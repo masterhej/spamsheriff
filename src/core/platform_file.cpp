@@ -1,9 +1,10 @@
 #include "core/platform_file.h"
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,33 @@
 
 namespace spamsheriff::core {
 namespace fs = std::filesystem;
+
+namespace detail {
+
+std::atomic<PublicationSyncFn> g_publication_sync_hook{nullptr};
+
+ScopedPublicationSyncHook::ScopedPublicationSyncHook(PublicationSyncFn hook) noexcept
+    : previous_(g_publication_sync_hook.exchange(hook)) {}
+
+ScopedPublicationSyncHook::~ScopedPublicationSyncHook() {
+    g_publication_sync_hook.store(previous_);
+}
+
+#ifndef _WIN32
+std::atomic<OpenDirFn> g_open_dir_hook{nullptr};
+std::atomic<FsyncDirFn> g_fsync_dir_hook{nullptr};
+
+ScopedDirSyncHooks::ScopedDirSyncHooks(OpenDirFn open_fn, FsyncDirFn fsync_fn) noexcept
+    : prev_open_(g_open_dir_hook.exchange(open_fn, std::memory_order_acq_rel)),
+      prev_fsync_(g_fsync_dir_hook.exchange(fsync_fn, std::memory_order_acq_rel)) {}
+
+ScopedDirSyncHooks::~ScopedDirSyncHooks() {
+    g_open_dir_hook.store(prev_open_, std::memory_order_release);
+    g_fsync_dir_hook.store(prev_fsync_, std::memory_order_release);
+}
+#endif
+
+} // namespace detail
 
 namespace {
 
@@ -242,13 +270,8 @@ bool flushFile(int fd, int (*sync)(int) = nullptr) {
 }
 
 bool syncDirectory(const fs::path& dir, std::string* error) {
-    int (*openDir)(const char*, int) = nullptr;
-    int (*syncDir)(int) = nullptr;
-#ifdef SPAMSHERIFF_VAULT_UNITY_ID
-    // vault.cpp currently owns the scoped test hooks in this anonymous namespace.
-    openDir = g_open_dir_hook.load();
-    syncDir = g_fsync_dir_hook.load();
-#endif
+    const auto openDir = detail::g_open_dir_hook.load();
+    const auto syncDir = detail::g_fsync_dir_hook.load();
     constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
     File fd(openDir ? openDir(dir.c_str(), flags) : ::open(dir.c_str(), flags));
     if (fd.handle < 0 || !flushFile(fd.handle, syncDir)) {
@@ -370,8 +393,23 @@ bool repairSecureFilePermissions(const fs::path& path, unsigned int mode, std::s
     if (!validPath(path)) {
         return fileError(error, "Invalid file path");
     }
+#ifndef _WIN32
+    // Closing another descriptor for an open SQLite database or SHM file
+    // would release the process's POSIX record locks on that file.
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return systemError(error, "Inspect file");
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid()) {
+        return fileError(error, "Expected a regular file owned by this user");
+    }
+    return (st.st_mode & 07777U) == mode ||
+           ::fchmodat(AT_FDCWD, path.c_str(), static_cast<mode_t>(mode), AT_SYMLINK_NOFOLLOW) == 0 ||
+           systemError(error, "Set file mode");
+#else
     File file(openFile(path, true, false));
     return checkFile(file.handle, false, true, mode, error);
+#endif
 }
 
 bool verifySecureFilePermissions(const fs::path& path, std::string* error) {
@@ -395,37 +433,72 @@ bool readSecureFileBounded(const fs::path& path, std::size_t max_bytes, bool req
     if (!checkFile(file.handle, require_strict_perms, false, 0, error)) {
         return false;
     }
-    std::string bytes;
-    std::array<char, 16384> buf;
+    // Read directly into the caller's buffer so secret material is never
+    // left in a scratch buffer or a discarded string allocation.
+#ifdef _WIN32
+    LARGE_INTEGER length{};
+    if (!::GetFileSizeEx(file.handle, &length) || length.QuadPart < 0) {
+        return systemError(error, "Get file size");
+    }
+    const auto size = static_cast<uint64_t>(length.QuadPart);
+#else
+    struct stat st{};
+    if (::fstat(file.handle, &st) != 0 || st.st_size < 0) {
+        return systemError(error, "Get file size");
+    }
+    const auto size = static_cast<uint64_t>(st.st_size);
+#endif
+    if (size > max_bytes || size > out_bytes->max_size()) {
+        return fileError(error, "File exceeds byte limit");
+    }
+    out_bytes->resize(static_cast<std::size_t>(size));
+    const auto discard = [&] {
+        OPENSSL_cleanse(out_bytes->data(), out_bytes->size());
+        out_bytes->clear();
+    };
+    std::size_t offset = 0;
     for (;;) {
+        // Probe for growth even when the file was initially empty.
+        char extra = 0;
+        const auto remaining = out_bytes->size() - offset;
+        char* dst = remaining ? out_bytes->data() + offset : &extra;
+        const auto count = remaining ? std::min<std::size_t>(remaining, 1U << 20) : 1U;
 #ifdef _WIN32
         DWORD n = 0;
-        if (!::ReadFile(file.handle, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr)) {
+        if (!::ReadFile(file.handle, dst, static_cast<DWORD>(count), &n, nullptr)) {
+            discard();
             return systemError(error, "Read file");
         }
 #else
-        const auto n = ::read(file.handle, buf.data(), buf.size());
+        const auto n = ::read(file.handle, dst, count);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            discard();
             return systemError(error, "Read file");
         }
 #endif
-        if (n == 0) {
-            *out_bytes = std::move(bytes);
-            return true;
+        if (!remaining) {
+            OPENSSL_cleanse(&extra, sizeof(extra));
+            if (!n) {
+                return true;
+            }
         }
-        if (static_cast<std::size_t>(n) > max_bytes - bytes.size()) {
-            return fileError(error, "File exceeds byte limit");
+        if (!remaining || !n) {
+            discard();
+            return fileError(error, "File size changed while reading");
         }
-        bytes.append(buf.data(), static_cast<std::size_t>(n));
+        offset += static_cast<std::size_t>(n);
     }
 }
 
 bool syncParentDirectory(const fs::path& path, std::string* error) {
     if (!validPath(path)) {
         return fileError(error, "Invalid file path");
+    }
+    if (const auto hook = detail::g_publication_sync_hook.load(); hook && !hook(path)) {
+        return fileError(error, "Publication sync failed");
     }
 #ifdef _WIN32
     // Publication uses MOVEFILE_WRITE_THROUGH. Windows has no directory fsync.
@@ -495,8 +568,8 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
     if (!owner.init()) {
         return systemError(error, "Create owner DACL");
     }
-    File file(::CreateFileW(temp.path.c_str(), GENERIC_WRITE, 0, &owner.attributes, CREATE_NEW,
-                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    File file(::CreateFileW(temp.path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0,
+                            &owner.attributes, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
 #else
     File file(::open(temp.path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
 #endif
@@ -504,7 +577,12 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
         return systemError(error, "Create temporary file");
     }
     temp.remove = true;
-#ifndef _WIN32
+#ifdef _WIN32
+    const auto published = identityOf(file.handle);
+    if (!published.valid) {
+        return systemError(error, "Inspect temporary file");
+    }
+#else
     struct stat st{};
     if (::fchmod(file.handle, 0600) != 0 || ::fstat(file.handle, &st) != 0) {
         return systemError(error, "Secure temporary file");
@@ -517,23 +595,34 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
     if (!closeFile(file.detach())) {
         return systemError(error, "Close temporary file");
     }
+    // Preserve the previous file until publication succeeds when the
+    // filesystem supports hard links.
+    TempPath backup{temp.path};
+    backup.path += ".old";
+    bool replacedWithoutBackup = false;
 #ifdef _WIN32
     const DWORD attrs = ::GetFileAttributesW(path.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        return fileError(error, "Refusing to replace a reparse point");
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (::GetLastError() != ERROR_FILE_NOT_FOUND) {
+            return systemError(error, "Inspect destination");
+        }
+    } else if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+        return fileError(error, "Refusing to replace a reparse point or directory");
+    } else if (overwrite_existing) {
+        if (::CreateHardLinkW(backup.path.c_str(), path.c_str(), nullptr)) {
+            backup.remove = true;
+        } else if (::GetLastError() == ERROR_NOT_SUPPORTED ||
+                   ::GetLastError() == ERROR_INVALID_FUNCTION) {
+            replacedWithoutBackup = true;
+        } else {
+            return systemError(error, "Preserve previous file");
+        }
     }
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite_existing ? MOVEFILE_REPLACE_EXISTING : 0);
     if (!::MoveFileExW(temp.path.c_str(), path.c_str(), flags)) {
         return systemError(error, "Publish temporary file");
     }
-    temp.remove = false;
-    return true;
 #else
-    // Preserve the previous inode until the new directory entry is durable
-    // when the filesystem supports hard links.
-    TempPath backup{temp.path};
-    backup.path += ".old";
-    bool replacedWithoutBackup = false;
     if (overwrite_existing) {
         if (::lstat(path.c_str(), &st) == 0) {
             if (!S_ISREG(st.st_mode)) {
@@ -541,7 +630,11 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
             }
             if (::link(path.c_str(), backup.path.c_str()) == 0) {
                 backup.remove = true;
-            } else if (errno == EPERM || errno == EOPNOTSUPP || errno == EXDEV) {
+            } else if (errno == EPERM || errno == EOPNOTSUPP || errno == EXDEV
+#ifdef ENOTSUP
+                       || errno == ENOTSUP
+#endif
+            ) {
                 replacedWithoutBackup = true;
             } else {
                 return systemError(error, "Preserve previous file");
@@ -564,8 +657,9 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
             return false;
         }
     }
+#endif
     temp.remove = false;
-    if (!spamsheriff::core::syncParentDirectory(path, error)) {
+    if (!syncParentDirectory(path, error)) {
         if (replacedWithoutBackup) {
             // Unlinking here would lose both versions.
             if (error) {
@@ -574,17 +668,23 @@ bool writeFileAtomicallySecure(const fs::path& path, std::span<const uint8_t> by
             return false;
         }
         if (pathIdentity(path) == published) {
-            const int rc =
-                backup.remove ? ::rename(backup.path.c_str(), path.c_str()) : ::unlink(path.c_str());
+#ifdef _WIN32
+            const bool restored =
+                backup.remove ? ::MoveFileExW(backup.path.c_str(), path.c_str(),
+                                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0
+                              : ::DeleteFileW(path.c_str()) != 0;
+#else
+            const bool restored = backup.remove ? ::rename(backup.path.c_str(), path.c_str()) == 0
+                                                : ::unlink(path.c_str()) == 0;
+#endif
             backup.remove = false; // Retain the backup if recovery itself failed.
-            if (rc != 0 && error) {
+            if (!restored && error) {
                 error->append(" (rollback failed)");
             }
         }
         return false;
     }
     return true;
-#endif
 }
 
 } // namespace spamsheriff::core

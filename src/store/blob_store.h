@@ -22,8 +22,8 @@ struct BlobStoreStats {
 };
 
 // Atomic zlib-compressed content-addressed blob storage:
-//   - Enforces 0700 directories and 0600 files
-//   - Writes atomically via temp file + fsync + rename
+//   - Enforces owner-only directories and files
+//   - Flushes a temporary file before atomic publication
 //   - Bounds RAM LRU cache to 16 MiB by default
 class BlobStore {
 public:

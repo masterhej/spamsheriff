@@ -6,14 +6,8 @@
 
 #include <nuski/core/json.h>
 
-#include <cerrno>
 #include <charconv>
-#include <cstring>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 
 namespace spamsheriff::store {
@@ -42,6 +36,50 @@ bool execSql(sqlite3* db, const char* sql, std::string* error) {
         return false;
     }
     return true;
+}
+
+bool repairExistingDatabaseFile(const std::filesystem::path& path, std::string* error) {
+    std::error_code ec;
+    // A dangling link is an existing entry and must fail the no-follow check.
+    if (std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::not_found) {
+        return true;
+    }
+    return core::repairSecureFilePermissions(path, 0600U, error);
+}
+
+bool repairSidecars(const std::filesystem::path& path, std::string* error) {
+    for (const char* suffix : {"-wal", "-shm"}) {
+        auto sidecar = path;
+        sidecar += suffix;
+        if (!repairExistingDatabaseFile(sidecar, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool openDatabase(
+    const std::filesystem::path& path,
+    sqlite3** db,
+    const char* pragmas,
+    const char* schema,
+    std::string& error) {
+    // Reject links before SQLite can follow them, then secure newly created
+    // files before publishing the store to other callers.
+    if (!repairExistingDatabaseFile(path, &error) || !repairSidecars(path, &error)) {
+        return false;
+    }
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    const int rc = sqlite3_open_v2(core::pathToUtf8(path).c_str(), db, flags, nullptr);
+    if (rc != SQLITE_OK || !*db) {
+        error = *db ? sqlite3_errmsg(*db) : "sqlite3_open_v2 failed";
+        return false;
+    }
+    return core::repairSecureFilePermissions(path, 0600U, &error) && execSql(*db, pragmas, &error) &&
+           execSql(*db, schema, &error) && repairSidecars(path, &error);
 }
 
 StmtPtr prepareStmt(sqlite3* db, const char* sql, std::string* error) {
@@ -475,121 +513,34 @@ bool isOnSerialLane(const void* lane_token) noexcept {
 // --- DispatchLock ---
 
 DispatchLock::DispatchLock(std::filesystem::path lock_path)
-    : lock_path_(normalizeCanonicalPath(lock_path)),
-      data_dir_(normalizeCanonicalPath(lock_path_.parent_path())) {}
-
-DispatchLock::~DispatchLock() {
-    release();
-}
-
-DispatchLock::DispatchLock(DispatchLock&& other) noexcept
-    : lock_path_(std::move(other.lock_path_)),
-      data_dir_(std::move(other.data_dir_)),
-      fd_(std::exchange(other.fd_, -1)),
-      locked_(std::exchange(other.locked_, false)) {}
-
-DispatchLock& DispatchLock::operator=(DispatchLock&& other) noexcept {
-    if (this != &other) {
-        release();
-        lock_path_ = std::move(other.lock_path_);
-        data_dir_ = std::move(other.data_dir_);
-        fd_ = std::exchange(other.fd_, -1);
-        locked_ = std::exchange(other.locked_, false);
-    }
-    return *this;
-}
+    : lock_path_(std::move(lock_path)), data_dir_(lock_path_.parent_path()) {}
 
 bool DispatchLock::tryAcquire(std::string* error) {
-    clearError(error);
-    if (locked_) {
-        return true;
-    }
-    const auto parent = lock_path_.parent_path();
-    if (!parent.empty() && !core::ensureSecureDir(parent, 0700U)) {
-        setError(error, "failed to secure dispatch lock directory");
-        return false;
-    }
-
-    if (fd_ < 0) {
-        fd_ = ::open(
-            lock_path_.c_str(),
-            O_CREAT | O_RDWR | O_CLOEXEC,
-            static_cast<mode_t>(0600));
-        if (fd_ < 0) {
-            setError(error, "failed to open dispatch.lock: " + std::string(std::strerror(errno)));
-            return false;
-        }
-        (void)::fchmod(fd_, static_cast<mode_t>(0600));
-    }
-
-    int rc = -1;
-    do {
-        rc = ::flock(fd_, LOCK_EX | LOCK_NB);
-    } while (rc != 0 && errno == EINTR);
-
-    if (rc != 0) {
-        setError(error, "dispatch.lock is held by another dispatcher");
-        ::close(fd_);
-        fd_ = -1;
-        return false;
-    }
-
-    lock_path_ = normalizeCanonicalPath(lock_path_);
-    data_dir_ = normalizeCanonicalPath(lock_path_.parent_path());
-    locked_ = true;
-    return true;
+    return acquireImpl(false, error);
 }
 
 bool DispatchLock::acquire(std::string* error) {
+    return acquireImpl(true, error);
+}
+
+bool DispatchLock::acquireImpl(bool blocking, std::string* error) {
     clearError(error);
-    if (locked_) {
-        return true;
+    if (isLocked()) {
+        return verifyPathIdentity(error);
     }
-    const auto parent = lock_path_.parent_path();
-    if (!parent.empty() && !core::ensureSecureDir(parent, 0700U)) {
+    if (!data_dir_.empty() && !core::ensureSecureDir(data_dir_)) {
         setError(error, "failed to secure dispatch lock directory");
         return false;
     }
 
-    if (fd_ < 0) {
-        fd_ = ::open(
-            lock_path_.c_str(),
-            O_CREAT | O_RDWR | O_CLOEXEC,
-            static_cast<mode_t>(0600));
-        if (fd_ < 0) {
-            setError(error, "failed to open dispatch.lock: " + std::string(std::strerror(errno)));
-            return false;
-        }
-        (void)::fchmod(fd_, static_cast<mode_t>(0600));
-    }
-
-    int rc = -1;
-    do {
-        rc = ::flock(fd_, LOCK_EX);
-    } while (rc != 0 && errno == EINTR);
-
-    if (rc != 0) {
-        setError(error, "flock failed on dispatch.lock: " + std::string(std::strerror(errno)));
-        ::close(fd_);
-        fd_ = -1;
-        return false;
-    }
-
-    lock_path_ = normalizeCanonicalPath(lock_path_);
-    data_dir_ = normalizeCanonicalPath(lock_path_.parent_path());
-    locked_ = true;
-    return true;
+    // Canonicalizing the final component would follow a substituted symlink.
+    data_dir_ = normalizeCanonicalPath(data_dir_.empty() ? "." : data_dir_);
+    lock_path_ = data_dir_ / lock_path_.filename();
+    return lock_.acquire(lock_path_, blocking, error);
 }
 
 void DispatchLock::release() noexcept {
-    if (fd_ >= 0) {
-        if (locked_) {
-            (void)::flock(fd_, LOCK_UN);
-            locked_ = false;
-        }
-        ::close(fd_);
-        fd_ = -1;
-    }
+    lock_.release();
 }
 
 // --- Store ---
@@ -609,7 +560,7 @@ bool Store::open(const std::filesystem::path& data_dir, std::string* error) {
     closeLocked();
 
     if (!core::ensureSecureDir(data_dir, 0700U)) {
-        setError(error, "failed to secure data directory: " + data_dir.string());
+        setError(error, "failed to secure data directory: " + core::pathToUtf8(data_dir));
         return false;
     }
 
@@ -630,25 +581,14 @@ bool Store::open(const std::filesystem::path& data_dir, std::string* error) {
     // Initialize cache.db permanently as WAL + synchronous=NORMAL
     std::string cache_err;
     const bool cache_ok = submitCacheTask([this, &cache_path, &cache_err]() -> bool {
-        const int rc = sqlite3_open_v2(
-            cache_path.c_str(),
+        return openDatabase(
+            cache_path,
             &cache_db_,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-            nullptr);
-        if (rc != SQLITE_OK || cache_db_ == nullptr) {
-            cache_err = (cache_db_ != nullptr) ? sqlite3_errmsg(cache_db_) : "sqlite3_open_v2 failed";
-            return false;
-        }
-        (void)::chmod(cache_path.c_str(), static_cast<mode_t>(0600));
-        if (!execSql(
-                cache_db_,
-                "PRAGMA journal_mode = WAL;"
-                "PRAGMA synchronous = NORMAL;"
-                "PRAGMA busy_timeout = 5000;",
-                &cache_err)) {
-            return false;
-        }
-        return execSql(cache_db_, kCacheSchemaSql, &cache_err);
+            "PRAGMA journal_mode = WAL;"
+            "PRAGMA synchronous = NORMAL;"
+            "PRAGMA busy_timeout = 5000;",
+            kCacheSchemaSql,
+            cache_err);
     }).get();
 
     if (!cache_ok) {
@@ -660,26 +600,15 @@ bool Store::open(const std::filesystem::path& data_dir, std::string* error) {
     // Initialize state.db permanently as WAL + synchronous=FULL + foreign_keys=ON
     std::string state_err;
     const bool state_ok = submitStateTask([this, &state_path, &state_err]() -> bool {
-        const int rc = sqlite3_open_v2(
-            state_path.c_str(),
+        return openDatabase(
+            state_path,
             &state_db_,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-            nullptr);
-        if (rc != SQLITE_OK || state_db_ == nullptr) {
-            state_err = (state_db_ != nullptr) ? sqlite3_errmsg(state_db_) : "sqlite3_open_v2 failed";
-            return false;
-        }
-        (void)::chmod(state_path.c_str(), static_cast<mode_t>(0600));
-        if (!execSql(
-                state_db_,
-                "PRAGMA journal_mode = WAL;"
-                "PRAGMA synchronous = FULL;"
-                "PRAGMA foreign_keys = ON;"
-                "PRAGMA busy_timeout = 5000;",
-                &state_err)) {
-            return false;
-        }
-        return execSql(state_db_, kStateSchemaSql, &state_err);
+            "PRAGMA journal_mode = WAL;"
+            "PRAGMA synchronous = FULL;"
+            "PRAGMA foreign_keys = ON;"
+            "PRAGMA busy_timeout = 5000;",
+            kStateSchemaSql,
+            state_err);
     }).get();
 
     if (!state_ok) {
@@ -715,59 +644,27 @@ bool Store::isOpen() const noexcept {
 }
 
 bool Store::validateDispatchLock(const DispatchLock& lock, std::string* error) const {
-    if (!lock.isLocked() || lock.fd() < 0) {
+    if (!lock.isLocked()) {
         setError(error, "dispatch.lock must be acquired before this operation");
         return false;
     }
     std::filesystem::path expected_dir;
     if (detail::isOnSerialLane(cacheLaneToken()) ||
         detail::isOnSerialLane(stateLaneToken())) {
-        expected_dir = normalizeCanonicalPath(data_dir_);
+        expected_dir = data_dir_;
     } else {
         std::lock_guard<std::mutex> g(lifecycle_mu_);
-        expected_dir = normalizeCanonicalPath(data_dir_);
+        expected_dir = data_dir_;
     }
-    const std::filesystem::path expected_lock = normalizeCanonicalPath(expected_dir / "dispatch.lock");
-    const std::filesystem::path actual_dir = normalizeCanonicalPath(lock.dataDir());
-    const std::filesystem::path actual_lock = normalizeCanonicalPath(lock.path());
-    if (actual_dir != expected_dir || actual_lock != expected_lock) {
+    const auto expected_lock = expected_dir / "dispatch.lock";
+    if (lock.dataDir() != expected_dir || lock.path() != expected_lock) {
         setError(
             error,
             "dispatch.lock does not match store data directory: expected " +
-                expected_lock.string() + ", got " + actual_lock.string());
+                core::pathToUtf8(expected_lock) + ", got " + core::pathToUtf8(lock.path()));
         return false;
     }
-
-    struct stat fd_st{};
-    if (::fstat(lock.fd(), &fd_st) != 0) {
-        setError(
-            error,
-            "fstat failed on dispatch.lock descriptor: " + std::string(std::strerror(errno)));
-        return false;
-    }
-    if (!S_ISREG(fd_st.st_mode)) {
-        setError(error, "dispatch.lock descriptor is not a regular file");
-        return false;
-    }
-
-    struct stat path_st{};
-    if (::lstat(lock.path().c_str(), &path_st) != 0) {
-        setError(
-            error,
-            "lstat failed on dispatch.lock path: " + std::string(std::strerror(errno)));
-        return false;
-    }
-    if (!S_ISREG(path_st.st_mode)) {
-        setError(error, "dispatch.lock path is not a regular file");
-        return false;
-    }
-
-    if (fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino) {
-        setError(error, "dispatch.lock descriptor is stale (device/inode mismatch with lock path)");
-        return false;
-    }
-
-    return true;
+    return lock.verifyPathIdentity(error);
 }
 
 void Store::close() {
