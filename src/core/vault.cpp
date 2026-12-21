@@ -1,21 +1,17 @@
 #include "core/vault.h"
 
 #include "core/paths.h"
+#include "core/platform_file.h"
 #include "core/sanitize.h"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
-#include <atomic>
-#include <cerrno>
-#include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace spamsheriff::core {
@@ -25,227 +21,6 @@ namespace {
 constexpr uint8_t kLegacyEnvelopeVersion = 1;
 constexpr uint8_t kEnvelopeVersion = 2;
 constexpr std::size_t kMaxPlaintextBytes = 16U * 1024U * 1024U;
-std::atomic<uint64_t> g_tmp_seq{0};
-std::atomic<detail::OpenDirFn> g_open_dir_hook{nullptr};
-std::atomic<detail::FsyncDirFn> g_fsync_dir_hook{nullptr};
-
-bool syncParentDirectory(const std::filesystem::path& sync_dir, std::string* error) {
-    const auto open_fn = g_open_dir_hook.load(std::memory_order_acquire);
-    const int dir_fd = (open_fn != nullptr)
-        ? open_fn(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        : ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd < 0) {
-        const int open_errno = errno;
-        if (error != nullptr) {
-            *error = "failed to open parent directory for fsync: " +
-                     std::string(std::strerror(open_errno));
-        }
-        return false;
-    }
-
-    const auto fsync_fn = g_fsync_dir_hook.load(std::memory_order_acquire);
-    int sync_rc = -1;
-    do {
-        sync_rc = (fsync_fn != nullptr) ? fsync_fn(dir_fd) : ::fsync(dir_fd);
-    } while (sync_rc != 0 && errno == EINTR);
-    const int sync_errno = (sync_rc != 0) ? errno : 0;
-
-    const int close_rc = ::close(dir_fd);
-    const int close_errno = (close_rc != 0) ? errno : 0;
-
-    if (sync_rc != 0) {
-        if (error != nullptr) {
-            *error = "failed to fsync parent directory: " +
-                     std::string(std::strerror(sync_errno));
-        }
-        return false;
-    }
-    if (close_rc != 0) {
-        if (error != nullptr) {
-            *error = "failed to close parent directory after fsync: " +
-                     std::string(std::strerror(close_errno));
-        }
-        return false;
-    }
-    return true;
-}
-
-bool writeAllFd(int fd, const uint8_t* data, std::size_t len) noexcept {
-    std::size_t written = 0;
-    while (written < len) {
-        const ssize_t n = ::write(fd, data + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        written += static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-bool readExactFd(int fd, uint8_t* buf, std::size_t len) noexcept {
-    std::size_t got = 0;
-    while (got < len) {
-        const ssize_t n = ::read(fd, buf + got, len - got);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return false;
-        }
-        got += static_cast<std::size_t>(n);
-    }
-    uint8_t extra = 0;
-    const ssize_t trailing = ::read(fd, &extra, 1);
-    return trailing == 0;
-}
-
-enum class ReadSecretStatus {
-    Ok,
-    NotFound,
-    Invalid,
-};
-
-ReadSecretStatus readStrict0600File(
-    const std::filesystem::path& path,
-    std::span<uint8_t> out,
-    std::string* error) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        const int open_errno = errno;
-        if (open_errno == ENOENT) {
-            if (error != nullptr) {
-                *error = "secret file does not exist: " + path.string();
-            }
-            return ReadSecretStatus::NotFound;
-        }
-        if (error != nullptr) {
-            *error = "failed to open secret file: " + std::string(std::strerror(open_errno));
-        }
-        return ReadSecretStatus::Invalid;
-    }
-
-    struct stat st{};
-    if (::fstat(fd, &st) != 0) {
-        ::close(fd);
-        if (error != nullptr) {
-            *error = "fstat failed on secret file";
-        }
-        return ReadSecretStatus::Invalid;
-    }
-
-    if (!S_ISREG(st.st_mode)) {
-        ::close(fd);
-        if (error != nullptr) {
-            *error = "secret file is not a regular file";
-        }
-        return ReadSecretStatus::Invalid;
-    }
-
-    if ((st.st_mode & 0777U) != 0600U) {
-        ::close(fd);
-        if (error != nullptr) {
-            *error = "secret file must have strict 0600 permissions";
-        }
-        return ReadSecretStatus::Invalid;
-    }
-
-    if (static_cast<std::size_t>(st.st_size) != out.size()) {
-        ::close(fd);
-        if (error != nullptr) {
-            *error = "secret file has unexpected byte length";
-        }
-        return ReadSecretStatus::Invalid;
-    }
-
-    const bool ok = readExactFd(fd, out.data(), out.size());
-    ::close(fd);
-    if (!ok) {
-        if (error != nullptr) {
-            *error = "failed to read secret file contents";
-        }
-        return ReadSecretStatus::Invalid;
-    }
-    return ReadSecretStatus::Ok;
-}
-
-class ScopedFileLock {
-public:
-    ScopedFileLock() = default;
-    ~ScopedFileLock() { unlock(); }
-
-    ScopedFileLock(const ScopedFileLock&) = delete;
-    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
-
-    bool lockExclusive(const std::filesystem::path& lock_path, std::string* error) {
-        fd_ = ::open(
-            lock_path.c_str(),
-            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
-            static_cast<mode_t>(0600));
-        if (fd_ < 0) {
-            if (error != nullptr) {
-                *error = "failed to open secret lock file: " + std::string(std::strerror(errno));
-            }
-            return false;
-        }
-
-        struct stat st{};
-        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd_);
-            fd_ = -1;
-            if (error != nullptr) {
-                *error = "secret lock file is not a regular file";
-            }
-            return false;
-        }
-
-        if (::fchmod(fd_, static_cast<mode_t>(0600)) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-            if (error != nullptr) {
-                *error = "failed to enforce 0600 mode on secret lock file: " +
-                         std::string(std::strerror(errno));
-            }
-            return false;
-        }
-
-        int rc = -1;
-        do {
-            rc = ::flock(fd_, LOCK_EX);
-        } while (rc != 0 && errno == EINTR);
-
-        if (rc != 0) {
-            ::close(fd_);
-            fd_ = -1;
-            if (error != nullptr) {
-                *error = "flock failed on secret lock file: " + std::string(std::strerror(errno));
-            }
-            return false;
-        }
-        locked_ = true;
-        return true;
-    }
-
-    void unlock() noexcept {
-        if (fd_ >= 0) {
-            if (locked_) {
-                (void)::flock(fd_, LOCK_UN);
-                locked_ = false;
-            }
-            ::close(fd_);
-            fd_ = -1;
-        }
-    }
-
-private:
-    int fd_ = -1;
-    bool locked_ = false;
-};
 
 bool readOrCreateSecretFile(
     const std::filesystem::path& path,
@@ -253,117 +28,67 @@ bool readOrCreateSecretFile(
     bool create_if_missing,
     std::string* error) {
     const auto parent = path.parent_path();
+    if (!path.has_filename() || path.filename() == "." || path.filename() == "..") {
+        if (error) {
+            *error = "invalid secret file path";
+        }
+        return false;
+    }
+    const auto secure_parent = [&] {
+        if (parent.empty() || ensureSecureDir(parent)) {
+            return true;
+        }
+        if (error) {
+            *error = "failed to secure parent directory: " + pathToUtf8(parent);
+        }
+        return false;
+    };
     std::error_code ec;
     if (create_if_missing && !parent.empty() && !std::filesystem::exists(parent, ec) &&
-        !ensureSecureDir(parent, 0700U)) {
-        if (error != nullptr) {
-            *error = "failed to secure parent directory: " + parent.string();
-        }
+        !secure_parent()) {
         return false;
     }
 
-    // A renamed file is visible before directory fsync. Readers must wait for
-    // the publisher to either finish syncing or remove the failed publication.
-    std::filesystem::path lock_path = path;
+    // Readers must wait for publication and any rollback under the same lock.
+    auto lock_path = path;
     lock_path += ".lock";
-    ScopedFileLock file_lock;
-    if (!file_lock.lockExclusive(lock_path, error)) {
+    NativeFileLock file_lock;
+    if (!file_lock.acquire(lock_path, true, error)) {
         return false;
     }
 
-    const auto status = readStrict0600File(path, secret_buf, error);
-    if (status != ReadSecretStatus::NotFound || !create_if_missing) {
-        return status == ReadSecretStatus::Ok;
-    }
-    if (error != nullptr) {
-        error->clear();
-    }
-    if (!parent.empty() && !ensureSecureDir(parent, 0700U)) {
-        if (error != nullptr) {
-            *error = "failed to secure parent directory: " + parent.string();
+    if (!create_if_missing ||
+        std::filesystem::symlink_status(path, ec).type() != std::filesystem::file_type::not_found) {
+        std::string bytes;
+        if (!readSecureFileBounded(path, secret_buf.size(), true, &bytes, error)) {
+            return false;
         }
+        if (bytes.size() != secret_buf.size()) {
+            cleanseString(bytes);
+            if (error) {
+                *error = "secret file has unexpected byte length";
+            }
+            return false;
+        }
+        std::memcpy(secret_buf.data(), bytes.data(), bytes.size());
+        cleanseString(bytes);
+        return true;
+    }
+
+    if (!secure_parent()) {
         return false;
     }
     if (RAND_bytes(secret_buf.data(), static_cast<int>(secret_buf.size())) != 1) {
-        if (error != nullptr) {
+        if (error) {
             *error = "RAND_bytes failed generating secret file";
         }
         return false;
     }
-
-    // Target absent: write temp 0600 + fsync + atomic rename() + dir fsync.
-    const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-    const std::string tmp_name =
-        ".tmp." + path.filename().string() + "." +
-        std::to_string(::getpid()) + "." + std::to_string(seq);
-    const std::filesystem::path tmp_path =
-        parent.empty() ? std::filesystem::path(tmp_name) : (parent / tmp_name);
-
-    const int fd = ::open(
-        tmp_path.c_str(),
-        O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
-        static_cast<mode_t>(0600));
-    if (fd < 0) {
-        if (error != nullptr) {
-            *error = "failed to create temp secret file: " + std::string(std::strerror(errno));
-        }
-        return false;
-    }
-
-    bool ok = (::fchmod(fd, static_cast<mode_t>(0600)) == 0) &&
-              writeAllFd(fd, secret_buf.data(), secret_buf.size()) &&
-              (::fsync(fd) == 0);
-    const int close_rc = ::close(fd);
-    ok = ok && (close_rc == 0);
-
-    if (!ok) {
-        ::unlink(tmp_path.c_str());
-        if (error != nullptr) {
-            *error = "failed to write/fsync secret file";
-        }
-        return false;
-    }
-
-    if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        const int rename_errno = errno;
-        ::unlink(tmp_path.c_str());
-        if (error != nullptr) {
-            *error = "failed to publish secret file: " + std::string(std::strerror(rename_errno));
-        }
-        return false;
-    }
-
-    const std::filesystem::path sync_dir = parent.empty() ? std::filesystem::path(".") : parent;
-    if (!syncParentDirectory(sync_dir, error)) {
-        // Remove the newly created, unsynced target file while still holding LOCK_EX
-        // so retries and concurrent readers never observe an unsynced secret.
-        if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
-            const int unlink_errno = errno;
-            if (error != nullptr) {
-                error->append(" (additionally failed to unlink unsynced secret file: ");
-                error->append(std::strerror(unlink_errno));
-                error->push_back(')');
-            }
-        }
-        return false;
-    }
-    return true;
+    return file_lock.verifyPathIdentity(lock_path, error) &&
+           writeFileAtomicallySecure(path, secret_buf, false, error);
 }
 
 } // namespace
-
-namespace detail {
-
-ScopedDirSyncHooks::ScopedDirSyncHooks(OpenDirFn open_fn, FsyncDirFn fsync_fn) noexcept
-    : prev_open_(g_open_dir_hook.exchange(open_fn, std::memory_order_acq_rel)),
-      prev_fsync_(g_fsync_dir_hook.exchange(fsync_fn, std::memory_order_acq_rel)) {}
-
-ScopedDirSyncHooks::~ScopedDirSyncHooks() {
-    g_open_dir_hook.store(prev_open_, std::memory_order_release);
-    g_fsync_dir_hook.store(prev_fsync_, std::memory_order_release);
-}
-
-} // namespace detail
 
 void cleanseString(std::string& s) noexcept {
     if (!s.empty()) {

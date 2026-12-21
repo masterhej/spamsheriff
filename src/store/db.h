@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform_file.h"
 #include "core/types.h"
 
 #include <nuski/core/thread_pool.h>
@@ -40,33 +41,35 @@ private:
 
 } // namespace detail
 
-// Advisory POSIX flock guard bound to a canonical <data_dir>/dispatch.lock path.
+// Native file lock bound to a canonical <data_dir>/dispatch.lock path.
 // Ensures multi-process at-most-once SMTP dispatch and safe startup recovery.
 class DispatchLock {
 public:
     explicit DispatchLock(std::filesystem::path lock_path);
-    ~DispatchLock();
 
     DispatchLock(const DispatchLock&) = delete;
     DispatchLock& operator=(const DispatchLock&) = delete;
 
-    DispatchLock(DispatchLock&& other) noexcept;
-    DispatchLock& operator=(DispatchLock&& other) noexcept;
+    DispatchLock(DispatchLock&& other) noexcept = default;
+    DispatchLock& operator=(DispatchLock&& other) noexcept = default;
 
     [[nodiscard]] bool tryAcquire(std::string* error = nullptr);
     [[nodiscard]] bool acquire(std::string* error = nullptr);
     void release() noexcept;
 
-    [[nodiscard]] bool isLocked() const noexcept { return locked_; }
-    [[nodiscard]] int fd() const noexcept { return fd_; }
+    [[nodiscard]] bool isLocked() const noexcept { return lock_.isLocked(); }
+    [[nodiscard]] bool verifyPathIdentity(std::string* error = nullptr) const {
+        return lock_.verifyPathIdentity(lock_path_, error);
+    }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return lock_path_; }
     [[nodiscard]] const std::filesystem::path& dataDir() const noexcept { return data_dir_; }
 
 private:
+    [[nodiscard]] bool acquireImpl(bool blocking, std::string* error);
+
     std::filesystem::path lock_path_;
     std::filesystem::path data_dir_;
-    int fd_ = -1;
-    bool locked_ = false;
+    core::NativeFileLock lock_;
 };
 
 // Split SQLite WAL Store:

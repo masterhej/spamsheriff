@@ -40,27 +40,6 @@ private:
     std::vector<char> buf_;
 };
 
-namespace detail {
-
-using OpenDirFn = int (*)(const char* path, int flags);
-using FsyncDirFn = int (*)(int fd);
-
-// Test seam for simulating parent-directory open()/fsync() failures in readOrCreateSecretFile().
-class ScopedDirSyncHooks {
-public:
-    ScopedDirSyncHooks(OpenDirFn open_fn, FsyncDirFn fsync_fn) noexcept;
-    ~ScopedDirSyncHooks();
-
-    ScopedDirSyncHooks(const ScopedDirSyncHooks&) = delete;
-    ScopedDirSyncHooks& operator=(const ScopedDirSyncHooks&) = delete;
-
-private:
-    OpenDirFn prev_open_ = nullptr;
-    FsyncDirFn prev_fsync_ = nullptr;
-};
-
-} // namespace detail
-
 // Wipes buffers using OPENSSL_cleanse and clears them.
 void cleanseString(std::string& s) noexcept;
 void cleanseBuffer(std::vector<char>& buf) noexcept;
@@ -69,7 +48,7 @@ void cleanseBuffer(std::vector<char>& buf) noexcept;
 //   - 96-bit RAND_bytes IV
 //   - 128-bit GCM authentication tag
 //   - AAD bound strictly to (profile_id, field_name)
-//   - Key derivation via EVP_PBE_scrypt passphrase, 0600 random keyfile, or session-ephemeral key
+//   - Key derivation via EVP_PBE_scrypt passphrase, owner-only random keyfile, or session-ephemeral key
 //   - OPENSSL_cleanse applied to key and temporary plaintext buffers
 class SecretVault {
 public:
@@ -100,7 +79,7 @@ public:
         uint64_t scrypt_p = 1,
         std::string* error = nullptr);
 
-    // Loads or atomically creates a 0600 salt file, then derives the vault key via EVP_PBE_scrypt.
+    // Loads or creates an owner-only salt file and derives the key via EVP_PBE_scrypt.
     [[nodiscard]] bool unlockWithPassphraseFile(
         const std::filesystem::path& salt_file,
         std::string_view passphrase,
@@ -109,7 +88,7 @@ public:
         uint64_t scrypt_p = 1,
         std::string* error = nullptr);
 
-    // Loads a 0600 32-byte random keyfile (rejecting overly permissive modes) or atomically creates one.
+    // Loads or atomically creates an owner-only 32-byte random keyfile.
     [[nodiscard]] bool unlockWithKeyfile(
         const std::filesystem::path& keyfile_path,
         bool create_if_missing = true,
