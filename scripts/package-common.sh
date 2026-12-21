@@ -24,6 +24,23 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
 build_release() {
+    if [ "${SPAMSHERIFF_NO_CCACHE:-0}" != 1 ]; then
+        launcher=$(command -v sccache 2>/dev/null || command -v ccache 2>/dev/null || true)
+        if [ -n "$launcher" ]; then
+            if [ -n "${SPAMSHERIFF_CACHE_DIR:-}" ]; then
+                mkdir -p "$SPAMSHERIFF_CACHE_DIR"
+                case $(basename "$launcher") in
+                    sccache) export SCCACHE_DIR="${SCCACHE_DIR:-$SPAMSHERIFF_CACHE_DIR/sccache}" ;;
+                    ccache) export CCACHE_DIR="${CCACHE_DIR:-$SPAMSHERIFF_CACHE_DIR/ccache}" ;;
+                esac
+            fi
+            set -- "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher" "$@"
+        fi
+    fi
+    if [ -n "${SPAMSHERIFF_CACHE_DIR:-}" ]; then
+        mkdir -p "$SPAMSHERIFF_CACHE_DIR/fetchcontent"
+        set -- "-DFETCHCONTENT_BASE_DIR=$SPAMSHERIFF_CACHE_DIR/fetchcontent" "$@"
+    fi
     cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         "-DSPAMSHERIFF_VERSION=$version" -DSPAMSHERIFF_DEV_PATHS=OFF \
         -DSPAMSHERIFF_PORTABLE_LAYOUT=OFF -DSPAMSHERIFF_BUILD_WHODIS_ENGINE=ON \

@@ -8,6 +8,7 @@ param(
     [string]$NuskiDir = $env:NUSKI_DIR,
     [string]$WhodisDir = $env:WHODIS_DIR,
     [string]$PrebuiltWhodisEngine = $env:SPAMSHERIFF_PREBUILT_WHODIS_ENGINE,
+    [string]$CacheDir = $env:SPAMSHERIFF_CACHE_DIR,
     [string]$Makensis,
     [switch]$TestInstaller,
     [switch]$SkipTests
@@ -44,13 +45,36 @@ $zip = Join-Path $work "$baseName-portable.zip"
 $testing = if ($SkipTests) { 'OFF' } else { 'ON' }
 try {
     [IO.Directory]::CreateDirectory($stage) | Out-Null
+    $nsisDest = Join-Path $work 'nsis'
+    if ($CacheDir) {
+        [IO.Directory]::CreateDirectory($CacheDir) | Out-Null
+        if (!$env:VCPKG_DOWNLOADS) { $env:VCPKG_DOWNLOADS = Join-Path $CacheDir 'vcpkg-downloads' }
+        if (!$env:VCPKG_DEFAULT_BINARY_CACHE) { $env:VCPKG_DEFAULT_BINARY_CACHE = Join-Path $CacheDir 'vcpkg-bincache' }
+        [IO.Directory]::CreateDirectory($env:VCPKG_DOWNLOADS) | Out-Null
+        [IO.Directory]::CreateDirectory($env:VCPKG_DEFAULT_BINARY_CACHE) | Out-Null
+        $nsisDest = Join-Path $CacheDir 'nsis'
+    }
     $processor = if ($Arch -eq 'arm64') { 'ARM64' } else { 'AMD64' }
+    $tripletsDir = Join-Path $root 'packaging\vcpkg\triplets'
     $configure = @('-S', $root, '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         "-DCMAKE_SYSTEM_PROCESSOR=$processor",
         '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl', "-DCMAKE_TOOLCHAIN_FILE=$VcpkgToolchain",
-        "-DVCPKG_TARGET_TRIPLET=$target-windows", '-DVCPKG_APPLOCAL_DEPS=ON',
+        "-DVCPKG_OVERLAY_TRIPLETS=$tripletsDir",
+        "-DVCPKG_TARGET_TRIPLET=$target-windows-release", '-DVCPKG_APPLOCAL_DEPS=ON',
         "-DSPAMSHERIFF_VERSION=$Version", '-DSPAMSHERIFF_DEV_PATHS=OFF', "-DBUILD_TESTING=$testing",
         '-DSPAMSHERIFF_REQUIRE_PINNED_NUSKI=ON', '-DSPAMSHERIFF_REQUIRE_PINNED_WHODIS=ON')
+    if (!$env:SPAMSHERIFF_NO_CCACHE) {
+        $launcher = Get-Command sccache.exe, ccache.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($launcher -and $launcher.Source) {
+            if ($CacheDir -and $launcher.Name -ieq 'sccache.exe' -and !$env:SCCACHE_DIR) {
+                $env:SCCACHE_DIR = Join-Path $CacheDir 'sccache'
+            } elseif ($CacheDir -and $launcher.Name -ieq 'ccache.exe' -and !$env:CCACHE_DIR) {
+                $env:CCACHE_DIR = Join-Path $CacheDir 'ccache'
+            }
+            $configure += "-DCMAKE_C_COMPILER_LAUNCHER=$($launcher.Source)"
+            $configure += "-DCMAKE_CXX_COMPILER_LAUNCHER=$($launcher.Source)"
+        }
+    }
     if ($NuskiDir) { $configure += "-DNUSKI_DIR=$NuskiDir" }
     if ($WhodisDir) { $configure += "-DWHODIS_DIR=$WhodisDir" }
     if ($PrebuiltWhodisEngine) { $configure += "-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=$PrebuiltWhodisEngine" }
@@ -92,7 +116,7 @@ try {
     }
     if (!$pythonTool) { throw 'Generating the NSIS manifest requires Python 3.9 or later.' }
     Invoke-CheckedTool $pythonTool ($pythonPrefix + @("$PSScriptRoot\nsis-manifest.py", $stage, $manifest))
-    if (!$Makensis) { $Makensis = & "$PSScriptRoot\install-nsis.ps1" -Destination "$work\nsis" }
+    if (!$Makensis) { $Makensis = & "$PSScriptRoot\install-nsis.ps1" -Destination $nsisDest }
     Invoke-CheckedTool $Makensis @('/WX', "/DAPP_SOURCE=$stage", "/DUNINSTALL_MANIFEST=$manifest",
         "/DAPP_ICON=$root\packaging\resources\spamsheriff.ico", "/DVERSION=$Version",
         "/DOUTPUT_FILE=$setup", "$root\packaging\windows\installer.nsi")
