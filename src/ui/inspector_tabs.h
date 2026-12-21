@@ -29,6 +29,8 @@ class InspectorTabs : public nuski::ui::FlexBox {
 public:
     using ArfPreviewBuilder =
         std::function<dispatch::ArfBuildResult(int64_t target_id, core::MungeMode mode)>;
+    using DossierTextBuilder =
+        std::function<std::string(int64_t target_id, core::MungeMode mode)>;
     using MungeModeProvider = std::function<std::optional<core::MungeMode>(int64_t target_id)>;
     using ResumableCountProvider = std::function<std::size_t(int64_t)>;
     using ReporterFromProvider = std::function<std::string()>;
@@ -53,6 +55,7 @@ public:
     [[nodiscard]] std::string lastPortalStatus() const;
 
     void setArfPreviewBuilder(ArfPreviewBuilder builder);
+    void setDossierTextBuilder(DossierTextBuilder builder);
     void setMungeModeProvider(MungeModeProvider provider);
     void setResumableCountProvider(ResumableCountProvider provider);
     void setReporterFromProvider(ReporterFromProvider provider);
@@ -160,6 +163,7 @@ private:
     std::string live_transcript_lines_;
 
     ArfPreviewBuilder arf_builder_;
+    DossierTextBuilder dossier_builder_;
     MungeModeProvider munge_mode_provider_;
     ResumableCountProvider resumable_count_provider_;
     ReporterFromProvider reporter_from_provider_;

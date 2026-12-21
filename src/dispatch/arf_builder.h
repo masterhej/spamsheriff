@@ -106,12 +106,15 @@ struct ArfRequest {
     int64_t arrival_time_utc = 0;
     std::string source_ip;
     uint32_t source_asn = 0;
+    std::string target_host_ip;
     std::string queue_id;
     std::string esp_account_ref;
     std::string original_mail_from;
     std::string original_rcpt_to;
     std::string authentication_results;
     std::string reported_domain;
+    std::vector<std::string> reported_domains;
+    std::string reported_resource;
     std::vector<std::string> reported_uris;
     std::string target_operator;
     core::TargetRole target_role = core::TargetRole::OriginNetwork;

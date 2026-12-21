@@ -2661,6 +2661,141 @@ bool Store::updateTargetDecision(
     return ok;
 }
 
+std::size_t Store::migrateLegacyTargetContacts(std::string* error) {
+    clearError(error);
+    if (!isOpen()) {
+        return 0U;
+    }
+    std::string local_err;
+    const std::size_t migrated = runOnStateLane([this, &local_err]() -> std::size_t {
+        if (!execSql(state_db_, "BEGIN IMMEDIATE;", &local_err)) {
+            return 0U;
+        }
+        auto rollback = [&]() {
+            (void)execSql(state_db_, "ROLLBACK;", nullptr);
+        };
+
+        std::size_t targets_changed = 0U;
+        auto runUpdate = [&](const char* sql, bool count_changes) -> bool {
+            auto stmt = prepareStmt(state_db_, sql, &local_err);
+            if (!stmt) {
+                return false;
+            }
+            if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
+                return false;
+            }
+            if (count_changes) {
+                targets_changed += static_cast<std::size_t>(sqlite3_changes(state_db_));
+            }
+            return true;
+        };
+
+        // 1. Dead Microsoft bounce address -> abuse@microsoft.com for non-protected targets.
+        if (!runUpdate(
+                "UPDATE targets SET "
+                "abuse_contact = 'abuse@microsoft.com', "
+                "decision_state = CASE "
+                "  WHEN decision_state IN ('REJECTED', 'DEFERRED', 'SUPPRESSED') "
+                "   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = targets.msg_id AND m.state != 'IGNORED') "
+                "   AND NOT EXISTS (SELECT 1 FROM suppressions s "
+                "                   WHERE lower(s.contact_or_domain) IN ('abuse@microsoft.com', 'microsoft.com')) "
+                "  THEN 'APPROVED' "
+                "  ELSE decision_state "
+                "END "
+                "WHERE lower(abuse_contact) = 'abuse@messaging.microsoft.com' "
+                "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+                "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+                "  );",
+                true)) {
+            rollback();
+            return 0U;
+        }
+
+        // 2. Proven webform-only operators -> curated https:// portal WebformDossier in DRAFT state.
+        static constexpr const char* kWebformMigrations[] = {
+            "UPDATE targets SET "
+            "abuse_contact = 'https://porkbun.com/abuse', "
+            "contact_kind = 'webform_dossier', "
+            "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
+            "WHERE lower(abuse_contact) = 'abuse@porkbun.com' "
+            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+            "  );",
+
+            "UPDATE targets SET "
+            "abuse_contact = 'https://www.dynadot.com/report-abuse', "
+            "contact_kind = 'webform_dossier', "
+            "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
+            "WHERE lower(abuse_contact) IN ('abuse@dynadot.com', 'info@dynadot.com', 'https://www.dynadot.com/report_abuse') "
+            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+            "  );",
+
+            "UPDATE targets SET "
+            "abuse_contact = 'https://abuse.cloudflare.com/', "
+            "contact_kind = 'webform_dossier', "
+            "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
+            "WHERE lower(abuse_contact) = 'abuse@cloudflare.com' "
+            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+            "  );",
+        };
+
+        for (const char* sql : kWebformMigrations) {
+            if (!runUpdate(sql, true)) {
+                rollback();
+                return 0U;
+            }
+        }
+
+        // 3. Reconcile parent message states when legacy targets migrated.
+        if (targets_changed > 0U) {
+            if (!runUpdate(
+                    "UPDATE messages SET state = 'APPROVED' "
+                    "WHERE state IN ('FAILED', 'HELD', 'ANALYZED') "
+                    "  AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id "
+                    "              AND t.contact_kind != 'webform_dossier' "
+                    "              AND t.decision_state = 'APPROVED');",
+                    false)) {
+                rollback();
+                return 0U;
+            }
+            if (!runUpdate(
+                    "UPDATE messages SET state = 'REPORTED' "
+                    "WHERE state IN ('APPROVED', 'FAILED', 'ANALYZED') "
+                    "  AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id "
+                    "              AND t.contact_kind != 'webform_dossier' "
+                    "              AND t.decision_state = 'ACCEPTED') "
+                    "  AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id "
+                    "                  AND t.contact_kind != 'webform_dossier' "
+                    "                  AND t.decision_state IN ('APPROVED', 'QUEUED', 'SENDING'));",
+                    false)) {
+                rollback();
+                return 0U;
+            }
+        }
+
+        if (!execSql(state_db_, "COMMIT;", &local_err)) {
+            rollback();
+            return 0U;
+        }
+        return targets_changed;
+    });
+    if (!local_err.empty()) {
+        setError(error, std::move(local_err));
+    }
+    return migrated;
+}
+
 bool Store::updateProfile(const core::ProfileRecord& profile, std::string* error) {
     clearError(error);
     if (!isOpen()) {

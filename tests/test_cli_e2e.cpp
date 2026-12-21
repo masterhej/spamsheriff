@@ -3359,7 +3359,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
         "Date: " + recent_date + "\r\n"
         "Message-ID: <expb-111@sender-two.example>\r\n"
         "\r\n"
-        "Click https://landing-two.example/promo\r\n";
+        "Click https://landing-two.example/promo or opt out at https://sender-two.example/optout\r\n";
 
     const std::string eml_dropbox_419 =
         "Delivered-To: victim.user@gmail.com\r\n"
@@ -3396,26 +3396,28 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
         if (row.subject_utf8 == "ExpA SPF-Only Sender Registrar Hosting And Dynadot Upgrade") {
             ok_exp_a = true;
             bool saw_ms = false, saw_sender_host = false, saw_landing_host = false;
-            bool saw_godaddy = false, saw_dynadot_abuse = false, saw_dynadot_info = false;
+            bool saw_godaddy = false, saw_dynadot_portal = false, saw_dynadot_email = false;
             for (const auto& t : detail->targets) {
                 if (t.abuse_contact == "abuse@microsoft.com" &&
                     t.decision_state == core::DecisionState::Approved) saw_ms = true;
-                if (t.abuse_contact == "abuse@sender-host.example" &&
-                    t.decision_state == core::DecisionState::Approved) saw_sender_host = true;
+                if (t.abuse_contact == "abuse@sender-host.example") saw_sender_host = true;
                 if (t.abuse_contact == "abuse@landing-host.example" &&
                     t.decision_state == core::DecisionState::Approved) saw_landing_host = true;
                 if (t.abuse_contact == "abuse@godaddy.com" &&
                     t.decision_state == core::DecisionState::Approved) saw_godaddy = true;
-                if (t.abuse_contact == "abuse@dynadot.com" &&
-                    t.decision_state == core::DecisionState::Approved) saw_dynadot_abuse = true;
-                if (t.abuse_contact == "info@dynadot.com") saw_dynadot_info = true;
+                if (t.abuse_contact == "https://www.dynadot.com/report-abuse" &&
+                    t.contact_kind == core::ContactKind::WebformDossier &&
+                    t.decision_state == core::DecisionState::Draft) saw_dynadot_portal = true;
+                if (t.abuse_contact == "info@dynadot.com" || t.abuse_contact == "abuse@dynadot.com") {
+                    saw_dynadot_email = true;
+                }
             }
             CHECK(saw_ms);
-            CHECK(saw_sender_host);
+            CHECK(!saw_sender_host); // Unlinked From: domain must NOT trigger HostingProvider lookup!
             CHECK(saw_landing_host);
             CHECK(saw_godaddy);
-            CHECK(saw_dynadot_abuse);
-            CHECK(!saw_dynadot_info);
+            CHECK(saw_dynadot_portal);
+            CHECK(!saw_dynadot_email);
         } else if (row.subject_utf8 == "ExpB Multi-Domain Same-Registrar And Same-Host Label Merge") {
             ok_exp_b = true;
             std::size_t gd_count = 0;
@@ -3704,6 +3706,277 @@ void testQueueActions() {
     }
 }
 
+void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
+    std::cout << "[RUN] testRepliesAuditParkingArfScopeAndMigrationRegressions\n";
+
+    TempDir tmp("replies_audit_regressions");
+    const auto data_dir = tmp.path / "data";
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 600);
+
+    test::MockDnsResolver mock_dns;
+    StubWhodisClient stub_whodis;
+
+    // Msg 1: Unlinked GoDaddy From: domain parked on AWS Global Accelerator (15.197.148.33),
+    //        linked Porkbun parked domain (207.207.210.107), and real VPS landing (203.0.113.99).
+    mock_dns.addA("from-parked.example", "15.197.148.33");
+    mock_dns.addA("parked-link.example", "207.207.210.107");
+    mock_dns.addA("vps-landing.example", "203.0.113.99");
+    stub_whodis.addResult(
+        "198.51.100.120",
+        makeStubIpWhodis("198.51.100.120", "198.51.100.120/32", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    stub_whodis.addResult(
+        "15.197.148.33",
+        makeStubIpWhodis("15.197.148.33", "15.197.148.0/24", 16509U,
+                         "Amazon.com, Inc.", "abuse@amazonaws.com"));
+    stub_whodis.addResult(
+        "207.207.210.107",
+        makeStubIpWhodis("207.207.210.107", "207.207.210.0/24", 398101U,
+                         "Porkbun, LLC", "abuse@porkbun.com"));
+    stub_whodis.addResult(
+        "203.0.113.99",
+        makeStubIpWhodis("203.0.113.99", "203.0.113.99/32", 204957U,
+                         "MT FINANCE LLC", "support@ruvds.com"));
+    stub_whodis.addResult(
+        "from-parked.example",
+        makeStubDomainWhodis("from-parked.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+    stub_whodis.addResult(
+        "parked-link.example",
+        makeStubDomainWhodis("parked-link.example", "Porkbun LLC", "abuse@porkbun.com"));
+    stub_whodis.addResult(
+        "vps-landing.example",
+        makeStubDomainWhodis("vps-landing.example", "Spaceship, Inc.", "abuse@spaceship.com"));
+
+    // Msg 2: Zero-ASN Cloudflare RDAP hosting + Cisco IronPort FCrDNS HELO (must NOT report eNom).
+    mock_dns.addA("cdn-site.example", "203.0.113.104");
+    mock_dns.addA("esa3.hc1.iphmx.com", "198.51.100.121");
+    stub_whodis.addResult(
+        "198.51.100.121",
+        makeStubIpWhodis("198.51.100.121", "198.51.100.121/32", 36444U,
+                         "Cisco IronPort", "network-abuse@ironport.com"));
+    stub_whodis.addResult(
+        "203.0.113.104",
+        makeStubIpWhodis("203.0.113.104", "203.0.113.104/32", 0U,
+                         "Cloudflare, Inc.", "abuse@cloudflare.com"));
+    stub_whodis.addResult(
+        "cdn-site.example",
+        makeStubDomainWhodis("cdn-site.example", "GoDaddy.com, LLC", "abuse@godaddy.com"));
+    stub_whodis.addResult(
+        "iphmx.com",
+        makeStubDomainWhodis("iphmx.com", "eNom, LLC", "abuse@enom.com"));
+
+    for (const std::string cd : {"microsoft.com", "amazonaws.com", "porkbun.com", "ruvds.com",
+                                 "godaddy.com", "spaceship.com", "ironport.com", "enom.com",
+                                 "cloudflare.com"}) {
+        mock_dns.addMx(cd, "mx." + cd, 10);
+        mock_dns.addA("mx." + cd, "192.0.2.220");
+    }
+
+    cli::EngineOptions eopts;
+    eopts.data_dir = data_dir;
+    eopts.dns_override = &mock_dns;
+    eopts.whodis_override = &stub_whodis;
+    eopts.auto_start_whodis = false;
+    eopts.evaluation_time_override = now_ts;
+
+    int64_t legacy_msg_id = 0;
+    int64_t legacy_ms_tid = 0;
+    int64_t legacy_pb_tid = 0;
+    int64_t legacy_dyn_tid = 0;
+    int64_t legacy_cf_tid = 0;
+    int64_t protected_pb_tid = 0;
+
+    {
+        cli::EngineFacade engine(eopts);
+        CHECK(engine.initialize());
+
+        core::MailhostRecord mh;
+        mh.label = "Victim MX";
+        mh.kind = core::MailhostKind::DirectIngress;
+        mh.trusted_domains = {"mx.example.org"};
+        mh.trusted_cidrs = {"192.0.2.0/24"};
+        CHECK(engine.addMailhost(mh).has_value());
+
+        const std::string eml_parking =
+            "Return-Path: <bounce@from-parked.example>\r\n"
+            "Received: from m365.outbound.example ([198.51.100.120])\r\n"
+            " by mx.example.org with ESMTPS id QPRK120;\r\n"
+            " " + recent_date + "\r\n"
+            "DKIM-Signature: v=1; a=rsa-sha256; d=from-parked.example; s=s1; h=from:subject; bh=AAAA; b=BBBB\r\n"
+            "From: Promo <promo@from-parked.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: RepliesAudit1 Parking And Per-Target ARF\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <audit1@from-parked.example>\r\n"
+            "\r\n"
+            "See https://vps-landing.example/offer and https://parked-link.example/park\r\n";
+
+        const std::string eml_cdn_ironport =
+            "Return-Path: <sender@cdn-site.example>\r\n"
+            "Received: from esa3.hc1.iphmx.com ([198.51.100.121])\r\n"
+            " by mx.example.org with ESMTPS id QIP121;\r\n"
+            " " + recent_date + "\r\n"
+            "From: Appeal <sender@cdn-site.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: RepliesAudit2 ZeroAsnCdn And IronPort\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <audit2@cdn-site.example>\r\n"
+            "\r\n"
+            "Visit https://cdn-site.example/help\r\n";
+
+        engine.ingestRawBytes(eml_parking, core::IngestSource::Cli);
+        engine.ingestRawBytes(eml_cdn_ironport, core::IngestSource::Cli);
+        CHECK(engine.waitUntilIdle(15s));
+
+        const auto rows = engine.listRowSummaries();
+        CHECK(rows.size() == 2U);
+
+        for (const auto& row : rows) {
+            const auto detail = engine.getMessageDetail(row.msg_id);
+            CHECK(detail.has_value());
+            if (!detail.has_value()) continue;
+
+            if (row.subject_utf8 == "RepliesAudit1 Parking And Per-Target ARF") {
+                CHECK(row.portal_count == 1U);
+                bool saw_aws = false;
+                bool saw_ruvds = false;
+                bool saw_godaddy = false;
+                bool saw_porkbun_portal = false;
+                int64_t ruvds_tid = 0;
+                int64_t godaddy_tid = 0;
+                int64_t porkbun_tid = 0;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact == "abuse@amazonaws.com") saw_aws = true;
+                    if (t.abuse_contact == "support@ruvds.com" &&
+                        t.role == core::TargetRole::HostingProvider &&
+                        t.decision_state == core::DecisionState::Approved) {
+                        saw_ruvds = true;
+                        ruvds_tid = t.id;
+                    }
+                    if (t.abuse_contact == "abuse@godaddy.com" &&
+                        t.role == core::TargetRole::Registrar &&
+                        t.decision_state == core::DecisionState::Approved) {
+                        saw_godaddy = true;
+                        godaddy_tid = t.id;
+                    }
+                    if (t.abuse_contact == "https://porkbun.com/abuse" &&
+                        t.contact_kind == core::ContactKind::WebformDossier &&
+                        t.decision_state == core::DecisionState::Draft) {
+                        saw_porkbun_portal = true;
+                        porkbun_tid = t.id;
+                    }
+                    CHECK(t.abuse_contact != "abuse@porkbun.com");
+                }
+                CHECK(!saw_aws);
+                CHECK(saw_ruvds);
+                CHECK(saw_godaddy);
+                CHECK(saw_porkbun_portal);
+
+                // approveTarget must refuse to mark WebformDossier Approved!
+                engine.approveTarget(porkbun_tid);
+                const auto pb_after = engine.store().getTargetById(porkbun_tid);
+                CHECK(pb_after.has_value() && pb_after->decision_state == core::DecisionState::Draft);
+
+                // Verify RUVDS HostingProvider ARF targets THEIR IP + domain + filtered URI!
+                const auto ruvds_arf = engine.buildArfForTarget(ruvds_tid);
+                CHECK(ruvds_arf.ok);
+                CHECK(ruvds_arf.rfc5322_message.find("Subject: Abuse Report [vps-landing.example @ 203.0.113.99]\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("Source-IP: 203.0.113.99\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("Source-IP: 198.51.100.120\r\n") == std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.120\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("Reported-Domain: vps-landing.example\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("Reported-Uri: https://vps-landing.example/offer\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("parked-link.example") == std::string::npos);
+
+                // Verify GoDaddy Registrar ARF for unlinked From: domain omits unrelated IPs & URIs!
+                const auto gd_arf = engine.buildArfForTarget(godaddy_tid);
+                CHECK(gd_arf.ok);
+                CHECK(gd_arf.rfc5322_message.find("Subject: Abuse Report [from-parked.example]\r\n") != std::string::npos);
+                CHECK(gd_arf.part2_feedback_report.find("Reported-Domain: from-parked.example\r\n") != std::string::npos);
+                CHECK(gd_arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
+                CHECK(gd_arf.part2_feedback_report.find("vps-landing.example") == std::string::npos);
+
+                // Verify Porkbun dossier is target-scoped to parked-link.example only!
+                const std::string pb_dossier = engine.buildDossierForTarget(porkbun_tid);
+                CHECK(pb_dossier.find("Reported-Domain: parked-link.example") != std::string::npos);
+                CHECK(pb_dossier.find("vps-landing.example") == std::string::npos);
+            } else if (row.subject_utf8 == "RepliesAudit2 ZeroAsnCdn And IronPort") {
+                bool saw_enom = false;
+                bool saw_cf_portal = false;
+                bool saw_cf_email = false;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact == "abuse@enom.com") saw_enom = true;
+                    if (t.abuse_contact == "abuse@cloudflare.com") saw_cf_email = true;
+                    if (t.abuse_contact == "https://abuse.cloudflare.com/" &&
+                        t.role == core::TargetRole::CdnOperator &&
+                        t.contact_kind == core::ContactKind::WebformDossier &&
+                        t.decision_state == core::DecisionState::Draft) {
+                        saw_cf_portal = true;
+                    }
+                }
+                CHECK(!saw_enom);
+                CHECK(!saw_cf_email);
+                CHECK(saw_cf_portal);
+            }
+        }
+
+        // Seed legacy DB rows (dead messaging.microsoft.com + old webform emails) to test startup migration.
+        auto& db = engine.store();
+        core::MessageRecord legacy_msg;
+        legacy_msg.sha256 = legacy_msg.blob_sha256 = core::sha256Hex("legacy-migration-msg");
+        legacy_msg.state = core::MessageState::Failed;
+        legacy_msg.subject_utf8 = "Legacy Migration Test";
+        legacy_msg_id = db.insertMessage(legacy_msg).value_or(0);
+        CHECK(legacy_msg_id > 0);
+
+        auto seedLegacyTarget = [&](core::TargetRole role, const std::string& contact, core::DecisionState st) {
+            core::TargetRecord t;
+            t.msg_id = legacy_msg_id;
+            t.role = role;
+            t.abuse_contact = contact;
+            t.contact_kind = core::ContactKind::EmailArf;
+            t.decision_state = st;
+            return db.insertTarget(t).value_or(0);
+        };
+        legacy_ms_tid = seedLegacyTarget(core::TargetRole::OriginNetwork, "abuse@messaging.microsoft.com", core::DecisionState::Rejected);
+        legacy_pb_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@porkbun.com", core::DecisionState::Approved);
+        legacy_dyn_tid = seedLegacyTarget(core::TargetRole::Registrar, "info@dynadot.com", core::DecisionState::Approved);
+        legacy_cf_tid = seedLegacyTarget(core::TargetRole::CdnOperator, "abuse@cloudflare.com", core::DecisionState::Approved);
+        protected_pb_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@porkbun.com", core::DecisionState::Accepted);
+    }
+
+    // Reopen EngineFacade: hydrateStateFromStore() MUST migrate legacy non-protected rows automatically!
+    {
+        cli::EngineFacade engine(eopts);
+        CHECK(engine.initialize());
+        auto& db = engine.store();
+
+        const auto ms_t = db.getTargetById(legacy_ms_tid);
+        CHECK(ms_t.has_value() && ms_t->abuse_contact == "abuse@microsoft.com" &&
+              ms_t->decision_state == core::DecisionState::Approved);
+
+        const auto pb_t = db.getTargetById(legacy_pb_tid);
+        CHECK(pb_t.has_value() && pb_t->abuse_contact == "https://porkbun.com/abuse" &&
+              pb_t->contact_kind == core::ContactKind::WebformDossier &&
+              pb_t->decision_state == core::DecisionState::Draft);
+
+        const auto dyn_t = db.getTargetById(legacy_dyn_tid);
+        CHECK(dyn_t.has_value() && dyn_t->abuse_contact == "https://www.dynadot.com/report-abuse" &&
+              dyn_t->contact_kind == core::ContactKind::WebformDossier &&
+              dyn_t->decision_state == core::DecisionState::Draft);
+
+        const auto cf_t = db.getTargetById(legacy_cf_tid);
+        CHECK(cf_t.has_value() && cf_t->abuse_contact == "https://abuse.cloudflare.com/" &&
+              cf_t->contact_kind == core::ContactKind::WebformDossier &&
+              cf_t->decision_state == core::DecisionState::Draft);
+
+        const auto prot_t = db.getTargetById(protected_pb_tid);
+        CHECK(prot_t.has_value() && prot_t->abuse_contact == "abuse@porkbun.com" &&
+              prot_t->decision_state == core::DecisionState::Accepted);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3721,6 +3994,7 @@ int main() {
     testCorpusAttributionConsolidationAndUxGaps();
     testSlice3HardeningRegressions();
     testCorpusExpansionSpfDropboxAndMergeRegressions();
+    testRepliesAuditParkingArfScopeAndMigrationRegressions();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

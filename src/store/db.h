@@ -151,6 +151,7 @@ public:
         core::DecisionState new_state,
         std::optional<std::string_view> reasons_json_override = std::nullopt,
         std::string* error = nullptr);
+    [[nodiscard]] std::size_t migrateLegacyTargetContacts(std::string* error = nullptr);
 
     [[nodiscard]] std::optional<int64_t> insertProfile(
         const core::ProfileRecord& profile,

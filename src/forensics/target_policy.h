@@ -136,6 +136,7 @@ struct VerifiedOperatorEntry {
     std::vector<uint32_t> asns;
     std::string webform_url;
     bool prefers_arf = true;
+    bool webform_only = false;
 };
 
 // 10-Point Hard Eligibility Gate & 3-Class Evidence Provenance Policy Engine.
@@ -159,6 +160,12 @@ public:
     [[nodiscard]] std::size_t benignDomainCount() const noexcept { return benign_domains_.size(); }
 
     [[nodiscard]] bool isCdnAsn(uint32_t asn) const noexcept;
+    [[nodiscard]] bool isCdnOperator(
+        std::string_view contact_email,
+        std::string_view domain,
+        uint32_t asn,
+        std::string_view org_name = {}) const;
+    [[nodiscard]] bool isRegistrarParkingIp(std::string_view ip) const;
     [[nodiscard]] bool isFreemailDomain(std::string_view domain) const;
     [[nodiscard]] bool isBenignDomain(std::string_view domain) const;
     [[nodiscard]] bool isPrivacyProxyContact(std::string_view contact_or_domain) const;
@@ -195,6 +202,7 @@ public:
 private:
     std::vector<VerifiedOperatorEntry> verified_operators_;
     std::unordered_set<uint32_t> cdn_asns_;
+    std::vector<std::string> registrar_parking_cidrs_;
     std::unordered_set<std::string> freemail_domains_;
     std::vector<std::string> privacy_proxy_patterns_;
     std::unordered_set<std::string> disallowed_abuse_locals_;

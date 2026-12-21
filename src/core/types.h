@@ -682,6 +682,7 @@ struct RowSummary {
     uint32_t origin_asn = 0;
     MessageState state = MessageState::Ingested;
     uint32_t target_count = 0;
+    uint32_t portal_count = 0;
     uint32_t approved_count = 0;
     uint32_t held_count = 0;
     uint32_t sent_count = 0;

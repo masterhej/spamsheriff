@@ -1624,6 +1624,53 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
 
     const IdentityNeedles needles = buildStrictIdentityNeedles(req.user_identities);
 
+    // Normalize per-target scope fields for role-aware Subject, Part 1 brief, and Part 2 ARF.
+    const std::string clean_source_ip = core::stripCrLf(trimAscii(req.source_ip));
+    const std::string clean_host_ip = core::stripCrLf(trimAscii(req.target_host_ip));
+    const std::string clean_resource = core::stripCrLf(trimAscii(req.reported_resource));
+
+    std::vector<std::string> all_reported_domains;
+    auto pushDomainUnique = [&](std::string_view dom_raw) {
+        std::string d = core::stripCrLf(trimAscii(dom_raw));
+        while (!d.empty() && d.back() == '.') {
+            d.pop_back();
+        }
+        if (d.empty()) {
+            return;
+        }
+        const std::string d_low = core::toLowerAscii(d);
+        for (const auto& existing : all_reported_domains) {
+            if (core::toLowerAscii(existing) == d_low) {
+                return;
+            }
+        }
+        all_reported_domains.push_back(std::move(d));
+    };
+    pushDomainUnique(req.reported_domain);
+    for (const auto& d : req.reported_domains) {
+        pushDomainUnique(d);
+    }
+    const std::string primary_domain =
+        all_reported_domains.empty() ? std::string{} : all_reported_domains.front();
+
+    const bool is_hosting_role =
+        req.target_role == core::TargetRole::HostingProvider ||
+        req.target_role == core::TargetRole::CdnOperator;
+    const bool is_domain_or_saas_role =
+        req.target_role == core::TargetRole::Registrar ||
+        req.target_role == core::TargetRole::AuthoritativeDns ||
+        req.target_role == core::TargetRole::SaasBackend ||
+        req.target_role == core::TargetRole::UrlShortener;
+    const bool resource_is_http_url =
+        startsWithIgnoreCase(clean_resource, "http://") ||
+        startsWithIgnoreCase(clean_resource, "https://");
+
+    std::string case_id_display = res.arf_message_id;
+    if (case_id_display.size() >= 2U &&
+        case_id_display.front() == '<' && case_id_display.back() == '>') {
+        case_id_display = case_id_display.substr(1U, case_id_display.size() - 2U);
+    }
+
     // --- Part 1: Crisp 1-screen operator brief (text/plain; charset=utf-8) ---
     {
         std::ostringstream p1;
@@ -1634,17 +1681,54 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
         }
         p1 << "Responsibility Role: " << core::toString(req.target_role) << "\r\n";
         p1 << "Feedback-Type: " << core::stripCrLf(req.feedback_type) << "\r\n";
-        p1 << "Case-ID: " << res.arf_message_id << "\r\n";
+        p1 << "Case-ID: " << case_id_display << "\r\n";
         p1 << "Incidents: " << std::max<uint32_t>(1U, req.incident_count) << "\r\n";
         if (req.arrival_time_utc > 0) {
             p1 << "Arrival-Time (UTC): " << formatRfc5322UtcDate(req.arrival_time_utc) << "\r\n";
         }
-        if (!req.source_ip.empty()) {
-            p1 << "Injection-IP: " << core::stripCrLf(req.source_ip);
-            if (req.source_asn > 0) {
-                p1 << " (AS" << req.source_asn << ")";
+        if (is_hosting_role) {
+            if (!clean_host_ip.empty()) {
+                p1 << "Reported-Host-IP: " << clean_host_ip << "\r\n";
             }
-            p1 << "\r\n";
+            for (const auto& d : all_reported_domains) {
+                p1 << "Reported-Domain: " << d << "\r\n";
+            }
+            if (!clean_source_ip.empty()) {
+                p1 << "Email-Injection-IP: " << clean_source_ip;
+                if (req.source_asn > 0) {
+                    p1 << " (AS" << req.source_asn << ")";
+                }
+                p1 << "\r\n";
+            }
+        } else if (is_domain_or_saas_role) {
+            for (const auto& d : all_reported_domains) {
+                p1 << "Reported-Domain: " << d << "\r\n";
+            }
+            if (!clean_resource.empty()) {
+                const std::string scrubbed_res =
+                    redactWithNeedles(clean_resource, needles, kRedactedToken, resource_is_http_url, nullptr);
+                p1 << "Reported-Resource: "
+                   << (resource_is_http_url ? defangUrl(scrubbed_res) : scrubbed_res)
+                   << "\r\n";
+            }
+            if (!clean_source_ip.empty()) {
+                p1 << "Email-Injection-IP: " << clean_source_ip;
+                if (req.source_asn > 0) {
+                    p1 << " (AS" << req.source_asn << ")";
+                }
+                p1 << "\r\n";
+            }
+        } else {
+            if (!clean_source_ip.empty()) {
+                p1 << "Injection-IP: " << clean_source_ip;
+                if (req.source_asn > 0) {
+                    p1 << " (AS" << req.source_asn << ")";
+                }
+                p1 << "\r\n";
+            }
+            for (const auto& d : all_reported_domains) {
+                p1 << "Reported-Domain: " << d << "\r\n";
+            }
         }
         if (!req.queue_id.empty()) {
             p1 << "Queue-ID: " << core::stripCrLf(req.queue_id) << "\r\n";
@@ -1716,22 +1800,65 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
         if (!req.reporting_mta.empty()) {
             p2 << "Reporting-MTA: dns; " << core::stripCrLf(req.reporting_mta) << "\r\n";
         }
-        if (!req.source_ip.empty()) {
-            p2 << "Source-IP: " << core::stripCrLf(req.source_ip) << "\r\n";
+        if (is_hosting_role) {
+            if (!clean_host_ip.empty()) {
+                p2 << "Source-IP: " << clean_host_ip << "\r\n";
+                if (!clean_source_ip.empty() && clean_source_ip != clean_host_ip) {
+                    p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
+                }
+            } else if (all_reported_domains.empty() && !clean_source_ip.empty()) {
+                p2 << "Source-IP: " << clean_source_ip << "\r\n";
+            } else if (!clean_source_ip.empty()) {
+                p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
+            }
+        } else if (is_domain_or_saas_role) {
+            const bool has_domain_or_resource_scope =
+                !all_reported_domains.empty() || !clean_resource.empty() || !req.reported_uris.empty();
+            if (has_domain_or_resource_scope) {
+                if (!clean_source_ip.empty()) {
+                    p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
+                }
+            } else if (!clean_source_ip.empty()) {
+                p2 << "Source-IP: " << clean_source_ip << "\r\n";
+            }
+        } else if (!clean_source_ip.empty()) {
+            p2 << "Source-IP: " << clean_source_ip << "\r\n";
         }
         if (!req.authentication_results.empty()) {
             const std::string clean_ar = redactWithNeedles(
                 core::stripCrLf(req.authentication_results), needles, kRedactedEmail, false, nullptr);
             p2 << "Authentication-Results: " << clean_ar << "\r\n";
         }
-        if (!req.reported_domain.empty()) {
-            p2 << "Reported-Domain: " << core::stripCrLf(req.reported_domain) << "\r\n";
+        for (const auto& dom : all_reported_domains) {
+            p2 << "Reported-Domain: " << dom << "\r\n";
         }
+        bool emitted_any_uri = false;
         for (const auto& uri : req.reported_uris) {
             const std::string clean_uri = redactWithNeedles(
                 core::stripCrLf(uri), needles, kRedactedToken, true, nullptr);
             if (!clean_uri.empty()) {
                 p2 << "Reported-Uri: " << clean_uri << "\r\n";
+                emitted_any_uri = true;
+            }
+        }
+        if (!emitted_any_uri && is_domain_or_saas_role && resource_is_http_url) {
+            const std::string clean_uri = redactWithNeedles(
+                clean_resource, needles, kRedactedToken, true, nullptr);
+            if (!clean_uri.empty()) {
+                p2 << "Reported-Uri: " << clean_uri << "\r\n";
+            }
+        }
+        if (is_domain_or_saas_role && !clean_resource.empty() && !resource_is_http_url) {
+            std::string ascii_res;
+            ascii_res.reserve(std::min<std::size_t>(clean_resource.size(), 256U));
+            for (unsigned char c : clean_resource) {
+                if (ascii_res.size() >= 256U) break;
+                if (c >= 0x20U && c <= 0x7EU) {
+                    ascii_res.push_back(static_cast<char>(c));
+                }
+            }
+            if (!ascii_res.empty()) {
+                p2 << "X-Reported-Resource: " << ascii_res << "\r\n";
             }
         }
         if (req.incident_count > 1U) {
@@ -1758,12 +1885,42 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     combined_parts.append(res.part3_payload);
     res.boundary = generateRandomBoundary(combined_parts);
 
-    // Subject line (CRLF-stripped, RFC 2047 encoded if non-ASCII).
+    // Subject line (role-aware, CRLF-stripped, RFC 2047 encoded if non-ASCII).
     std::string raw_subject = "Abuse Report";
-    if (!req.source_ip.empty()) {
-        raw_subject += " [" + core::stripCrLf(req.source_ip) + "]";
-    } else if (!req.reported_domain.empty()) {
-        raw_subject += " [" + core::stripCrLf(req.reported_domain) + "]";
+    if (is_hosting_role) {
+        if (!primary_domain.empty() && !clean_host_ip.empty()) {
+            raw_subject += " [" + primary_domain + " @ " + clean_host_ip + "]";
+        } else if (!clean_host_ip.empty()) {
+            raw_subject += " [" + clean_host_ip + "]";
+        } else if (!primary_domain.empty()) {
+            raw_subject += " [" + primary_domain + "]";
+        } else if (!clean_source_ip.empty()) {
+            raw_subject += " [" + clean_source_ip + "]";
+        }
+    } else if (is_domain_or_saas_role) {
+        if (!primary_domain.empty()) {
+            raw_subject += " [" + primary_domain + "]";
+        } else if (!clean_resource.empty()) {
+            std::string short_res = clean_resource;
+            if (const std::size_t scheme = short_res.find("://"); scheme != std::string::npos) {
+                short_res.erase(0, scheme + 3U);
+            }
+            if (const std::size_t q = short_res.find_first_of("?#"); q != std::string::npos) {
+                short_res.resize(q);
+            }
+            if (short_res.size() > 64U) {
+                short_res.resize(64U);
+            }
+            raw_subject += " [" + short_res + "]";
+        } else if (!clean_source_ip.empty()) {
+            raw_subject += " [" + clean_source_ip + "]";
+        }
+    } else {
+        if (!clean_source_ip.empty()) {
+            raw_subject += " [" + clean_source_ip + "]";
+        } else if (!primary_domain.empty()) {
+            raw_subject += " [" + primary_domain + "]";
+        }
     }
     if (req.incident_count > 1U) {
         raw_subject += " (Campaign Digest: " + std::to_string(req.incident_count) + " incidents)";

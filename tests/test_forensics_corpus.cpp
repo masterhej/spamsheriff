@@ -2451,10 +2451,11 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         ++g_cases_passed;
     }
 
-    // Case 52: Generic non-abuse registry contact upgrades to curated abuse@ desk, and
-    //          dedicated same-domain DKIM+SPF cPanel/Exim server does not falsely hold Registrar.
+    // Case 52: Generic non-abuse registry contact upgrades to curated abuse@ desk (or webform
+    //          for webform-only operators), and dedicated same-domain DKIM+SPF cPanel/Exim
+    //          server does not falsely hold Registrar.
     {
-        // 52a: Stale registry contact info@dynadot.com upgrades to curated abuse@dynadot.com
+        // 52a: Stale registry contact info@dynadot.com routes to curated webform portal (webform_only)
         auto in_reg = makeBaselineInput(base_msg, base_chain);
         in_reg.is_phishing_or_malware = true;
         auto dyn_cand = makeValidCandidate();
@@ -2470,7 +2471,25 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         dyn_cand.whodis = dyn_wr;
         const auto dyn_res = engine.evaluateCandidate(in_reg, dyn_cand);
         CHECK(dyn_res.eligible);
-        CHECK(dyn_res.record.abuse_contact == "abuse@dynadot.com");
+        CHECK(dyn_res.record.contact_kind == ContactKind::WebformDossier);
+        CHECK(dyn_res.record.abuse_contact == "https://www.dynadot.com/report-abuse");
+
+        // 52a2: Email-accepting registrar generic contact upgrades to curated abuse@ email
+        auto sp_cand = makeValidCandidate();
+        sp_cand.role = TargetRole::Registrar;
+        sp_cand.attribution_source = AttributionSource::PayloadUrlDomain;
+        sp_cand.resource_value = "burner-spaceship.example";
+        sp_cand.resource_asn = 0;
+        sp_cand.fallback_contact.clear();
+        WhodisResult sp_wr;
+        sp_wr.ok = true;
+        sp_wr.registrar_name = "Spaceship, Inc.";
+        sp_wr.abuse_emails = {"info@spaceship.com"};
+        sp_cand.whodis = sp_wr;
+        const auto sp_res = engine.evaluateCandidate(in_reg, sp_cand);
+        CHECK(sp_res.eligible);
+        CHECK(sp_res.record.contact_kind == ContactKind::EmailArf);
+        CHECK(sp_res.record.abuse_contact == "abuse@spaceship.com");
 
         // 52b: Dedicated same-domain DKIM+SPF cPanel/Exim MTA with soft X-AntiAbuse/esmtpsa markers
         //      must NOT trigger COMPROMISED_HOST_REMEDIATION_ONLY on its Registrar; hard PHP marker STILL does!
@@ -2515,6 +2534,59 @@ void testTargetPolicyTenGates(const spamkiller::core::PslLookup& psl) {
         const auto self_reg_held = engine.evaluateCandidate(in_self_mta, self_reg);
         CHECK(!self_reg_held.eligible);
         CHECK(containsStr(self_reg_held.why_held, "COMPROMISED_HOST_REMEDIATION_ONLY"));
+        ++g_cases_passed;
+    }
+
+    // Case 53: Registrar parking CIDR detection, zero-ASN CDN operator detection, and webform_only routing
+    {
+        CHECK(engine.isRegistrarParkingIp("15.197.148.33"));
+        CHECK(engine.isRegistrarParkingIp("3.33.130.190"));
+        CHECK(engine.isRegistrarParkingIp("207.207.210.107"));
+        CHECK(!engine.isRegistrarParkingIp("198.51.100.1"));
+
+        CHECK(engine.isCdnOperator("abuse@cloudflare.com", "", 0U, "Cloudflare, Inc."));
+        CHECK(engine.isCdnOperator("", "", 0U, "Cloudflare, Inc."));
+        CHECK(!engine.isCdnOperator("abuse@he.net", "he.net", 6939U, "Hurricane Electric"));
+
+        // Zero-ASN Cloudflare RDAP MUST still block HostingProvider with CDN_CLOAKED_NOT_ORIGIN
+        // and route CdnOperator as WebformDossier https://abuse.cloudflare.com/.
+        auto in_cdn = makeBaselineInput(base_msg, base_chain);
+        auto cf_host = makeValidCandidate();
+        cf_host.role = TargetRole::HostingProvider;
+        cf_host.attribution_source = AttributionSource::PayloadUrlDomain;
+        cf_host.resource_value = "203.0.113.104";
+        cf_host.resource_asn = 0;
+        cf_host.fallback_contact.clear();
+        WhodisResult cf_wr;
+        cf_wr.ok = true;
+        cf_wr.asn = 0;
+        cf_wr.org_name = "Cloudflare, Inc.";
+        cf_wr.abuse_emails = {"abuse@cloudflare.com"};
+        cf_host.whodis = cf_wr;
+        const auto cf_host_res = engine.evaluateCandidate(in_cdn, cf_host);
+        CHECK(!cf_host_res.eligible);
+        CHECK(containsStr(cf_host_res.why_held, "CDN_CLOAKED_NOT_ORIGIN"));
+
+        auto cf_cdn = cf_host;
+        cf_cdn.role = TargetRole::CdnOperator;
+        const auto cf_cdn_res = engine.evaluateCandidate(in_cdn, cf_cdn);
+        CHECK(cf_cdn_res.eligible);
+        CHECK(cf_cdn_res.record.contact_kind == ContactKind::WebformDossier);
+        CHECK(cf_cdn_res.record.abuse_contact == "https://abuse.cloudflare.com/");
+
+        // Porkbun webform_only routes to https://porkbun.com/abuse
+        auto in_pb = makeBaselineInput(base_msg, base_chain);
+        in_pb.is_phishing_or_malware = true;
+        auto pb_reg = makeValidCandidate();
+        pb_reg.role = TargetRole::Registrar;
+        pb_reg.attribution_source = AttributionSource::PayloadUrlDomain;
+        pb_reg.resource_value = "parked-pb.example";
+        pb_reg.resource_asn = 0;
+        pb_reg.fallback_contact = "abuse@porkbun.com";
+        const auto pb_res = engine.evaluateCandidate(in_pb, pb_reg);
+        CHECK(pb_res.eligible);
+        CHECK(pb_res.record.contact_kind == ContactKind::WebformDossier);
+        CHECK(pb_res.record.abuse_contact == "https://porkbun.com/abuse");
         ++g_cases_passed;
     }
 }

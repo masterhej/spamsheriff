@@ -44,7 +44,8 @@
       "domains": ["cloudflare.com", "cloudflare.net", "pages.dev", "workers.dev", "r2.dev"],
       "asns": [13335, 209242],
       "webform_url": "https://abuse.cloudflare.com/",
-      "prefers_arf": false
+      "prefers_arf": false,
+      "webform_only": true
     },
     {
       "name": "Mailgun Technologies",
@@ -170,7 +171,8 @@
       "domains": ["porkbun.com"],
       "asns": [],
       "webform_url": "https://porkbun.com/abuse",
-      "prefers_arf": true
+      "prefers_arf": false,
+      "webform_only": true
     },
     {
       "name": "NameSilo",
@@ -196,8 +198,9 @@
       "abuse_email": "abuse@dynadot.com",
       "domains": ["dynadot.com"],
       "asns": [],
-      "webform_url": "https://www.dynadot.com/report_abuse",
-      "prefers_arf": true
+      "webform_url": "https://www.dynadot.com/report-abuse",
+      "prefers_arf": false,
+      "webform_only": true
     },
     {
       "name": "TinyURL",
@@ -1422,7 +1425,82 @@
       "asns": [],
       "webform_url": "",
       "prefers_arf": false
+    },
+    {
+      "name": "Cisco Secure Email (IronPort)",
+      "role": "esp",
+      "abuse_email": "network-abuse@ironport.com",
+      "domains": ["iphmx.com", "ironport.com", "cisco.com"],
+      "asns": [109, 36444],
+      "webform_url": "https://talosintelligence.com/",
+      "prefers_arf": true
+    },
+    {
+      "name": "Proofpoint",
+      "role": "esp",
+      "abuse_email": "abuse@proofpoint.com",
+      "domains": ["pphosted.com", "proofpoint.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Mimecast",
+      "role": "esp",
+      "abuse_email": "abuse@mimecast.com",
+      "domains": ["mimecast.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Barracuda Networks",
+      "role": "esp",
+      "abuse_email": "abuse@barracudanetworks.com",
+      "domains": ["barracudanetworks.com", "barracuda.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "Broadcom / Symantec Email Security",
+      "role": "esp",
+      "abuse_email": "abuse@messagelabs.com",
+      "domains": ["messagelabs.com"],
+      "asns": [],
+      "webform_url": "",
+      "prefers_arf": false
+    },
+    {
+      "name": "RUVDS (MT Finance)",
+      "role": "isp_hosting",
+      "abuse_email": "support@ruvds.com",
+      "domains": ["ruvds.com"],
+      "asns": [204957, 208091],
+      "webform_url": "",
+      "prefers_arf": false
     }
+  ],
+  "registrar_parking_cidrs": [
+    "15.197.148.33/32",
+    "3.33.130.190/32",
+    "3.33.251.168/32",
+    "15.197.225.128/32",
+    "15.197.142.173/32",
+    "3.33.152.147/32",
+    "13.248.243.5/32",
+    "76.223.105.230/32",
+    "34.102.136.180/32",
+    "50.63.202.0/24",
+    "207.207.210.0/24",
+    "198.54.117.192/26",
+    "162.255.119.0/24",
+    "192.64.119.0/24",
+    "64.190.63.0/24",
+    "199.59.243.0/24",
+    "72.52.178.23/32",
+    "72.52.179.174/32",
+    "72.52.179.175/32"
   ],
   "cdn_asns": [
     13335,

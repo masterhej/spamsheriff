@@ -439,6 +439,7 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
                 op.asns = getU32ArrayField(*obj, "asns");
                 op.webform_url = getStringField(*obj, "webform_url");
                 op.prefers_arf = getBoolField(*obj, "prefers_arf", true);
+                op.webform_only = getBoolField(*obj, "webform_only", false);
                 if (!op.name.empty()) {
                     operators.push_back(std::move(op));
                 }
@@ -450,6 +451,9 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
     for (uint32_t asn : getU32ArrayField(*root, "cdn_asns")) {
         cdns.insert(asn);
     }
+
+    std::vector<std::string> parking_cidrs =
+        getLowerStringArrayField(*root, "registrar_parking_cidrs");
 
     std::unordered_set<std::string> freemails;
     for (auto& d : getLowerStringArrayField(*root, "freemail_domains")) {
@@ -465,6 +469,7 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
 
     verified_operators_ = std::move(operators);
     cdn_asns_ = std::move(cdns);
+    registrar_parking_cidrs_ = std::move(parking_cidrs);
     freemail_domains_ = std::move(freemails);
     privacy_proxy_patterns_ = std::move(proxies);
     disallowed_abuse_locals_ = std::move(disallowed);
@@ -505,6 +510,41 @@ void TargetPolicyEngine::loadBenignDomainsString(std::string_view content) {
 
 bool TargetPolicyEngine::isCdnAsn(uint32_t asn) const noexcept {
     return asn != 0U && cdn_asns_.count(asn) > 0U;
+}
+
+bool TargetPolicyEngine::isCdnOperator(
+    std::string_view contact_email,
+    std::string_view domain,
+    uint32_t asn,
+    std::string_view org_name) const {
+    if (isCdnAsn(asn)) {
+        return true;
+    }
+    const VerifiedOperatorEntry* op = findVerifiedOperator(contact_email, domain, asn);
+    if (op == nullptr && !org_name.empty()) {
+        op = findVerifiedOperatorByOrgName(org_name);
+    }
+    if (op == nullptr) {
+        return false;
+    }
+    for (uint32_t op_asn : op->asns) {
+        if (isCdnAsn(op_asn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TargetPolicyEngine::isRegistrarParkingIp(std::string_view ip) const {
+    if (ip.empty()) {
+        return false;
+    }
+    for (const auto& cidr : registrar_parking_cidrs_) {
+        if (ipMatchesCidr(ip, cidr)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool TargetPolicyEngine::isFreemailDomain(std::string_view domain) const {
@@ -921,6 +961,42 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             (void)tryAcceptEmailCandidate(candidate.fallback_contact, "fallback_contact");
         }
     }
+
+    // Operators that explicitly reject public email abuse reports (webform_only=true,
+    // e.g. Porkbun, Dynadot, Cloudflare) route as curated WebformDossier targets unless
+    // the operator supplied an explicit manual email override.
+    if (out.record.contact_kind != core::ContactKind::WebformDossier &&
+        candidate.user_override_contact.empty()) {
+        const uint32_t op_asn = (candidate.resource_asn != 0U)
+            ? candidate.resource_asn
+            : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
+        const VerifiedOperatorEntry* webform_op = nullptr;
+        if (!resolved_contact.empty()) {
+            webform_op = findVerifiedOperator(
+                resolved_contact, extractEmailDomain(resolved_contact), 0U);
+        }
+        if (webform_op == nullptr) {
+            webform_op = findVerifiedOperator({}, resource_host, op_asn);
+        }
+        if (webform_op == nullptr && candidate.whodis.has_value() && candidate.whodis->ok) {
+            if (!candidate.whodis->registrar_name.empty()) {
+                webform_op = findVerifiedOperatorByOrgName(candidate.whodis->registrar_name);
+            }
+            if (webform_op == nullptr && !candidate.whodis->org_name.empty()) {
+                webform_op = findVerifiedOperatorByOrgName(candidate.whodis->org_name);
+            }
+        }
+        if (webform_op != nullptr && webform_op->webform_only &&
+            !webform_op->webform_url.empty() &&
+            webform_op->webform_url.rfind("https://", 0) == 0U) {
+            out.record.contact_kind = core::ContactKind::WebformDossier;
+            resolved_contact = webform_op->webform_url;
+            contact_source = "curated_webform_only_operator";
+            if (out.record.operator_name.empty()) {
+                out.record.operator_name = webform_op->name;
+            }
+        }
+    }
     out.record.abuse_contact = resolved_contact;
 
     // =========================================================================
@@ -1042,7 +1118,30 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
         }
     }
 
-    const bool cdn_cloaked = candidate.is_cdn_cloaked || isCdnAsn(eff_asn);
+    const std::string_view org_hint =
+        (candidate.whodis.has_value() && candidate.whodis->ok && !candidate.whodis->org_name.empty())
+            ? std::string_view(candidate.whodis->org_name)
+            : std::string_view(candidate.operator_name);
+    const std::string contact_host_for_cdn =
+        (out.record.contact_kind == core::ContactKind::WebformDossier)
+            ? extractHostFromResource(resolved_contact)
+            : std::string{};
+    const bool is_ip_host_role =
+        candidate.role == core::TargetRole::OriginNetwork ||
+        candidate.role == core::TargetRole::OriginAsn ||
+        candidate.role == core::TargetRole::HostingProvider ||
+        candidate.role == core::TargetRole::CdnOperator;
+    const bool cdn_cloaked =
+        candidate.is_cdn_cloaked ||
+        isCdnAsn(eff_asn) ||
+        (is_ip_host_role &&
+         isCdnOperator(
+             out.record.contact_kind == core::ContactKind::WebformDossier
+                 ? std::string_view{}
+                 : std::string_view(resolved_contact),
+             !contact_host_for_cdn.empty() ? std::string_view(contact_host_for_cdn) : std::string_view(resource_host),
+             eff_asn,
+             org_hint));
     if (cdn_cloaked) {
         flags |= EligibilityFlags::kFlagCdnCloaked;
         if (candidate.role == core::TargetRole::OriginNetwork ||
@@ -1064,7 +1163,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     // GATE 5: MX-Validated Abuse Contact
     // =========================================================================
     bool gate5_ok = false;
-    if (candidate.preferred_contact_kind == core::ContactKind::WebformDossier) {
+    if (out.record.contact_kind == core::ContactKind::WebformDossier) {
         if (!resolved_contact.empty() && resolved_contact.rfind("https://", 0) == 0U) {
             gate5_ok = true;
             pushUnique(out.why_eligible, "gate5_curated_https_webform_dossier");
@@ -1108,8 +1207,15 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     // GATE 6: Anti-Listwash / Self-Hosted Guard (with Verified Operator Exemption)
     // =========================================================================
     bool gate6_ok = true;
-    if (candidate.preferred_contact_kind != core::ContactKind::WebformDossier &&
+    if (out.record.contact_kind == core::ContactKind::WebformDossier &&
         !resolved_contact.empty()) {
+        const std::string portal_host = extractHostFromResource(resolved_contact);
+        if (!portal_host.empty() && findVerifiedOperator({}, portal_host, 0U) != nullptr) {
+            flags |= EligibilityFlags::kFlagVerifiedOperatorExempt;
+            pushUnique(out.why_eligible, "gate6_verified_operator_exempt");
+        }
+    } else if (out.record.contact_kind != core::ContactKind::WebformDossier &&
+               !resolved_contact.empty()) {
         const std::string contact_dom = extractEmailDomain(resolved_contact);
         const std::string contact_reg = registrableOf(contact_dom, input.psl);
 
@@ -1390,8 +1496,16 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     bool suppressed = false;
 
     const auto& sup = candidate.cooldown.suppressed_contacts_or_domains;
+    const std::string contact_host_low =
+        (out.record.contact_kind == core::ContactKind::WebformDossier)
+            ? extractHostFromResource(resolved_contact)
+            : std::string{};
+    const std::string contact_host_reg =
+        !contact_host_low.empty() ? registrableOf(contact_host_low, input.psl) : std::string{};
     if ((!resolved_contact.empty() && sup.count(core::toLowerAscii(resolved_contact)) > 0U) ||
         (!contact_dom_low.empty() && sup.count(contact_dom_low) > 0U) ||
+        (!contact_host_low.empty() && sup.count(contact_host_low) > 0U) ||
+        (!contact_host_reg.empty() && sup.count(contact_host_reg) > 0U) ||
         (!resource_host.empty() && sup.count(resource_host) > 0U) ||
         (!candidate.resource_value.empty() && sup.count(core::toLowerAscii(candidate.resource_value)) > 0U)) {
         gate10_ok = false;

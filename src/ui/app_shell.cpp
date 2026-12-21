@@ -458,6 +458,9 @@ void AppShell::buildChrome() {
     inspector.setArfPreviewBuilder([this](int64_t target_id, core::MungeMode mode) {
         return engine_.buildArfForTarget(target_id, mode, true, false, selectedSmtpProfileId());
     });
+    inspector.setDossierTextBuilder([this](int64_t target_id, core::MungeMode mode) {
+        return engine_.buildDossierForTarget(target_id, mode, selectedSmtpProfileId());
+    });
     inspector.setMungeModeProvider([this](int64_t target_id) {
         return engine_.targetMungeMode(target_id);
     });
@@ -722,6 +725,7 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
             last_inspected_summary_->msg_id != sel->msg_id ||
             last_inspected_summary_->state != sel->state ||
             last_inspected_summary_->target_count != sel->target_count ||
+            last_inspected_summary_->portal_count != sel->portal_count ||
             last_inspected_summary_->approved_count != sel->approved_count ||
             last_inspected_summary_->held_count != sel->held_count ||
             last_inspected_summary_->sent_count != sel->sent_count ||
@@ -784,7 +788,9 @@ void AppShell::handleApproveMessage(int64_t msg_id) {
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
         using core::DecisionState;
-        if (!t.abuse_contact.empty() && t.decision_state != DecisionState::Accepted &&
+        if (!t.abuse_contact.empty() &&
+            t.contact_kind != core::ContactKind::WebformDossier &&
+            t.decision_state != DecisionState::Accepted &&
             t.decision_state != DecisionState::Queued && t.decision_state != DecisionState::Sending &&
             t.decision_state != DecisionState::DeliveryUnknown &&
             !engine_.isContactPermanentlySuppressed(t.abuse_contact)) {
@@ -797,6 +803,9 @@ void AppShell::handleApproveMessage(int64_t msg_id) {
 void AppShell::handleHoldMessage(int64_t msg_id) {
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
+        if (t.contact_kind == core::ContactKind::WebformDossier) {
+            continue;
+        }
         if (t.decision_state == core::DecisionState::Draft ||
             t.decision_state == core::DecisionState::Approved) {
             engine_.holdTarget(t.id, "Held via triage shortcut");

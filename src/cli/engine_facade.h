@@ -182,6 +182,11 @@ public:
         bool force_headers_only = false,
         int64_t smtp_profile_id = 0) const;
 
+    [[nodiscard]] std::string buildDossierForTarget(
+        int64_t target_id,
+        std::optional<core::MungeMode> requested_munge = std::nullopt,
+        int64_t smtp_profile_id = 0) const;
+
     [[nodiscard]] std::size_t writeArfDraftsToDir(
         const std::filesystem::path& out_dir,
         std::optional<core::MungeMode> requested_munge = std::nullopt,

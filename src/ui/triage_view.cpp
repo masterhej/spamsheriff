@@ -134,6 +134,9 @@ std::string formatSendProgressCell(const core::RowSummary& r) {
         }
         return "HELD";
     }
+    if (r.target_count == 0U && r.portal_count > 0U) {
+        return "PORTAL (" + std::to_string(r.portal_count) + ")";
+    }
     if (r.state == core::MessageState::Ingested ||
         r.state == core::MessageState::Parsing ||
         r.state == core::MessageState::Enriching) {
@@ -274,14 +277,22 @@ std::string QueueTableView::formatCell(std::size_t row, std::size_t col) const {
         }
         case 5: {
             if (r.state == core::MessageState::Ignored) return "IGNORED";
-            std::string t = "S:" + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
-            if (r.approved_count > 0U) {
-                t += " R:" + std::to_string(r.approved_count);
-            }
-            if (r.failed_count > 0U) {
-                t += " F:" + std::to_string(r.failed_count);
-            } else if (r.held_count > 0U) {
-                t += " H:" + std::to_string(r.held_count);
+            std::string t;
+            if (r.target_count == 0U && r.portal_count > 0U) {
+                t = "P:" + std::to_string(r.portal_count);
+            } else {
+                t = "S:" + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
+                if (r.approved_count > 0U) {
+                    t += " R:" + std::to_string(r.approved_count);
+                }
+                if (r.failed_count > 0U) {
+                    t += " F:" + std::to_string(r.failed_count);
+                } else if (r.held_count > 0U) {
+                    t += " H:" + std::to_string(r.held_count);
+                }
+                if (r.portal_count > 0U) {
+                    t += " P:" + std::to_string(r.portal_count);
+                }
             }
             return t;
         }

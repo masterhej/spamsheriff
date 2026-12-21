@@ -496,6 +496,68 @@ void testCooldownAndWebformExporter() {
     const bool rejected = dispatch::WebformDossierExporter::openCuratedPortal(
         "https://uncurated.evil.example/form", curated, &err);
     CHECK(!rejected);
+
+    // Role-aware RFC 5965 ARF generation:
+    //   - HostingProvider uses target_host_ip in Subject & Source-IP, populates Reported-Domain,
+    //     moves email sender IP to X-Email-Source-IP, and avoids <...> on Part 1 Case-ID.
+    //   - Registrar & SaasBackend omit unrelated email Source-IP and scope Subject/Part 2 accurately.
+    {
+        dispatch::ArfRequest hreq;
+        hreq.reporter_from = "reporter@test.local";
+        hreq.abuse_to = "abuse@vps-host.example";
+        hreq.target_operator = "VPS Host (Hosts spam-landing.example @ 203.0.113.55)";
+        hreq.target_role = core::TargetRole::HostingProvider;
+        hreq.source_ip = "198.51.100.10";
+        hreq.target_host_ip = "203.0.113.55";
+        hreq.reported_domain = "spam-landing.example";
+        hreq.reported_domains = {"spam-landing.example"};
+        hreq.reported_uris = {"https://spam-landing.example/go"};
+        hreq.report_time_utc = t0;
+        hreq.arrival_time_utc = t0 - 60;
+        hreq.raw_original_email = "From: x@evil.example\r\nSubject: Spam\r\n\r\nVisit https://spam-landing.example/go\r\n";
+
+        const auto harf = dispatch::ArfBuilder::build(hreq);
+        CHECK(harf.ok);
+        CHECK(harf.rfc5322_message.find("Subject: Abuse Report [spam-landing.example @ 203.0.113.55]\r\n") != std::string::npos);
+        CHECK(harf.part1_brief.find("Reported-Host-IP: 203.0.113.55\r\n") != std::string::npos);
+        CHECK(harf.part1_brief.find("Reported-Domain: spam-landing.example\r\n") != std::string::npos);
+        CHECK(harf.part1_brief.find("Email-Injection-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(harf.part1_brief.find("Case-ID: <") == std::string::npos);
+        CHECK(harf.part2_feedback_report.find("Source-IP: 203.0.113.55\r\n") != std::string::npos);
+        CHECK(harf.part2_feedback_report.find("Source-IP: 198.51.100.10\r\n") == std::string::npos);
+        CHECK(harf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(harf.part2_feedback_report.find("Reported-Domain: spam-landing.example\r\n") != std::string::npos);
+        CHECK(harf.part2_feedback_report.find("Reported-Uri: https://spam-landing.example/go\r\n") != std::string::npos);
+
+        dispatch::ArfRequest rreq = hreq;
+        rreq.abuse_to = "abuse@registrar.example";
+        rreq.target_role = core::TargetRole::Registrar;
+        rreq.target_host_ip.clear();
+        rreq.reported_domain = "burner-from.example";
+        rreq.reported_domains = {"burner-from.example"};
+        rreq.reported_uris.clear();
+        const auto rarf = dispatch::ArfBuilder::build(rreq);
+        CHECK(rarf.ok);
+        CHECK(rarf.rfc5322_message.find("Subject: Abuse Report [burner-from.example]\r\n") != std::string::npos);
+        CHECK(rarf.part2_feedback_report.find("Source-IP:") == std::string::npos);
+        CHECK(rarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(rarf.part2_feedback_report.find("Reported-Domain: burner-from.example\r\n") != std::string::npos);
+
+        dispatch::ArfRequest sreq = hreq;
+        sreq.abuse_to = "trust@saas.example";
+        sreq.target_role = core::TargetRole::SaasBackend;
+        sreq.target_host_ip.clear();
+        sreq.reported_domain.clear();
+        sreq.reported_domains.clear();
+        sreq.reported_resource = "https://saas.example/spammer/30min";
+        sreq.reported_uris = {"https://saas.example/spammer/30min"};
+        const auto sarf = dispatch::ArfBuilder::build(sreq);
+        CHECK(sarf.ok);
+        CHECK(sarf.rfc5322_message.find("Subject: Abuse Report [saas.example/spammer/30min]\r\n") != std::string::npos);
+        CHECK(sarf.part2_feedback_report.find("Source-IP:") == std::string::npos);
+        CHECK(sarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(sarf.part2_feedback_report.find("Reported-Uri: https://saas.example/spammer/30min\r\n") != std::string::npos);
+    }
 }
 
 // --- Test 4: Pooled OpenSSL SMTP Client (STARTTLS, Implicit TLS, Pooling, Redaction, Bounces, Outbox, Canary) ---

@@ -1506,6 +1506,55 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     }
     assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/mixed_progress_1280");
     assertAuditsPass(*h.shell, *h.ctx, 1920U, 1080U, "cockpit/mixed_progress_1920");
+
+    // 4. Verify WebformDossier portal targets render as PORTAL (Info), uncheckable, and never
+    //    penalize email ALL SENT progress!
+    core::RowSummary r_portal_only;
+    r_portal_only.msg_id = 104;
+    r_portal_only.state = core::MessageState::Analyzed;
+    r_portal_only.target_count = 0;
+    r_portal_only.portal_count = 1;
+    table.setSummaries({r_portal_only});
+    CHECK(table.cellText(0, 1) == "PORTAL (1)");
+    CHECK(table.cellText(0, 5) == "P:1");
+
+    core::MessageDetail with_portal;
+    with_portal.message.id = 105;
+    with_portal.message.subject_utf8 = "Email Sent Plus Portal Target";
+    with_portal.message.injection_ip = "198.51.100.42";
+    core::TargetRecord t_sent;
+    t_sent.id = 601;
+    t_sent.msg_id = 105;
+    t_sent.abuse_contact = "abuse@isp-one.example";
+    t_sent.operator_name = "ISP One";
+    t_sent.contact_kind = core::ContactKind::EmailArf;
+    t_sent.decision_state = core::DecisionState::Accepted;
+    core::TargetRecord t_portal;
+    t_portal.id = 602;
+    t_portal.msg_id = 105;
+    t_portal.abuse_contact = "https://porkbun.com/abuse";
+    t_portal.operator_name = "Porkbun (spam.example)";
+    t_portal.contact_kind = core::ContactKind::WebformDossier;
+    t_portal.decision_state = core::DecisionState::Draft;
+    with_portal.targets = {t_sent, t_portal};
+    insp.setMessageDetail(with_portal);
+
+    CHECK(insp.progressBadge().accessibleName == "ALL SENT");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Success);
+    CHECK(insp.progressBar().progress() >= 0.99f);
+    if (auto* p1 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_1"))) {
+        CHECK(p1->accessibleName == "PORTAL" && p1->tone == nuski::ui::StatusPill::Tone::Info);
+    } else {
+        CHECK(false);
+    }
+    if (auto* cb1 = dynamic_cast<nuski::ui::CheckBox*>(h.shell->find("inspector/targets/check_1"))) {
+        CHECK(!cb1->states.enabled);
+        CHECK(!cb1->states.checked);
+    } else {
+        CHECK(false);
+    }
+    assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/portal_progress_1280");
+    assertAuditsPass(*h.shell, *h.ctx, 1920U, 1080U, "cockpit/portal_progress_1920");
 }
 
 } // namespace
