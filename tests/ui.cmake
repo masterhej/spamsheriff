@@ -17,6 +17,6 @@ target_link_libraries(test_ui_agent PRIVATE
   spamsheriff_warnings
 )
 target_compile_definitions(test_ui_agent PRIVATE
-  NUSKI_TEST_FONT="${NUSKI_DIR}/tests/fixtures/test_sans.ttf"
+  NUSKI_TEST_FONT="${SPAMSHERIFF_NUSKI_SOURCE_DIR}/tests/fixtures/test_sans.ttf"
 )
 add_test(NAME test_ui_agent COMMAND test_ui_agent)

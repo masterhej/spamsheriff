@@ -2,35 +2,30 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace spamsheriff::core {
 
-// Installs process-wide runtime safety handlers (SIG_IGN on SIGPIPE). Idempotent and thread-safe.
+[[nodiscard]] std::string pathToUtf8(const std::filesystem::path& p);
+[[nodiscard]] std::filesystem::path utf8ToPath(std::string_view utf8);
+
+// Idempotent, process-wide SIGPIPE suppression or Winsock initialization.
 void initProcessRuntime() noexcept;
 
-// Resolves directory containing the running executable (via /proc/self/exe on Linux).
 [[nodiscard]] std::optional<std::filesystem::path> resolveExecutableDir();
 
-// Deterministically resolves an asset under data/:
-//   1. $SPAMSHERIFF_DATA_DIR/<rel>
-//   2. <exe_dir>/<rel> and <exe_dir>/data/<rel>
-//   3. <exe_dir>/../share/spamsheriff/<rel> and <exe_dir>/../share/spamsheriff/data/<rel>
-//   4. Compile-time dev data directory fallback (SPAMSHERIFF_DEV_DATA_DIR)
-// Accepts either "public_suffix_list.dat" or "data/public_suffix_list.dat".
+// Search the environment override, executable and bundle resources, installed
+// share directory and finally the optional development tree. Accepts "data/".
 [[nodiscard]] std::optional<std::filesystem::path> resolveAssetPath(std::string_view relative_path);
 
-// Deterministically resolves the whodis-gui-engine binary path:
-//   1. $SPAMSHERIFF_WHODIS_ENGINE
-//   2. <exe_dir>/whodis-gui-engine
-//   3. <exe_dir>/../share/spamsheriff/whodis-gui-engine
-//   4. Compile-time build bin directory fallback (SPAMSHERIFF_BUILD_BIN_DIR)
+// Search SPAMSHERIFF_WHODIS_ENGINE, adjacent and installed helpers, then the build tree.
 [[nodiscard]] std::optional<std::filesystem::path> resolveWhodisEnginePath();
 
-// Returns the default runtime state directory ($SPAMSHERIFF_STATE_DIR -> $XDG_DATA_HOME/spamsheriff -> $HOME/.local/share/spamsheriff).
+// SPAMSHERIFF_STATE_DIR overrides the platform's per-user data location.
 [[nodiscard]] std::filesystem::path defaultDataDir();
 
-// Ensures directory exists and applies strict POSIX permissions (default 0700).
+// Reject a symlink or reparse point at the directory being secured.
 [[nodiscard]] bool ensureSecureDir(const std::filesystem::path& dir, unsigned int mode = 0700U);
 
 } // namespace spamsheriff::core

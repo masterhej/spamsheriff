@@ -1,0 +1,13 @@
+{
+  "name": "spamsheriff",
+  "version-semver": "0.2.0",
+  "dependencies": [
+    "sqlite3",
+    "c-ares",
+    "curl",
+    "openssl",
+    "libidn2",
+    "zlib",
+    "libiconv"
+  ]
+}

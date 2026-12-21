@@ -1,74 +1,218 @@
 cmake_minimum_required(VERSION 3.24)
-project(spamsheriff VERSION 0.1.1 LANGUAGES C CXX)
+if((CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin") AND
+    NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+endif()
+project(spamsheriff VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(SPAMSHERIFF_VERSION "${PROJECT_VERSION}" CACHE STRING "SpamSheriff release version")
+set(SPAMSHERIFF_BUNDLE_VERSION "${PROJECT_VERSION}" CACHE STRING "Numeric macOS bundle version")
 option(SPAMSHERIFF_DEV_PATHS "Search the source and build trees for data and Whodis" ON)
+option(SPAMSHERIFF_PORTABLE_LAYOUT "Install the Whodis engine beside the CLI" OFF)
+option(SPAMSHERIFF_FETCH_CARES "Fetch c-ares when no installed package is available" ON)
 
-# Configurable external source paths with environment variable fallbacks
-set(_default_nuski_dir "")
-if(DEFINED ENV{NUSKI_DIR} AND NOT "$ENV{NUSKI_DIR}" STREQUAL "")
-  set(_default_nuski_dir "$ENV{NUSKI_DIR}")
-endif()
-set(NUSKI_DIR "${_default_nuski_dir}" CACHE PATH "Path to the Nuski framework source directory")
-
-set(_default_whodis_dir "")
-if(DEFINED ENV{WHODIS_DIR} AND NOT "$ENV{WHODIS_DIR}" STREQUAL "")
-  set(_default_whodis_dir "$ENV{WHODIS_DIR}")
-endif()
-set(WHODIS_DIR "${_default_whodis_dir}" CACHE PATH "Optional path to the Whodis v2 source directory")
-
-if(NOT NUSKI_DIR OR NOT EXISTS "${NUSKI_DIR}/CMakeLists.txt")
-  message(FATAL_ERROR
-    "NUSKI_DIR is not set or does not contain CMakeLists.txt. "
-    "Pass -DNUSKI_DIR=<path> or set the NUSKI_DIR environment variable.")
-endif()
-
-# Disable Nuski's own tests and gallery before adding subdirectory
+include(FetchContent)
+include(CTest)
+option(SPAMSHERIFF_REQUIRE_PINNED_NUSKI "Skip the sibling Nuski checkout" OFF)
+set(NUSKI_DIR "$ENV{NUSKI_DIR}" CACHE PATH "Path to a Nuski source tree")
+set(NUSKI_SOURCE_DIR "" CACHE PATH "Alternative path to a Nuski source tree")
+set(NUSKI_GIT_TAG "464c14f364ba2ee731b2aba1abafa8856de6d8ae" CACHE STRING "Nuski v0.2.2 revision")
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
-add_subdirectory("${NUSKI_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)
+set(NUSKI_INSTALL OFF CACHE BOOL "" FORCE)
 
-# Warning flags applied exclusively to SpamSheriff targets
-add_library(spamsheriff_warnings INTERFACE)
-if(MSVC)
-  target_compile_options(spamsheriff_warnings INTERFACE /W4)
+set(SPAMSHERIFF_NUSKI_SOURCE_DIR "${NUSKI_DIR}")
+if(NOT SPAMSHERIFF_NUSKI_SOURCE_DIR)
+  set(SPAMSHERIFF_NUSKI_SOURCE_DIR "${NUSKI_SOURCE_DIR}")
+endif()
+if(NOT SPAMSHERIFF_NUSKI_SOURCE_DIR AND NOT SPAMSHERIFF_REQUIRE_PINNED_NUSKI AND
+    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../nuski/CMakeLists.txt")
+  set(SPAMSHERIFF_NUSKI_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../nuski")
+endif()
+if(SPAMSHERIFF_NUSKI_SOURCE_DIR)
+  add_subdirectory("${SPAMSHERIFF_NUSKI_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)
 else()
-  target_compile_options(spamsheriff_warnings INTERFACE -Wall -Wextra -Wpedantic)
+  find_package(Nuski QUIET COMPONENTS core gfx window gpu ui a11y agent)
+  if(Nuski_FOUND AND BUILD_TESTING)
+    # Installed packages may omit the UI test fixture. Fetch just the source
+    # tree in that case, without adding a second copy of the library targets.
+    get_target_property(_includes Nuski::core INTERFACE_INCLUDE_DIRECTORIES)
+    find_path(_nuski_fixtures tests/fixtures/test_sans.ttf
+      HINTS "${Nuski_DIR}/../../.." ${_includes} PATH_SUFFIXES .. share/nuski)
+    set(SPAMSHERIFF_NUSKI_SOURCE_DIR "${_nuski_fixtures}")
+    set(_nuski_subdir SOURCE_SUBDIR tests/fixtures)
+  endif()
+  if(NOT Nuski_FOUND OR (BUILD_TESTING AND NOT SPAMSHERIFF_NUSKI_SOURCE_DIR))
+    FetchContent_Declare(nuski
+      GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
+      GIT_TAG "${NUSKI_GIT_TAG}" ${_nuski_subdir})
+    FetchContent_MakeAvailable(nuski)
+    set(SPAMSHERIFF_NUSKI_SOURCE_DIR "${nuski_SOURCE_DIR}")
+  endif()
 endif()
 
-# System dependencies
-find_package(PkgConfig REQUIRED)
-find_package(Threads REQUIRED)
-pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
-pkg_check_modules(CARES REQUIRED IMPORTED_TARGET libcares)
-pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
-pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
-pkg_check_modules(IDN2 REQUIRED IMPORTED_TARGET libidn2)
-pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
-
-# Optional Whodis v2 Go engine target
-find_program(GO_EXECUTABLE go)
-set(SPAMSHERIFF_WHODIS_ENGINE_OUTPUT "${CMAKE_BINARY_DIR}/bin/whodis-gui-engine")
-if(WHODIS_DIR AND EXISTS "${WHODIS_DIR}/v2/cmd/whodis-gui-engine" AND GO_EXECUTABLE)
-  file(GLOB_RECURSE _whodis_go_sources CONFIGURE_DEPENDS
-    "${WHODIS_DIR}/v2/*.go"
-    "${WHODIS_DIR}/v2/go.mod"
-    "${WHODIS_DIR}/v2/go.sum"
-  )
-  add_custom_command(
-    OUTPUT "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
-    COMMAND "${GO_EXECUTABLE}" build -trimpath -o "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" ./cmd/whodis-gui-engine
-    WORKING_DIRECTORY "${WHODIS_DIR}/v2"
-    DEPENDS ${_whodis_go_sources}
-    COMMENT "Building whodis-gui-engine helper"
-    VERBATIM
-  )
-  add_custom_target(whodis-gui-engine ALL DEPENDS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}")
+add_library(spamsheriff_warnings INTERFACE)
+if(MSVC)
+  target_compile_options(spamsheriff_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8;/permissive->")
 else()
-  message(STATUS "Skipping whodis-gui-engine build (WHODIS_DIR or go not present)")
+  target_compile_options(spamsheriff_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
+endif()
+
+add_library(spamsheriff_deps INTERFACE)
+function(spamsheriff_dependency prefix module)
+  foreach(candidate IN LISTS ARGN)
+    if(TARGET "${candidate}")
+      target_link_libraries(spamsheriff_deps INTERFACE "${candidate}")
+      return()
+    endif()
+  endforeach()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(${prefix} REQUIRED IMPORTED_TARGET "${module}")
+  target_link_libraries(spamsheriff_deps INTERFACE PkgConfig::${prefix})
+endfunction()
+
+find_package(SQLite3 QUIET)
+if(NOT TARGET SQLite::SQLite3 AND NOT TARGET SQLite3::SQLite3)
+  find_package(unofficial-sqlite3 CONFIG QUIET)
+endif()
+spamsheriff_dependency(SQLITE3 sqlite3 SQLite3::SQLite3 SQLite::SQLite3 unofficial::sqlite3::sqlite3)
+find_package(c-ares CONFIG QUIET)
+if(NOT TARGET c-ares::cares AND NOT TARGET c-ares::cares_static)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(CARES QUIET IMPORTED_TARGET libcares)
+  endif()
+  if(NOT TARGET PkgConfig::CARES)
+    if(NOT SPAMSHERIFF_FETCH_CARES)
+      message(FATAL_ERROR "Install c-ares or enable SPAMSHERIFF_FETCH_CARES")
+    endif()
+    set(CARES_STATIC ON CACHE BOOL "" FORCE)
+    set(CARES_SHARED OFF CACHE BOOL "" FORCE)
+    set(CARES_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(CARES_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(CARES_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(cares
+      GIT_REPOSITORY https://github.com/c-ares/c-ares.git
+      GIT_TAG v1.34.5
+      GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(cares)
+  endif()
+endif()
+spamsheriff_dependency(CARES libcares c-ares::cares c-ares::cares_static PkgConfig::CARES cares_static cares)
+find_package(CURL QUIET)
+spamsheriff_dependency(CURL libcurl CURL::libcurl)
+find_package(OpenSSL 3 QUIET)
+if(OpenSSL_FOUND AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
+  target_link_libraries(spamsheriff_deps INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+else()
+  spamsheriff_dependency(OPENSSL "openssl>=3")
+endif()
+find_package(ZLIB QUIET)
+spamsheriff_dependency(ZLIB zlib ZLIB::ZLIB)
+find_package(unofficial-libidn2 CONFIG QUIET)
+if(TARGET unofficial::libidn2::libidn2)
+  target_link_libraries(spamsheriff_deps INTERFACE unofficial::libidn2::libidn2)
+else()
+  find_path(IDN2_INCLUDE_DIR idn2.h)
+  find_library(IDN2_LIBRARY NAMES idn2 libidn2)
+  if(IDN2_INCLUDE_DIR AND IDN2_LIBRARY)
+    target_include_directories(spamsheriff_deps INTERFACE "${IDN2_INCLUDE_DIR}")
+    target_link_libraries(spamsheriff_deps INTERFACE "${IDN2_LIBRARY}")
+  else()
+    spamsheriff_dependency(IDN2 libidn2)
+  endif()
+endif()
+find_package(Iconv QUIET)
+if(Iconv_FOUND AND NOT Iconv_IS_BUILT_IN)
+  target_link_libraries(spamsheriff_deps INTERFACE Iconv::Iconv)
+elseif(NOT Iconv_FOUND)
+  spamsheriff_dependency(ICONV libiconv)
+endif()
+find_package(Threads REQUIRED)
+target_link_libraries(spamsheriff_deps INTERFACE Threads::Threads)
+if(WIN32)
+  target_link_libraries(spamsheriff_deps INTERFACE ws2_32 advapi32 shell32 ole32 psapi)
+  target_compile_definitions(spamsheriff_deps INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
+option(SPAMSHERIFF_BUILD_WHODIS_ENGINE "Build the Whodis Go helper when available" ON)
+option(SPAMSHERIFF_REQUIRE_PINNED_WHODIS "Fetch pinned Whodis when WHODIS_DIR is unset" OFF)
+set(SPAMSHERIFF_PREBUILT_WHODIS_ENGINE "" CACHE FILEPATH "Prebuilt Whodis engine to use instead of Go")
+set(WHODIS_DIR "$ENV{WHODIS_DIR}" CACHE PATH "Optional Whodis source directory")
+set(WHODIS_GIT_TAG "41ac4a27ce92e942e77542b1644ea315a92b9861" CACHE STRING "Whodis revision")
+set(_engine_name "whodis-gui-engine${CMAKE_EXECUTABLE_SUFFIX}")
+set(SPAMSHERIFF_WHODIS_ENGINE_OUTPUT "${CMAKE_BINARY_DIR}/bin/${_engine_name}")
+if(SPAMSHERIFF_PREBUILT_WHODIS_ENGINE)
+  if(NOT EXISTS "${SPAMSHERIFF_PREBUILT_WHODIS_ENGINE}" OR IS_DIRECTORY "${SPAMSHERIFF_PREBUILT_WHODIS_ENGINE}")
+    message(FATAL_ERROR "SPAMSHERIFF_PREBUILT_WHODIS_ENGINE must point to an existing executable")
+  endif()
+  add_custom_target(whodis-gui-engine ALL
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+      "${SPAMSHERIFF_PREBUILT_WHODIS_ENGINE}" "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}"
+    DEPENDS "${SPAMSHERIFF_PREBUILT_WHODIS_ENGINE}"
+    VERBATIM)
+elseif(SPAMSHERIFF_BUILD_WHODIS_ENGINE)
+  find_program(GO_EXECUTABLE go)
+  if(GO_EXECUTABLE AND NOT WHODIS_DIR AND SPAMSHERIFF_REQUIRE_PINNED_WHODIS)
+    FetchContent_Declare(whodis
+      GIT_REPOSITORY https://github.com/masterhej/whodis.git
+      GIT_TAG "${WHODIS_GIT_TAG}" SOURCE_SUBDIR v2)
+    FetchContent_MakeAvailable(whodis)
+    set(WHODIS_DIR "${whodis_SOURCE_DIR}")
+  endif()
+  if(GO_EXECUTABLE AND WHODIS_DIR)
+    set(_go_dir "${WHODIS_DIR}/v2")
+    if(NOT IS_DIRECTORY "${_go_dir}/cmd/whodis-gui-engine")
+      message(FATAL_ERROR "WHODIS_DIR must contain v2/cmd/whodis-gui-engine")
+    endif()
+    file(GLOB_RECURSE _go_sources CONFIGURE_DEPENDS "${_go_dir}/*.go")
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _goos)
+    set(_archs "${CMAKE_SYSTEM_PROCESSOR}")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+      set(_archs "${CMAKE_OSX_ARCHITECTURES}")
+    elseif(WIN32 AND CMAKE_VS_PLATFORM_NAME)
+      set(_archs "${CMAKE_VS_PLATFORM_NAME}")
+    endif()
+    list(LENGTH _archs _arch_count)
+    set(_slices "")
+    foreach(_arch IN LISTS _archs)
+      string(TOLOWER "${_arch}" _goarch)
+      if(_goarch MATCHES "^(x86_64|x64|amd64)$")
+        set(_goarch amd64)
+      elseif(_goarch MATCHES "^(aarch64|arm64)$")
+        set(_goarch arm64)
+      elseif(_goarch MATCHES "^(i.86|x86|win32)$")
+        set(_goarch 386)
+      endif()
+      set(_output "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}")
+      if(_arch_count GREATER 1)
+        set(_output "${CMAKE_BINARY_DIR}/whodis/${_goarch}/${_engine_name}")
+        list(APPEND _slices "${_output}")
+      endif()
+      get_filename_component(_out_dir "${_output}" DIRECTORY)
+      add_custom_command(OUTPUT "${_output}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_out_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E env "GOOS=${_goos}" "GOARCH=${_goarch}"
+          "${GO_EXECUTABLE}" build -trimpath "-ldflags=-s -w" -o "${_output}" ./cmd/whodis-gui-engine
+        WORKING_DIRECTORY "${_go_dir}"
+        DEPENDS ${_go_sources} "${_go_dir}/go.mod" "${_go_dir}/go.sum"
+        VERBATIM)
+    endforeach()
+    if(_slices)
+      find_program(LIPO_EXECUTABLE lipo REQUIRED)
+      add_custom_command(OUTPUT "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+        COMMAND "${LIPO_EXECUTABLE}" -create ${_slices} -output "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}"
+        DEPENDS ${_slices} VERBATIM)
+    endif()
+    add_custom_target(whodis-gui-engine ALL DEPENDS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}")
+  else()
+    message(STATUS "Skipping whodis-gui-engine (Whodis sources or Go unavailable)")
+  endif()
 endif()
 
 # Acyclic module DAG fragments: core -> store -> {parser, net} -> forensics -> dispatch -> cli -> ui
@@ -90,11 +234,15 @@ endif()
 
 # Core library (zero UI dependencies)
 add_library(spamsheriff_core STATIC ${SPAMSHERIFF_CORE_SOURCES})
+if(UNIX)
+  set_target_properties(spamsheriff_core PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP
+    UNITY_BUILD_UNIQUE_ID SPAMSHERIFF_VAULT_UNITY_ID)
+endif()
 target_include_directories(spamsheriff_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_compile_definitions(spamsheriff_core PUBLIC SPAMSHERIFF_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(spamsheriff_core PUBLIC SPAMSHERIFF_VERSION="${SPAMSHERIFF_VERSION}")
 if(SPAMSHERIFF_DEV_PATHS)
   target_compile_definitions(spamsheriff_core PRIVATE
     SPAMSHERIFF_DEV_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
@@ -102,21 +250,11 @@ if(SPAMSHERIFF_DEV_PATHS)
   )
 endif()
 target_link_libraries(spamsheriff_core
-  PUBLIC
-    Nuski::core
-    PkgConfig::SQLITE3
-    PkgConfig::CARES
-    PkgConfig::CURL
-    PkgConfig::OPENSSL
-    PkgConfig::IDN2
-    PkgConfig::ZLIB
-    Threads::Threads
-  PRIVATE
-    spamsheriff_warnings
+  PUBLIC Nuski::core spamsheriff_deps
+  PRIVATE spamsheriff_warnings
 )
 
-# Primary GUI + CLI single binary
-add_executable(spamsheriff
+add_executable(spamsheriff WIN32 MACOSX_BUNDLE
   src/main.cpp
   ${SPAMSHERIFF_UI_SOURCES}
 )
@@ -152,16 +290,92 @@ set_target_properties(spamsheriff-cli PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# Keep the installed tree relocatable, matching the executable-relative lookups in core/paths.cpp.
-install(TARGETS spamsheriff spamsheriff-cli RUNTIME DESTINATION bin)
-if(TARGET whodis-gui-engine)
-  install(PROGRAMS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" DESTINATION bin)
+if(WIN32)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/resources/spamsheriff.ico")
+    target_sources(spamsheriff PRIVATE packaging/resources/spamsheriff.rc)
+    target_include_directories(spamsheriff PRIVATE packaging/resources)
+  endif()
+  if(MSVC)
+    target_link_options(spamsheriff PRIVATE /ENTRY:mainCRTStartup)
+  endif()
+elseif(APPLE)
+  set_target_properties(spamsheriff PROPERTIES
+    OUTPUT_NAME SpamSheriff
+    MACOSX_BUNDLE_BUNDLE_NAME SpamSheriff
+    MACOSX_BUNDLE_GUI_IDENTIFIER com.cyberfracture.spamsheriff
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${SPAMSHERIFF_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${SPAMSHERIFF_BUNDLE_VERSION}"
+  )
+  set(SPAMSHERIFF_MACOS_ICON "" CACHE FILEPATH "Optional SpamSheriff bundle icon (.icns)")
+  if(SPAMSHERIFF_MACOS_ICON)
+    get_filename_component(_icon "${SPAMSHERIFF_MACOS_ICON}" NAME)
+    target_sources(spamsheriff PRIVATE "${SPAMSHERIFF_MACOS_ICON}")
+    set_source_files_properties("${SPAMSHERIFF_MACOS_ICON}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    set_target_properties(spamsheriff PROPERTIES MACOSX_BUNDLE_ICON_FILE "${_icon}")
+  endif()
+  file(GLOB_RECURSE _assets CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "data/*")
+  foreach(_asset IN LISTS _assets)
+    get_filename_component(_folder "${_asset}" DIRECTORY)
+    target_sources(spamsheriff PRIVATE "${_asset}")
+    set_source_files_properties("${_asset}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/${_folder}")
+  endforeach()
 endif()
+
+install(TARGETS spamsheriff spamsheriff-cli BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 install(DIRECTORY data/ DESTINATION share/spamsheriff/data)
+if(TARGET whodis-gui-engine)
+  if(APPLE)
+    set(_engine_stage "$<TARGET_BUNDLE_DIR:spamsheriff>/Contents/Helpers")
+    install(PROGRAMS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" DESTINATION "SpamSheriff.app/Contents/Helpers")
+  elseif(WIN32 AND CMAKE_CONFIGURATION_TYPES)
+    set(_engine_stage "$<TARGET_FILE_DIR:spamsheriff>")
+  endif()
+  if(_engine_stage)
+    # Refresh the helper even when the GUI didn't need to relink.
+    add_custom_target(stage-whodis ALL
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${_engine_stage}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" "${_engine_stage}/"
+      VERBATIM)
+    add_dependencies(stage-whodis whodis-gui-engine)
+    add_dependencies(spamsheriff stage-whodis)
+    add_dependencies(spamsheriff-cli stage-whodis)
+  else()
+    add_dependencies(spamsheriff whodis-gui-engine)
+    add_dependencies(spamsheriff-cli whodis-gui-engine)
+  endif()
+  if(WIN32 OR SPAMSHERIFF_PORTABLE_LAYOUT)
+    install(PROGRAMS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" DESTINATION bin)
+  elseif(NOT APPLE)
+    install(PROGRAMS "${SPAMSHERIFF_WHODIS_ENGINE_OUTPUT}" DESTINATION libexec/spamsheriff)
+  endif()
+endif()
+
+if(UNIX AND NOT APPLE)
+  foreach(_name IN ITEMS spamsheriff com.cyberfracture.spamsheriff)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/${_name}.desktop")
+      install(FILES "packaging/linux/${_name}.desktop" DESTINATION share/applications)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/${_name}.metainfo.xml")
+      install(FILES "packaging/linux/${_name}.metainfo.xml" DESTINATION share/metainfo)
+    endif()
+  endforeach()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/assets/spamsheriff-icon.png")
+    install(FILES docs/assets/spamsheriff-icon.png DESTINATION share/icons/hicolor/512x512/apps
+      RENAME spamsheriff.png)
+  endif()
+  install(FILES LICENSE DESTINATION share/licenses/spamsheriff)
+endif()
 
 # Tests
-include(CTest)
 if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(TARGET Python3::Interpreter)
+    set(SPAMSHERIFF_PYTHON_EXE "$<TARGET_FILE:Python3::Interpreter>")
+  elseif(WIN32)
+    set(SPAMSHERIFF_PYTHON_EXE python)
+  else()
+    set(SPAMSHERIFF_PYTHON_EXE python3)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store.cpp")
     add_executable(test_store tests/test_store.cpp)
     target_link_libraries(test_store PRIVATE spamsheriff_core spamsheriff_warnings)
