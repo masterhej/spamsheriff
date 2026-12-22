@@ -1237,8 +1237,9 @@ void testSmtpPoolLoopback() {
         dispatch::SmtpPoolOptions opts;
         opts.tls.ca_pem = cert.cert_pem;
         opts.tls.verify_hostname = "mail.test.local";
-        opts.connect_timeout = std::chrono::milliseconds(1500);
-        opts.command_timeout = std::chrono::milliseconds(1500);
+        // Windows loopback TCP retries SYN for ~2s before reporting WSAECONNREFUSED.
+        opts.connect_timeout = std::chrono::milliseconds(5000);
+        opts.command_timeout = std::chrono::milliseconds(2500);
         dispatch::SmtpPool pool(reactor, opts);
 
         auto verifySync = [&](const core::ProfileRecord& p, std::string secret) {
