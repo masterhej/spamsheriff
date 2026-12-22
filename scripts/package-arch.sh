@@ -19,6 +19,8 @@ stage_linux
 mkdir -p "$prefix/lib"
 mv "$prefix/libexec/spamsheriff" "$prefix/lib/"
 rmdir "$prefix/libexec"
+strip --strip-unneeded "$prefix/bin/spamsheriff" "$prefix/bin/spamsheriff-cli"
+test "$("$prefix/bin/spamsheriff-cli" --version)" = "SpamSheriff $version"
 for exe in "$prefix/bin/spamsheriff" "$prefix/bin/spamsheriff-cli" \
     "$prefix/lib/spamsheriff/whodis-gui-engine"; do
     test -x "$exe"
@@ -27,7 +29,16 @@ for exe in "$prefix/bin/spamsheriff" "$prefix/bin/spamsheriff-cli" \
         echo "Unexpected systemd or Qt dependency in $exe" >&2
         exit 1
     fi
+    sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p' "$work/dynamic" >> "$work/needed"
 done
+
+# Arch provides versioned sonames. A build linked to libssl.so.3 needs
+# that ABI even when the default openssl package has moved on to .so.4.
+sed -nE 's/^(libssl|libcrypto|libstdc\+\+|libgcc_s)\.so\.([0-9]+)$/depend = \1.so=\2-64/p' \
+    "$work/needed" | sort -u > "$work/abi-deps"
+if grep -q '^libcares\.so\.' "$work/needed"; then
+    echo 'depend = c-ares' >> "$work/abi-deps"
+fi
 
 cd "$appdir"
 find usr -type f -printf '%s\n' > "$work/sizes"
@@ -43,15 +54,15 @@ packager = SpamSheriff
 size = $size
 arch = $arch
 license = AGPL-3.0-only
-depend = gcc-libs
 depend = glibc
 depend = hicolor-icon-theme
 depend = sqlite
-depend = c-ares
 depend = curl
-depend = openssl
 depend = libidn2
 depend = zlib
+PKGINFO
+cat "$work/abi-deps" >>.PKGINFO
+cat >>.PKGINFO <<'PKGINFO'
 optdepend = wayland: Wayland window support
 optdepend = libxcb: X11 window support
 optdepend = libxkbcommon: Keyboard layout support
