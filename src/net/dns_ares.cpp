@@ -5,6 +5,11 @@
 #include "net/cidr_trie.h"
 #include "net/platform_socket.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include <ares.h>
 #include <nuski/core/json.h>
 

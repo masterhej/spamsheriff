@@ -5,7 +5,6 @@
 #include "dispatch/arf_builder.h"
 #include "mocks/loopback_servers.h"
 #include "mocks/mock_dns.h"
-#include "test_platform.h"
 #include "ui/app_shell.h"
 #include "ui/inspector_tabs.h"
 #include "ui/paste_drawer.h"
@@ -22,6 +21,8 @@
 #include <nuski/ui/a11y_observer.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/input.h>
+
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>

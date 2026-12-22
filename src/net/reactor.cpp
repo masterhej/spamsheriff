@@ -13,7 +13,9 @@
 #include <unordered_set>
 #include <utility>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>

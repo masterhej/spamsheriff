@@ -1,8 +1,6 @@
 #pragma once
 
-#ifdef _WIN32
-#include <winsock2.h>
-#else
+#ifndef _WIN32
 #include <sys/socket.h>
 #endif
 
@@ -16,8 +14,9 @@
 namespace spamsheriff::net {
 
 #ifdef _WIN32
-using NativeSocket = SOCKET;
-inline constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
+// Avoid leaking <winsock2.h> / <windows.h> macros (e.g. IN, OUT) through public headers.
+using NativeSocket = std::uintptr_t;
+inline constexpr NativeSocket kInvalidSocket = ~static_cast<NativeSocket>(0);
 #else
 using NativeSocket = int;
 inline constexpr NativeSocket kInvalidSocket = -1;

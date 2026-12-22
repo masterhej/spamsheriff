@@ -7,13 +7,17 @@
 #include <openssl/ssl.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mswsock.h>
 #include <wincrypt.h>
-#include <ws2tcpip.h>
+#include <type_traits>
 #ifdef _MSC_VER
 #pragma comment(lib, "crypt32.lib")
 #endif
+static_assert(std::is_same_v<spamsheriff::net::NativeSocket, SOCKET>);
+static_assert(spamsheriff::net::kInvalidSocket == INVALID_SOCKET);
 #else
 #include <arpa/inet.h>
 #include <cerrno>

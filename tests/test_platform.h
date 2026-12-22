@@ -4,9 +4,20 @@
 #include "net/platform_socket.h"
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mstcpip.h>
 #include <psapi.h>
+#ifdef IN
+#undef IN
+#endif
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef ERROR
+#undef ERROR
+#endif
 #else
 #include <fcntl.h>
 #include <netinet/in.h>
