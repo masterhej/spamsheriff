@@ -1524,7 +1524,19 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
     TargetPolicyEngine engine;
     std::string err;
     CHECK(engine.loadDefaults(&err));
-    CHECK(engine.verifiedOperatorCount() >= 130U);
+    CHECK(engine.verifiedOperatorCount() >= 202U);
+    CHECK(engine.manualChannels().size() >= 15U);
+    CHECK(!engine.findVerifiedOperator("reportphishing@apwg.org", "apwg.org", 0));
+    CHECK(!engine.findVerifiedOperator("support@resend.com", "resend.com", 0));
+    CHECK(!engine.findVerifiedOperatorByOrgName("NotHostHatchLookalike"));
+    CHECK(engine.findVerifiedOperatorByOrgName("HostHatch LLC"));
+    for (const auto& entry : engine.operators()) {
+        if (!entry.source_url.empty()) {
+            CHECK(entry.source_url.starts_with("https://"));
+            CHECK(!entry.report_guidance.empty());
+            CHECK(!entry.abuse_email.empty() || entry.webform_url.starts_with("https://"));
+        }
+    }
     const auto check_route = [&](const char* domain, uint32_t asn, const char* expected) {
         const auto* op = engine.findVerifiedOperator({}, domain, asn);
         CHECK(op != nullptr && op->abuse_email == expected);
@@ -1533,6 +1545,10 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         check_route(domain, 0U, "abuse@outlook.com");
     }
     check_route("protection.outlook.com", 0U, "abuse@microsoft.com");
+    check_route("sendingservice.net", 0U, "abuse@sendingservice.net");
+    check_route("mxroute.com", 0U, "abuse@mxroute.com");
+    check_route("tenant.webflow.io", 0U, "abuse@webflow.com");
+    check_route("netcup.de", 0U, "abuse@netcup.de");
     check_route("amazonses.com", 0U, "email-abuse@amazon.com");
     check_route("amazonaws.com", 0U, "abuse@amazonaws.com");
     check_route("mktomail.com", 0U, "abuse@marketo.com");
@@ -1796,6 +1812,39 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         CHECK(sg_res.eligible);
         CHECK((sg_res.record.eligibility_flags & EligibilityFlags::kFlagVerifiedOperatorExempt) != 0ULL);
 
+        // A platform suffix identifies the site operator, not the owner of a tenant mailbox.
+        CHECK(engine.findVerifiedOperator({}, "shop.webflow.io", 0U) != nullptr);
+        CHECK(engine.findVerifiedContact("abuse@shop.webflow.io") == nullptr);
+        CHECK(engine.findVerifiedContact("Abuse@Webflow.com") != nullptr);
+        auto tenant = makeValidCandidate();
+        tenant.resource_asn = 0;
+        tenant.fallback_contact = "abuse@shop.webflow.io";
+        tenant.contact_mx.mx_ips = {"185.220.101.99"};
+        const auto tenant_result = engine.evaluateCandidate(in, tenant);
+        CHECK(!tenant_result.eligible);
+        CHECK(containsStr(tenant_result.why_held, "LISTWASH_SELF_HOSTED_HOLD"));
+        CHECK((tenant_result.record.eligibility_flags & EligibilityFlags::kFlagVerifiedOperatorExempt) == 0ULL);
+
+        auto special = makeValidCandidate();
+        special.resource_asn = 0;
+        special.fallback_contact = "abuse@hivelocity.net";
+        const auto needs_review = engine.evaluateCandidate(in, special);
+        CHECK(needs_review.record.decision_state == DecisionState::ReviewHold);
+        CHECK(containsStr(needs_review.why_held, "PROVIDER_SUBMISSION_REVIEW"));
+        CHECK(!needs_review.auto_send_allowed);
+        special.fallback_contact.clear();
+        special.whodis = WhodisResult{};
+        special.whodis->ok = true;
+        special.whodis->org_name = "Time4VPS";
+        const auto portal = engine.evaluateCandidate(in, special);
+        CHECK(portal.record.abuse_contact == "https://www.time4vps.com/abuse-report/");
+        CHECK(portal.record.contact_kind == ContactKind::WebformDossier);
+        CHECK(!portal.auto_send_allowed);
+        special.whodis->abuse_emails = {"abuse@time4vps.com"};
+        CHECK(engine.evaluateCandidate(in, special).record.contact_kind != ContactKind::WebformDossier);
+        special.whodis->abuse_emails = {"abuse@hostgator.com"};
+        CHECK(engine.evaluateCandidate(in, special).record.abuse_contact == "https://newfold.com/abuse");
+
         // 42b: Unverified self-hosted desk on spammer domain ("snowshoe.xyz") -> LISTWASH_SELF_HOSTED_HOLD!
         auto lw_dom = makeValidCandidate();
         lw_dom.resource_asn = 64512;
@@ -1966,7 +2015,17 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         CHECK(!bulk_reg.eligible);
         CHECK(containsStr(bulk_reg.why_held, "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD"));
 
-        // With phishing indicator -> Registrar auto-qualifies!
+        auto unrelated = base_msg;
+        unrelated.parser_warnings.push_back("html_smuggling_max_bytes_exceeded");
+        ExtractedUrl lookalike;
+        lookalike.host_ascii = "elsewhere.example";
+        lookalike.is_homoglyph = true;
+        unrelated.urls.push_back(lookalike);
+        in.message = &unrelated;
+        CHECK(!engine.evaluateCandidate(in, reg).eligible);
+        in.message = &base_msg;
+
+        // Explicit phishing assessment, independent of parser warnings.
         in.is_phishing_or_malware = true;
         const auto phish_reg = engine.evaluateCandidate(in, reg);
         CHECK(phish_reg.eligible);
@@ -2439,6 +2498,17 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         CHECK(m365_bad.record.evidence_class == EvidenceClass::ClassC_Unauthenticated);
         CHECK(containsStr(m365_bad.why_held, "CLASS_C_UNAUTHENTICATED_REJECTED"));
 
+        in_esp.auth.spf_verdict = AuthVerdict::Pass;
+        in_esp.auth.spf_domain = "sender-unrelated.example";
+        DkimSignatureInfo unrelated_sig;
+        unrelated_sig.verdict = AuthVerdict::Pass;
+        unrelated_sig.domain_d = "sender-unrelated.example";
+        in_esp.auth.dkim_verdict = AuthVerdict::Pass;
+        in_esp.auth.dkim_sigs = {unrelated_sig};
+        CHECK(!engine.evaluateCandidate(in_esp, m365_spoofed).eligible);
+        in_esp.auth.dkim_sigs.front().domain_d = "tenant.onmicrosoft.com";
+        CHECK(engine.evaluateCandidate(in_esp, m365_spoofed).eligible);
+
         // 51c: Gate 2 stays strictly <= 48h (5-day-old spam is STILL held & auto_send_allowed == false!)
         auto in_5d = makeBaselineInput(base_msg, base_chain);
         in_5d.evaluation_time_utc = base_chain.arrival_date_utc + (5LL * 86400LL);
@@ -2588,6 +2658,28 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         CHECK(pb_res.eligible);
         CHECK(pb_res.record.contact_kind == ContactKind::WebformDossier);
         CHECK(pb_res.record.abuse_contact == "https://porkbun.com/abuse");
+        for (const auto& [contact, portal] : std::vector<std::pair<std::string, std::string>>{
+                 {"abuse@globaldomaingroup.com", "https://globaldomaingroup.com/report-abuse"},
+                 {"ABUSE@KEY-SYSTEMS.NET", "https://abuse.cleandns.space/keysystems"},
+                 {"abusecomplaints@markmonitor.com", "https://corp.markmonitor.com/domain/ui/abuse-report"}}) {
+            auto reg = pb_reg;
+            reg.whodis = WhodisResult{};
+            reg.whodis->ok = true;
+            reg.whodis->abuse_emails = {contact};
+            reg.fallback_contact.clear();
+            reg.contact_mx = {};
+            const auto evaluated = engine.evaluateCandidate(in_pb, reg);
+            CHECK(evaluated.eligible);
+            CHECK(!evaluated.auto_send_allowed);
+            CHECK(evaluated.record.contact_kind == ContactKind::WebformDossier);
+            CHECK(evaluated.record.abuse_contact == portal);
+            auto* op = engine.findVerifiedOperator(portal, {}, 0U);
+            CHECK(op && op->webform_only && !op->report_guidance.empty());
+        }
+        CHECK(engine.canonicalAbuseEmail("Abuse@messaging.microsoft.com") == "abuse@microsoft.com");
+        CHECK(engine.canonicalAbuseEmail("abuse@outlook.com") == "abuse@outlook.com");
+        CHECK(engine.canonicalAbuseEmail("abuse@messaging.microsoft.com.example") ==
+              "abuse@messaging.microsoft.com.example");
         ++g_cases_passed;
     }
 }

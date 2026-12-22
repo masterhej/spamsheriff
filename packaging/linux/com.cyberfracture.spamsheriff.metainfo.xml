@@ -6,7 +6,7 @@
   <name>SpamSheriff</name>
   <summary>Trace spam and prepare abuse reports</summary>
   <developer id="com.cyberfracture">
-    <name>Cyberfracture</name>
+    <name>Aleksandr Oreshkin</name>
   </developer>
   <description>
     <p>Inspect raw email, follow the delivery route and identify the network
@@ -23,10 +23,11 @@
     <binary>spamsheriff</binary>
     <binary>spamsheriff-cli</binary>
   </provides>
-  <url type="homepage">https://cyberfracture.com/software/spamsheriff</url>
+  <url type="homepage">https://cyberfracture.com/software/spamsheriff/</url>
   <url type="bugtracker">https://github.com/masterhej/spamsheriff/issues</url>
   <url type="vcs-browser">https://github.com/masterhej/spamsheriff</url>
   <releases>
+    <release version="0.3.0" type="stable" date="2026-12-22"/>
     <release version="0.2.0" type="stable" date="2026-12-21"/>
   </releases>
   <content_rating type="oars-1.1"/>

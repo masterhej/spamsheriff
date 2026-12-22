@@ -385,7 +385,16 @@ bool isDirectRecipientHeader(std::string_view name_lower) noexcept {
            name_lower == "envelope-to" ||
            name_lower == "x-forwarded-to" ||
            name_lower == "x-delivered-to" ||
-           name_lower == "x-envelope-to";
+           name_lower == "x-envelope-to" ||
+           name_lower == "x-alidm-rcptto" ||
+           name_lower == "x-failed-recipients" ||
+           name_lower == "original-recipient" ||
+           name_lower == "final-recipient";
+}
+
+bool isRecipientHeader(std::string_view name) noexcept {
+    return isDirectRecipientHeader(name) || name == "to" || name == "cc" || name == "bcc" ||
+           name == "resent-to" || name == "resent-cc" || name == "resent-bcc";
 }
 
 bool isPreservedEspHeader(std::string_view name_lower) noexcept {
@@ -418,7 +427,10 @@ struct IdentityNeedles {
     std::vector<std::string> raw_lower_identities;
 };
 
-IdentityNeedles buildStrictIdentityNeedles(const std::vector<core::UserIdentityRecord>& identities) {
+IdentityNeedles buildStrictIdentityNeedles(
+    const std::vector<core::UserIdentityRecord>& identities,
+    std::string_view raw_email = {},
+    std::string_view original_rcpt_to = {}) {
     IdentityNeedles result;
 
     auto addDerivatives = [&](std::string_view token_raw) {
@@ -506,6 +518,31 @@ IdentityNeedles buildStrictIdentityNeedles(const std::vector<core::UserIdentityR
         if (trimAscii(id.display_name).size() >= 3U) {
             addDerivatives(id.display_name);
         }
+    }
+
+    // A message may have arrived through an unconfigured alias. Match the full
+    // mailbox only, since common local parts such as "info" also occur in URLs.
+    if (!original_rcpt_to.empty()) addDerivatives(original_rcpt_to);
+    if (!raw_email.empty()) {
+        std::vector<std::string> recipients;
+        for (const auto& h : splitRawHeaders(raw_email).headers) {
+            if (!isRecipientHeader(h.name_lower)) continue;
+            auto value = raw_email.substr(h.colon_offset + 1, h.offset + h.length - h.colon_offset - 1);
+            // Bound derivative generation for large mailing lists. Strict Privacy
+            // masks the recipient headers even when no usable mailbox is found.
+            while (!value.empty() && recipients.size() < 8) {
+                const auto end = value.find_first_of(" \t\r\n<>,;\"");
+                const auto token = value.substr(0, end);
+                const auto at = token.find('@');
+                if (at != token.npos && at > 0 && at + 1 < token.size() && token.size() <= 254) {
+                    pushUniqueNonEmpty(recipients, std::string(token));
+                }
+                if (end == value.npos) break;
+                value.remove_prefix(end + 1);
+            }
+            if (recipients.size() >= 8) break;
+        }
+        for (const auto& mailbox : recipients) addDerivatives(mailbox);
     }
 
     // Sort longest-first so full emails/hashes match before shorter local-part substrings.
@@ -721,10 +758,9 @@ std::string scrubTrackingQueryTokens(std::string_view input, std::size_t* count)
                 ++val_end;
             }
             next.append(cur.substr(pos, val_start - pos));
-            if (val_end > val_start &&
-                std::string_view(cur).substr(val_start, val_end - val_start) != kRedactedToken) {
+            if (val_end > val_start) {
                 next.append(kRedactedToken);
-                if (count != nullptr) {
+                if (count != nullptr && std::string_view(cur).substr(val_start, val_end - val_start) != kRedactedToken) {
                     ++(*count);
                 }
             }
@@ -1027,11 +1063,9 @@ std::string mungeStrictMimeEntity(
         }
 
         std::string hdr_out;
-        if (isPreservedEspHeader(h.name_lower)) {
-            hdr_out = normalizeToCrlfNoNul(raw_hdr);
-        } else if (h.name_lower == "received") {
+        if (h.name_lower == "received") {
             hdr_out = normalizeToCrlfNoNul(redactReceivedForClause(raw_hdr, needles, redactions));
-        } else if (isDirectRecipientHeader(h.name_lower)) {
+        } else if (isRecipientHeader(h.name_lower)) {
             const std::string_view hdr_name = raw_entity.substr(h.offset, h.colon_offset - h.offset);
             hdr_out = std::string(hdr_name) + ": " + std::string(kRedactedEmail) + "\r\n";
             if (redactions != nullptr) {
@@ -1448,13 +1482,14 @@ std::string PrivacyMunger::redactTextIdentities(
     return redactWithNeedles(text, needles, kRedactedToken, true, redaction_count);
 }
 
-MungeResult PrivacyMunger::munge(
+namespace {
+
+MungeResult mungeWithNeedles(
     std::string_view raw_email,
     const core::AuthSummary& auth,
-    const std::vector<core::UserIdentityRecord>& identities,
+    const IdentityNeedles& needles,
     std::optional<core::MungeMode> requested_mode) {
     MungeResult result;
-    const IdentityNeedles needles = buildStrictIdentityNeedles(identities);
     // ARC alone does not authorize sending a potentially identifying raw body.
     if (!hasValidDkim(auth)) {
         result.effective_mode = core::MungeMode::StrictPrivacy;
@@ -1464,7 +1499,7 @@ MungeResult PrivacyMunger::munge(
     }
 
     if (result.effective_mode == core::MungeMode::DkimSafe) {
-        result.protected_signed_headers = computeSignedHeaderUnion(auth, raw_email);
+        result.protected_signed_headers = PrivacyMunger::computeSignedHeaderUnion(auth, raw_email);
         const SplitMessage split = splitRawHeaders(raw_email);
 
         std::string new_headers;
@@ -1567,6 +1602,147 @@ MungeResult PrivacyMunger::munge(
     return result;
 }
 
+bool isMailRole(core::TargetRole role) {
+    using enum core::TargetRole;
+    return role == OriginNetwork || role == OriginAsn || role == EspOperator || role == CompromisedHost;
+}
+
+std::string decodedHeader(const SplitMessage& split, std::string_view name) {
+    for (const auto& h : split.headers) {
+        if (h.name_lower != name) continue;
+        const auto value = split.header_block.substr(h.colon_offset + 1, h.offset + h.length - h.colon_offset - 1);
+        return core::stripCrLf(parser::decodeRfc2047(unfoldValue(value)));
+    }
+    return {};
+}
+
+// A mail-system reference is a lead for that operator, never attribution
+// evidence. Accept GUIDs only, and only in a Microsoft delivery report.
+std::string networkMessageId(const ArfRequest& req, const SplitMessage& split) {
+    if (!isMailRole(req.target_role) || !req.chain.trusted_ingress ||
+        !(equalsIgnoreCase(req.abuse_to, "abuse@microsoft.com") ||
+          equalsIgnoreCase(req.abuse_to, "abuse@outlook.com"))) return {};
+    const auto id = decodedHeader(split, "x-ms-exchange-crosstenant-network-message-id");
+    if (id.size() != 36) return {};
+    for (std::size_t i = 0; i < id.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? id[i] != '-' : !std::isxdigit(static_cast<unsigned char>(id[i]))) return {};
+    }
+    return id;
+}
+
+std::string_view roleDescription(core::TargetRole role) {
+    using enum core::TargetRole;
+    switch (role) {
+        case OriginNetwork: return "Sending network";
+        case OriginAsn: return "Sending network operator";
+        case EspOperator: return "Email service";
+        case CompromisedHost: return "Sending host";
+        case UrlShortener: return "URL shortener";
+        case SaasBackend: return "Platform or account provider";
+        case CdnOperator: return "Content delivery network";
+        case HostingProvider: return "Website host";
+        case AuthoritativeDns: return "Authoritative DNS provider";
+        case Registrar: return "Domain registrar";
+    }
+    return "Operator";
+}
+
+// Mail transport, website delivery and DNS are different relationships.
+// Do not imply a redirect was followed, a page was visited or a desk was notified.
+std::string chainSummary(const ArfRequest& req, const IdentityNeedles& needles) {
+    using enum core::TargetRole;
+    if (!req.chain.enabled) return {};
+    std::ostringstream out;
+    out << "Report chain\n";
+    const auto here = req.target_role;
+    const auto has = [&](core::TargetRole role) {
+        return here == role || std::ranges::find(req.chain.roles, role) != req.chain.roles.end();
+    };
+    const auto stage = [&](std::string_view label, bool selected, std::string_view detail) {
+        out << "  " << label;
+        if (selected) out << " [your role: " << roleDescription(here) << "]";
+        out << " - " << detail << "\n";
+    };
+    const auto clean = [&](std::string_view value) {
+        return redactWithNeedles(core::sanitizeUtf8(core::stripCrLf(trimAscii(value))),
+                                 needles, kRedactedToken, true, nullptr);
+    };
+    const bool mail = isMailRole(here);
+    if (req.chain.delivery_notice) {
+        stage("Mail", false, "Delivery notice with an embedded message. Original sender unconfirmed.");
+    } else if (mail && req.chain.trusted_ingress && !req.source_ip.empty()) {
+        std::string peer = "SMTP peer " + clean(req.source_ip);
+        if (req.source_asn > 0) peer += " (AS" + std::to_string(req.source_asn) + ")";
+        if (!req.queue_id.empty()) peer += ", receiving queue " + clean(req.queue_id);
+        stage("Mail", true, peer);
+    } else if (mail) {
+        stage("Mail", true, "Sending hop unconfirmed. Review the supplied headers.");
+    } else {
+        stage("Mail", false, req.arrival_time_utc > 0
+            ? "Message time " + formatRfc5322UtcDate(req.arrival_time_utc)
+            : "Unwanted message referencing the resource below.");
+    }
+    if (req.chain.link_hosts) {
+        out << "  Links - " << req.chain.link_hosts
+            << (req.chain.link_hosts == 1 ? " distinct host" : " distinct hosts") << " in the message.\n";
+    }
+    // Show only the selected desk's evidence. Other stages may concern
+    // different links and do not establish a path between those links.
+    const auto resource = [&](core::TargetRole role, std::string_view label, std::string_view context) {
+        if (!has(role)) return;
+        std::string scope;
+        if (here == role) {
+            scope = clean(req.reported_domain);
+            if ((role == HostingProvider || role == CdnOperator) && !req.target_host_ip.empty()) {
+                if (!scope.empty()) scope += " at ";
+                scope += clean(req.target_host_ip);
+            }
+        }
+        stage(label, here == role, scope.empty() ? context : std::string_view(scope));
+    };
+    resource(UrlShortener, "Redirect", "Short link in the message.");
+    resource(SaasBackend, "Platform", "Service account or hosted content.");
+    resource(CdnOperator, "Web delivery", "CDN for a linked site.");
+    resource(HostingProvider, "Website", "Hosting for a linked site.");
+    resource(AuthoritativeDns, "DNS", "Name service for a reported domain.");
+    resource(Registrar, "Registration", "Registration of a reported domain.");
+    auto result = out.str();
+    result.pop_back();
+    return result;
+}
+
+std::string_view investigationRequest(const ArfRequest& req) {
+    if (!req.action_requested.empty()) return req.action_requested;
+    using enum core::TargetRole;
+    switch (req.target_role) {
+        case HostingProvider:
+            return "Please check the listed website on your network and review its use in unwanted email.";
+        case CdnOperator:
+            return "Please review the URLs served through your network and forward the evidence to the site operator.";
+        case Registrar:
+        case AuthoritativeDns:
+            return "Please review the registered domain for evidence of DNS abuse under your policy.";
+        case SaasBackend:
+        case UrlShortener:
+            return "Please investigate the use of the identified resource in unwanted email.";
+        case CompromisedHost:
+            return "Please check the sending system for a compromised account or application.";
+        default:
+            return "Please use the delivery time and headers to identify and review the sending account.";
+    }
+}
+
+} // namespace
+
+MungeResult PrivacyMunger::munge(
+    std::string_view raw_email,
+    const core::AuthSummary& auth,
+    const std::vector<core::UserIdentityRecord>& identities,
+    std::optional<core::MungeMode> requested_mode) {
+    return mungeWithNeedles(raw_email, auth, buildStrictIdentityNeedles(identities, raw_email), requested_mode);
+}
+
 // --- ArfBuilder ---
 
 ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
@@ -1583,11 +1759,8 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     res.original_sha256 = core::sha256Hex(req.raw_original_email);
 
     // Dual-mode privacy munging.
-    const MungeResult munge_res = PrivacyMunger::munge(
-        req.raw_original_email,
-        req.auth,
-        req.user_identities,
-        req.requested_munge_mode);
+    const auto needles = buildStrictIdentityNeedles(req.user_identities, req.raw_original_email, req.original_rcpt_to);
+    const auto munge_res = mungeWithNeedles(req.raw_original_email, req.auth, needles, req.requested_munge_mode);
     res.effective_munge_mode = munge_res.effective_mode;
     res.pii_in_signed_region = munge_res.pii_in_signed_region;
 
@@ -1644,9 +1817,7 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     }
     res.arf_message_id = msg_id;
 
-    const IdentityNeedles needles = buildStrictIdentityNeedles(req.user_identities);
-
-    // Normalize per-target scope fields for role-aware Subject, Part 1 brief, and Part 2 ARF.
+    // Normalize per-target scope for the brief and feedback report.
     const std::string clean_source_ip = core::stripCrLf(trimAscii(req.source_ip));
     const std::string clean_host_ip = core::stripCrLf(trimAscii(req.target_host_ip));
     const std::string clean_resource = core::stripCrLf(trimAscii(req.reported_resource));
@@ -1672,9 +1843,7 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     for (const auto& d : req.reported_domains) {
         pushDomainUnique(d);
     }
-    const std::string primary_domain =
-        all_reported_domains.empty() ? std::string{} : all_reported_domains.front();
-
+    const auto enclosed = splitRawHeaders(res.part3_payload);
     const bool is_hosting_role =
         req.target_role == core::TargetRole::HostingProvider ||
         req.target_role == core::TargetRole::CdnOperator;
@@ -1701,27 +1870,30 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
         if (!req.target_operator.empty()) {
             p1 << "Operator: " << core::stripCrLf(core::sanitizeUtf8(req.target_operator)) << "\r\n";
         }
-        p1 << "Responsibility Role: " << core::toString(req.target_role) << "\r\n";
+        p1 << "Responsibility Role: " << roleDescription(req.target_role) << "\r\n";
+        if (req.chain.enabled) p1 << "\r\n" << chainSummary(req, needles) << "\r\n\r\n";
         p1 << "Feedback-Type: " << core::stripCrLf(req.feedback_type) << "\r\n";
         p1 << "Case-ID: " << case_id_display << "\r\n";
         p1 << "Incidents: " << std::max<uint32_t>(1U, req.incident_count) << "\r\n";
         if (req.arrival_time_utc > 0) {
             p1 << "Arrival-Time (UTC): " << formatRfc5322UtcDate(req.arrival_time_utc) << "\r\n";
         }
+        if (req.chain.delivery_notice) {
+            p1 << "Concern: A delivery notice returned a message referencing this resource. "
+                  "Please review the embedded content.\r\n";
+        }
         if (is_hosting_role) {
             if (!clean_host_ip.empty()) {
                 p1 << "Reported-Host-IP: " << clean_host_ip << "\r\n";
             }
+            for (const auto& ip : req.target_host_ips) {
+                if (!ip.empty() && ip != clean_host_ip)
+                    p1 << "Reported-Host-IP: " << core::stripCrLf(ip) << "\r\n";
+            }
             for (const auto& d : all_reported_domains) {
                 p1 << "Reported-Domain: " << d << "\r\n";
             }
-            if (!clean_source_ip.empty()) {
-                p1 << "Email-Injection-IP: " << clean_source_ip;
-                if (req.source_asn > 0) {
-                    p1 << " (AS" << req.source_asn << ")";
-                }
-                p1 << "\r\n";
-            }
+            if (!req.chain.delivery_notice) p1 << "Concern: Unwanted email references this website. Please investigate the web resource.\r\n";
         } else if (is_domain_or_saas_role) {
             for (const auto& d : all_reported_domains) {
                 p1 << "Reported-Domain: " << d << "\r\n";
@@ -1733,14 +1905,9 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
                    << (resource_is_http_url ? defangUrl(scrubbed_res) : scrubbed_res)
                    << "\r\n";
             }
-            if (!clean_source_ip.empty()) {
-                p1 << "Email-Injection-IP: " << clean_source_ip;
-                if (req.source_asn > 0) {
-                    p1 << " (AS" << req.source_asn << ")";
-                }
-                p1 << "\r\n";
-            }
-        } else {
+            if (!req.chain.delivery_notice) p1 << "Concern: This resource was identified in an email reported as unwanted.\r\n";
+        } else if (!req.chain.delivery_notice) {
+            p1 << "Concern: I am reporting this message as unwanted email.\r\n";
             if (!clean_source_ip.empty()) {
                 p1 << "Injection-IP: " << clean_source_ip;
                 if (req.source_asn > 0) {
@@ -1752,10 +1919,13 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
                 p1 << "Reported-Domain: " << d << "\r\n";
             }
         }
-        if (!req.queue_id.empty()) {
+        if (const auto id = networkMessageId(req, enclosed); !id.empty()) {
+            p1 << "Network Message ID: " << id << "\r\n";
+        }
+        if (isMailRole(req.target_role) && !req.queue_id.empty()) {
             p1 << "Queue-ID: " << core::stripCrLf(req.queue_id) << "\r\n";
         }
-        if (!req.esp_account_ref.empty()) {
+        if (isMailRole(req.target_role) && !req.esp_account_ref.empty()) {
             p1 << "ESP-Account-Ref: " << core::stripCrLf(req.esp_account_ref) << "\r\n";
         }
         p1 << "Auth Summary: SPF=" << core::toString(req.auth.spf_verdict)
@@ -1782,9 +1952,11 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
             p1 << "\r\nCampaign Digest Samples (" << req.digest_samples.size() << "):\r\n";
             for (std::size_t idx = 0; idx < req.digest_samples.size(); ++idx) {
                 const auto& s = req.digest_samples[idx];
-                p1 << "  " << (idx + 1U) << ". sha256=" << core::stripCrLf(s.message_sha256.substr(0, 16))
-                   << " ip=" << core::stripCrLf(s.source_ip)
-                   << " queue=" << core::stripCrLf(s.queue_id);
+                p1 << "  " << (idx + 1U) << ". sha256=" << core::stripCrLf(s.message_sha256.substr(0, 16));
+                if (isMailRole(req.target_role)) {
+                    p1 << " ip=" << core::stripCrLf(s.source_ip)
+                       << " queue=" << core::stripCrLf(s.queue_id);
+                }
                 if (s.arrival_time_utc > 0) {
                     p1 << " time=" << formatRfc5322UtcDate(s.arrival_time_utc);
                 }
@@ -1793,7 +1965,24 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
         }
 
         p1 << "\r\nAction Requested: "
-           << core::stripCrLf(core::sanitizeUtf8(req.action_requested)) << "\r\n";
+           << core::stripCrLf(core::sanitizeUtf8(investigationRequest(req))) << "\r\n";
+
+        p1 << "To correct this report or stop future reports, please reply to the sender of this report.\r\n";
+        // Some ticket systems only expose the first text/plain part to the agent.
+        // Never expand a headers-only transport retry back into a full message.
+        const bool sendgrid = equalsIgnoreCase(to_clean, "abuse@sendgrid.com");
+        if (isMailRole(req.target_role) && (sendgrid || equalsIgnoreCase(to_clean, "email-abuse@amazon.com"))) {
+            std::optional<MungeResult> strict_copy;
+            if (munge_res.effective_mode != core::MungeMode::StrictPrivacy) {
+                strict_copy = mungeWithNeedles(req.raw_original_email, req.auth, needles, core::MungeMode::StrictPrivacy);
+            }
+            const auto& safe = strict_copy ? *strict_copy : munge_res;
+            const bool include_body = sendgrid && !res.used_headers_only_fallback &&
+                                      safe.munged_message.size() <= 256U * 1024U;
+            p1 << (include_body ? "\r\n--- Redacted email source ---\r\n" : "\r\n--- Redacted email headers ---\r\n")
+               << (include_body ? safe.munged_message : safe.munged_headers_only) << "\r\n";
+            if (sendgrid && !include_body) p1 << "Message body omitted from the inline copy.\r\n";
+        }
 
         res.part1_brief = normalizeToCrlfNoNul(
             redactWithNeedles(p1.str(), needles, kRedactedToken, false, nullptr));
@@ -1812,38 +2001,16 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
         if (!req.original_mail_from.empty()) {
             p2 << "Original-Mail-From: " << core::stripCrLf(req.original_mail_from) << "\r\n";
         }
-        if (!req.original_rcpt_to.empty()) {
-            // Always redact Original-Rcpt-To when it matches user identities (or unconditionally).
-            p2 << "Original-Rcpt-To: " << kRedactedEmail << "\r\n";
-        }
+        // Omit the optional envelope recipient rather than sharing a recipient identifier.
         if (req.arrival_time_utc > 0) {
             p2 << "Arrival-Date: " << formatRfc5322UtcDate(req.arrival_time_utc) << "\r\n";
         }
         if (!req.reporting_mta.empty()) {
             p2 << "Reporting-MTA: dns; " << core::stripCrLf(req.reporting_mta) << "\r\n";
         }
-        if (is_hosting_role) {
-            if (!clean_host_ip.empty()) {
-                p2 << "Source-IP: " << clean_host_ip << "\r\n";
-                if (!clean_source_ip.empty() && clean_source_ip != clean_host_ip) {
-                    p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
-                }
-            } else if (all_reported_domains.empty() && !clean_source_ip.empty()) {
-                p2 << "Source-IP: " << clean_source_ip << "\r\n";
-            } else if (!clean_source_ip.empty()) {
-                p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
-            }
-        } else if (is_domain_or_saas_role) {
-            const bool has_domain_or_resource_scope =
-                !all_reported_domains.empty() || !clean_resource.empty() || !req.reported_uris.empty();
-            if (has_domain_or_resource_scope) {
-                if (!clean_source_ip.empty()) {
-                    p2 << "X-Originating-Mail-IP: " << clean_source_ip << "\r\n";
-                }
-            } else if (!clean_source_ip.empty()) {
-                p2 << "Source-IP: " << clean_source_ip << "\r\n";
-            }
-        } else if (!clean_source_ip.empty()) {
+        // RFC 5965 section 3.2 reserves Source-IP for the SMTP peer.
+        // Web addresses and tenant identifiers belong in the human-readable brief.
+        if (isMailRole(req.target_role) && !req.chain.delivery_notice && !clean_source_ip.empty()) {
             p2 << "Source-IP: " << clean_source_ip << "\r\n";
         }
         if (!req.authentication_results.empty()) {
@@ -1870,26 +2037,9 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
                 p2 << "Reported-Uri: " << clean_uri << "\r\n";
             }
         }
-        if (is_domain_or_saas_role && !clean_resource.empty() && !resource_is_http_url) {
-            std::string ascii_res;
-            ascii_res.reserve(std::min<std::size_t>(clean_resource.size(), 256U));
-            for (unsigned char c : clean_resource) {
-                if (ascii_res.size() >= 256U) break;
-                if (c >= 0x20U && c <= 0x7EU) {
-                    ascii_res.push_back(static_cast<char>(c));
-                }
-            }
-            if (!ascii_res.empty()) {
-                p2 << "X-Reported-Resource: " << ascii_res << "\r\n";
-            }
-        }
         if (req.incident_count > 1U) {
             p2 << "Incidents: " << req.incident_count << "\r\n";
         }
-        if (!req.esp_account_ref.empty()) {
-            p2 << "X-ESP-Account-Ref: " << core::stripCrLf(req.esp_account_ref) << "\r\n";
-        }
-
         res.part2_feedback_report = normalizeToCrlfNoNul(
             redactWithNeedles(p2.str(), needles, kRedactedEmail, false, nullptr));
         const auto fields = inspectWireSafety(res.part2_feedback_report);
@@ -1907,46 +2057,10 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     combined_parts.append(res.part3_payload);
     res.boundary = generateRandomBoundary(combined_parts);
 
-    // Subject line (role-aware, CRLF-stripped, RFC 2047 encoded if non-ASCII).
-    std::string raw_subject = "Abuse Report";
-    if (is_hosting_role) {
-        if (!primary_domain.empty() && !clean_host_ip.empty()) {
-            raw_subject += " [" + primary_domain + " @ " + clean_host_ip + "]";
-        } else if (!clean_host_ip.empty()) {
-            raw_subject += " [" + clean_host_ip + "]";
-        } else if (!primary_domain.empty()) {
-            raw_subject += " [" + primary_domain + "]";
-        } else if (!clean_source_ip.empty()) {
-            raw_subject += " [" + clean_source_ip + "]";
-        }
-    } else if (is_domain_or_saas_role) {
-        if (!primary_domain.empty()) {
-            raw_subject += " [" + primary_domain + "]";
-        } else if (!clean_resource.empty()) {
-            std::string short_res = clean_resource;
-            if (const std::size_t scheme = short_res.find("://"); scheme != std::string::npos) {
-                short_res.erase(0, scheme + 3U);
-            }
-            if (const std::size_t q = short_res.find_first_of("?#"); q != std::string::npos) {
-                short_res.resize(q);
-            }
-            if (short_res.size() > 64U) {
-                short_res.resize(64U);
-            }
-            raw_subject += " [" + short_res + "]";
-        } else if (!clean_source_ip.empty()) {
-            raw_subject += " [" + clean_source_ip + "]";
-        }
-    } else {
-        if (!clean_source_ip.empty()) {
-            raw_subject += " [" + clean_source_ip + "]";
-        } else if (!primary_domain.empty()) {
-            raw_subject += " [" + primary_domain + "]";
-        }
-    }
-    if (req.incident_count > 1U) {
-        raw_subject += " (Campaign Digest: " + std::to_string(req.incident_count) + " incidents)";
-    }
+    // RFC 5965 section 2(f) permits a forwarding prefix. Use the enclosed
+    // subject after privacy processing, including for a headers-only retry.
+    const auto subject = redactWithNeedles(decodedHeader(enclosed, "subject"), needles, kRedactedToken, true, nullptr);
+    const auto forwarded = encodeRfc2047HeaderValue("FW: " + subject);
 
     const WireInspectResult p1_wire = inspectWireSafety(res.part1_brief);
     const WireInspectResult p3_wire = inspectWireSafety(res.part3_payload);
@@ -1961,7 +2075,9 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     msg.append("From: ").append(encodeRfc2047HeaderValue(from_clean)).append("\r\n");
     msg.append("To: ").append(encodeRfc2047HeaderValue(to_clean)).append("\r\n");
     msg.append("Date: ").append(formatRfc5322UtcDate(req.report_time_utc)).append("\r\n");
-    msg.append("Subject: ").append(encodeRfc2047HeaderValue(raw_subject)).append("\r\n");
+    if (!subject.empty() && forwarded.size() <= 989) {
+        msg.append("Subject: ").append(forwarded).append("\r\n");
+    }
     msg.append("Message-ID: ").append(res.arf_message_id).append("\r\n");
     msg.append("Auto-Submitted: auto-generated\r\n");
     msg.append("MIME-Version: 1.0\r\n");
@@ -2192,6 +2308,83 @@ bool WebformDossierExporter::isAllowedCuratedPortalUrl(
         }
     }
     return false;
+}
+
+AbuseForm WebformDossierExporter::buildForm(const ArfRequest& req) {
+    AbuseForm form;
+    if (req.raw_original_email.empty()) return form;
+    const auto needles = buildStrictIdentityNeedles(req.user_identities, req.raw_original_email, req.original_rcpt_to);
+    auto clean = [&](std::string_view value) {
+        return redactWithNeedles(core::sanitizeUtf8(core::stripCrLf(trimAscii(value))),
+                                 needles, kRedactedToken, true, nullptr);
+    };
+    auto safe = mungeWithNeedles(req.raw_original_email, req.auth, needles, core::MungeMode::StrictPrivacy);
+    form.redacted_email = std::move(safe.munged_message);
+
+    std::ostringstream description;
+    description << (req.chain.delivery_notice ? "I am reporting content in a message returned by a delivery notice."
+                    : isMailRole(req.target_role) ? "I am reporting an unwanted email."
+                    : "I received an unwanted email referencing the resource below.")
+                << " " << clean(investigationRequest(req)) << "\n";
+    auto add = [&](std::string key, std::string label, std::string value, bool describe = true) {
+        if (value.empty()) return;
+        if (describe) description << "\n" << label << ": " << value;
+        form.fields.push_back({std::move(key), std::move(label), std::move(value)});
+    };
+    auto addList = [&](const char* key, const char* label, const std::string& primary,
+                       const std::vector<std::string>& rest) {
+        std::vector<std::string> values;
+        pushUniqueNonEmpty(values, clean(primary));
+        for (const auto& value : rest) pushUniqueNonEmpty(values, clean(value));
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            auto id = std::string(key) + "_" + std::to_string(i);
+            std::string name(label);
+            if (values.size() > 1) name += " " + std::to_string(i + 1);
+            if (values[i].find(kRedactedToken) != std::string::npos) name += " (redacted)";
+            add(std::move(id), std::move(name), std::move(values[i]));
+        }
+    };
+    if (req.chain.enabled) {
+        auto chain = chainSummary(req, needles);
+        description << "\n" << chain << "\n";
+        add("chain", "Report chain", std::move(chain), false);
+    }
+    addList("domain", "Domain", req.reported_domain, req.reported_domains);
+    const bool url_resource = startsWithIgnoreCase(req.reported_resource, "https://") ||
+                              startsWithIgnoreCase(req.reported_resource, "http://");
+    if (!url_resource && !isMailRole(req.target_role)) add("resource", "Resource", clean(req.reported_resource));
+    if (req.target_role == core::TargetRole::HostingProvider || req.target_role == core::TargetRole::CdnOperator) {
+        addList("host_ip", "Website IP", req.target_host_ip, req.target_host_ips);
+    }
+    if (isMailRole(req.target_role)) {
+        add("mail_ip", "Sending IP", clean(req.source_ip));
+        add("account", "Account reference", clean(req.esp_account_ref));
+    }
+    if (req.arrival_time_utc > 0) {
+        const auto time = static_cast<std::time_t>(req.arrival_time_utc);
+        std::tm tm{};
+        char timestamp[32]{};
+#ifdef _WIN32
+        const bool valid = ::gmtime_s(&tm, &time) == 0;
+#else
+        const bool valid = ::gmtime_r(&time, &tm) != nullptr;
+#endif
+        if (valid && std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &tm)) {
+            add("time", "Email time (UTC)", timestamp);
+        }
+    }
+    addList("url", "URL", url_resource ? req.reported_resource : "", req.reported_uris);
+    if (isMailRole(req.target_role)) add("queue", "Queue ID", clean(req.queue_id));
+
+    const auto split = splitRawHeaders(form.redacted_email);
+    auto header = [&](std::string_view name) { return clean(decodedHeader(split, name)); };
+    add("network_id", "Network Message ID", clean(networkMessageId(req, split)));
+    add("message_id", "Message-ID", header("message-id"), isMailRole(req.target_role));
+    add("subject", "Email subject", header("subject"), false);
+    add("from", "From header", header("from"), false);
+    add("headers", "Email headers", redactWithNeedles(split.header_block, needles, kRedactedEmail, true, nullptr), false);
+    form.description = description.str();
+    return form;
 }
 
 std::string WebformDossierExporter::buildDossierText(const ArfRequest& req) {

@@ -9,7 +9,7 @@
       "return_path_domains": ["sendgrid.net", "sendgrid.me"],
       "dkim_domains": ["sendgrid.net", "sendgrid.info"],
       "abuse_email": "abuse@sendgrid.com",
-      "webform_url": "https://sendgrid.com/report-spam/",
+      "webform_url": "",
       "tenant_extract": {
         "header": "feedback-id",
         "delimiter": ":",
@@ -183,7 +183,7 @@
       "return_path_domains": ["dm.aliyun.com", "aliyuncs.com"],
       "dkim_domains": ["dm-fbl.aliyuncs.com", "aliyuncs.com"],
       "abuse_email": "abuse@alibaba-inc.com",
-      "webform_url": "https://www.alibabacloud.com/trust-center",
+      "webform_url": "https://www.alibabacloud.com/report",
       "tenant_extract": {
         "header": "feedback-id",
         "delimiter": ":",
@@ -249,6 +249,24 @@
       "name": "Customer.io",
       "headers": ["x-cio-delivery-id"],
       "abuse_email": "badactor@customer.io"
+    },
+    {
+      "id": "socketlabs",
+      "name": "SocketLabs",
+      "headers": [],
+      "return_path_domains": ["email-od.com"],
+      "dkim_domains": ["email-od.com"],
+      "abuse_email": "",
+      "webform_url": "https://www.socketlabs.com/abuse/"
+    },
+    {
+      "id": "mailpoet",
+      "name": "MailPoet",
+      "headers": [],
+      "return_path_domains": ["sendingservice.net"],
+      "dkim_domains": [],
+      "abuse_email": "abuse@sendingservice.net",
+      "webform_url": ""
     }
   ],
   "compromised_host_markers": [
@@ -271,22 +289,6 @@
       "id": "exim_source_dir",
       "header": "x-source-dir",
       "description": "Exim local working directory header indicates webroot compromise"
-    },
-    {
-      "id": "cpanel_antiabuse",
-      "header": "x-antiabuse",
-      "description": "cPanel/Exim local sender tracking header"
-    },
-    {
-      "id": "authenticated_sender",
-      "header": "x-authenticated-sender",
-      "description": "Authenticated relay account potentially compromised"
-    },
-    {
-      "id": "received_esmtpsa",
-      "header": "received",
-      "substring": "with esmtpsa",
-      "description": "Authenticated SMTP submission (ESMTPSA) from potentially hijacked mailbox"
     }
   ]
 }

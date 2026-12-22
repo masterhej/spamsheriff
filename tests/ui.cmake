@@ -9,10 +9,12 @@ target_include_directories(test_ui_agent PRIVATE
 target_link_libraries(test_ui_agent PRIVATE
   spamsheriff_core
   Nuski::ui
+  Nuski::desktop
   Nuski::a11y
   Nuski::agent
   Nuski::gpu
   Nuski::gfx
+  Nuski::pdf
   Nuski::window
   spamsheriff_warnings
 )

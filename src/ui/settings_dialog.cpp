@@ -794,6 +794,7 @@ void SettingsDialog::buildAutomationTab(nuski::ui::FlexBox& page) {
 
         auto& send_btn = row2.emplace<nuski::ui::Button>("Send Canary", nuski::ui::ButtonVariant::Primary);
         send_btn.semanticId = "settings/automation/send_canary";
+        send_canary_btn_ = &send_btn;
         send_btn.minSize = {112.f, 32.f};
         send_btn.flexShrink = 0.f;
 
@@ -1140,10 +1141,14 @@ void SettingsDialog::clearProfileForm() {
     if (prof_status_) prof_status_->accessibleName = "Creating new profile.";
 }
 
+void SettingsDialog::showSendingSetupHint() {
+    prof_status_->accessibleName = "Save an SMTP profile, then return to Report to send. Nothing has been sent.";
+}
+
 void SettingsDialog::resetProfileTestIndicator() {
     ++test_request_gen_;
     if (prof_test_btn_) {
-        prof_test_btn_->states.enabled = true;
+        prof_test_btn_->setLoading(false);
     }
     if (prof_test_badge_) {
         prof_test_badge_->accessibleName = "Untested";
@@ -1210,7 +1215,7 @@ void SettingsDialog::onTestProfile() {
 
     const uint64_t req_gen = ++test_request_gen_;
     if (prof_test_btn_) {
-        prof_test_btn_->states.enabled = false;
+        prof_test_btn_->setLoading(true);
     }
     if (prof_test_badge_) {
         prof_test_badge_->accessibleName = "Testing...";
@@ -1238,7 +1243,7 @@ void SettingsDialog::onTestProfile() {
                         return;
                     }
                     if (self.prof_test_btn_) {
-                        self.prof_test_btn_->states.enabled = true;
+                        self.prof_test_btn_->setLoading(false);
                     }
                     if (self.prof_test_badge_) {
                         self.prof_test_badge_->accessibleName = ok ? "SMTP OK" : "SMTP Failed";
@@ -1526,6 +1531,7 @@ void SettingsDialog::onSendCanary() {
         }
         return;
     }
+    send_canary_btn_->setLoading(true);
     if (canary_status_) {
         canary_status_->accessibleName = "Canary Gate: Sending benign probe...";
     }
@@ -1543,6 +1549,7 @@ void SettingsDialog::onSendCanary() {
         [weak_self, poster](bool ok, std::string /*token*/, dispatch::SmtpSendResult /*res*/, std::string err) mutable {
             auto apply = [weak_self, ok, err = std::move(err)]() {
                 weak_self.invoke([ok, &err](SettingsDialog& self) {
+                    self.send_canary_btn_->setLoading(false);
                     if (self.canary_status_) {
                         self.canary_status_->accessibleName = ok
                             ? "Canary sent. Paste the received challenge token and click Confirm Canary."

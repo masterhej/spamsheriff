@@ -19,6 +19,7 @@ public:
     [[nodiscard]] nuski::ui::Button& cancelButton() noexcept { return *cancel_btn_; }
 
     void submitCurrent();
+    void showClipboardHint();
 
     nuski::Signal<std::string> rawSubmitted;
 

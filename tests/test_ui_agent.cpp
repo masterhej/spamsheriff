@@ -6,6 +6,7 @@
 #include "mocks/loopback_servers.h"
 #include "mocks/mock_dns.h"
 #include "ui/app_shell.h"
+#include "ui/statistics_graphics.h"
 #include "ui/inspector_tabs.h"
 #include "ui/paste_drawer.h"
 #include "ui/settings_dialog.h"
@@ -299,6 +300,212 @@ void testCliPaths() {
     CHECK(!cli::parseCliArgs({"test", "--data-dir", "\xFF"}).ok());
 }
 
+void testStatisticsDashboard(const nuski::gfx::FontFace& font) {
+    TestHarness h("statistics", font);
+    auto& shell = *h.shell;
+    auto& db = h.engine->store();
+    auto waitForStats = [&] {
+        for (int i = 0; i < 500 && !shell.find("statistics/refresh")->states.enabled; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            pumpHeadless(h.loop, 5);
+        }
+        CHECK(shell.find("statistics/refresh")->states.enabled);
+    };
+    CHECK(shell.actionRegistry().trigger("tools.statistics"));
+    waitForStats();
+    CHECK(shell.find("statistics/private")->states.checked);
+    CHECK(!shell.find("statistics/export")->states.enabled);
+    assertAuditsPass(shell, *h.ctx, 1024, 680, "statistics/empty");
+
+    store::BlobStore blobs(db.dataDir() / "blobs");
+    CHECK(blobs.init());
+    for (int i = 0; i < 5; ++i) {
+        std::string raw = "Delivered-To: final@inbox.example\r\nEnvelope-To: alias" + std::to_string(i % 2) +
+            "@inbox.example\r\nFrom: sender" + std::to_string(i) + "@mail.example\r\n";
+        if (i == 3) raw += "Content-Type: multipart/report; report-type=delivery-status; boundary=a\r\n";
+        raw += "\r\nBody\r\n";
+        const auto sha = blobs.put(raw);
+        CHECK(sha);
+        if (!sha) return;
+        core::MessageRecord msg;
+        msg.sha256 = msg.blob_sha256 = *sha;
+        msg.arrived_at = kTestBaseUtc - i * 4 * 86400;
+        msg.injection_ip = "198.51.100.5";
+        msg.state = i == 4 ? core::MessageState::Ignored : core::MessageState::Analyzed;
+        auto id = db.insertMessage(msg);
+        CHECK(id);
+        if (!id) return;
+        if (i == 0) {
+            for (const auto* contact : {"abuse@a.example", "abuse@b.example"}) {
+                core::TargetRecord t;
+                t.msg_id = *id;
+                t.abuse_contact = contact;
+                t.decision_state = core::DecisionState::Accepted;
+                CHECK(db.insertTarget(t));
+            }
+        }
+        core::ArtifactRecord link;
+        link.kind = core::ArtifactKind::Url;
+        link.canonical_value = "https://offers.example/one?tracking=secret";
+        auto link2 = link;
+        link2.canonical_value = "https://offers.example/two";
+        CHECK(db.replaceArtifacts(*id, {link, link2}));
+    }
+    clickWidget(*h.ctx, shell, *shell.find("statistics/refresh"));
+    waitForStats();
+    CHECK(shell.find("statistics/export")->states.enabled);
+    CHECK(shell.find("statistics/overview")->value == "3 messages, 2 recipients, 3 senders, 1 reported.");
+    auto* table = dynamic_cast<nuski::ui::TableView*>(shell.find("statistics/table"));
+    auto* groups = dynamic_cast<nuski::ui::SegmentedControl*>(shell.find("statistics/groups"));
+    auto* range = dynamic_cast<nuski::ui::SegmentedControl*>(shell.find("statistics/period"));
+    auto* search = dynamic_cast<nuski::ui::LineEdit*>(shell.find("statistics/search"));
+    CHECK(table && groups && range && search);
+    if (!table || !groups || !range || !search) return;
+    CHECK(table->rowCount() == 2);
+    table->selectRow(0);
+    clickWidget(*h.ctx, shell, *shell.find("statistics/copy"));
+    CHECK(h.ctx->paste() == "alias0@inbox.example");
+    clickWidget(*h.ctx, shell, *shell.find("statistics/filter"));
+    CHECK(shell.find("statistics/clear")->visible);
+    CHECK(groups->currentIndex() == static_cast<std::size_t>(stats::Group::Senders));
+    CHECK(table->rowCount() == 2);
+    CHECK(shell.find("statistics/overview")->value.starts_with("2 messages"));
+    assertAuditsPass(shell, *h.ctx, 1024U, 680U, "statistics/filter");
+    clickWidget(*h.ctx, shell, *shell.find("statistics/clear"));
+    CHECK(!shell.find("statistics/clear")->visible);
+    CHECK(table->rowCount() == 3);
+    search->setText("SENDER1");
+    CHECK(table->rowCount() == 1);
+    search->setText("missing");
+    CHECK(table->rowCount() == 0);
+    groups->select(static_cast<std::size_t>(stats::Group::Sites));
+    CHECK(table->rowCount() == 1 && search->text().empty());
+    table->selectRow(0);
+    clickWidget(*h.ctx, shell, *shell.find("statistics/copy"));
+    CHECK(h.ctx->paste() == "offers.example");
+    range->select(1);
+    CHECK(shell.find("statistics/overview")->value.starts_with("2 messages"));
+    clickWidget(*h.ctx, shell, *shell.find("statistics/private"));
+    CHECK(shell.find("statistics/status")->accessibleName.find("full email") != std::string::npos);
+    assertAuditsPass(shell, *h.ctx, 1024U, 680U, "statistics/week");
+    assertAuditsPass(shell, *h.ctx, 1280U, 800U, "statistics/wide");
+
+    auto ready = std::make_shared<std::promise<stats::Snapshot>>();
+    auto future = ready->get_future();
+    CHECK(h.engine->requestStatistics({}, [ready](auto data) { ready->set_value(std::move(data)); }));
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) { CHECK(false); return; }
+    auto snapshot = future.get();
+    CHECK(snapshot.ignored == 1 && snapshot.bounces == 1 && !snapshot.failed);
+    CHECK(snapshot.messages.size() == 3);
+    for (int i = 0; i < 80; ++i) {
+        auto& item = snapshot.messages.emplace_back();
+        item.sender = std::string(50, 'w') + std::to_string(i) + "@example.test";
+        item.timestamp = kTestBaseUtc;
+    }
+    const auto report = stats::summarize(snapshot, 0);
+    auto path = h.dir.path / "history.pdf";
+    std::string error;
+    CHECK(ui::statistics::savePdf(report, path, true, &error));
+    std::ifstream input(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    CHECK(bytes.starts_with("%PDF-1.4"));
+    CHECK(bytes.find("%%EOF") != std::string::npos && bytes.find("xref") != std::string::npos);
+    CHECK(bytes.find("/Type /Page ") != bytes.rfind("/Type /Page "));
+    CHECK(!ui::statistics::savePdf(report, path, false, &error)); // preserve the existing anonymous file
+    CHECK(!ui::statistics::savePdf({}, h.dir.path / "empty.pdf", true));
+    CHECK(ui::statistics::savePdf(report, h.dir.path / "private.pdf", false));
+    clickWidget(*h.ctx, shell, *shell.find("statistics/refresh"));
+    shell.close(*h.ctx);
+    h.ctx->flushDeferred();
+    pumpHeadless(h.loop);
+    CHECK(!shell.top());
+}
+
+void testAboutAndThemes(const nuski::gfx::FontFace& font) {
+    TestHarness h("about_themes", font);
+    auto& shell = *h.shell;
+    CHECK(shell.find("shell/welcome")->visible && !shell.mainSplitter().visible);
+    CHECK(!shell.find("toolbar/send_batch")->states.enabled);
+    assertAuditsPass(shell, *h.ctx, 1024U, 680U, "welcome");
+    auto& actions = shell.actionRegistry();
+    CHECK(actions.trigger("help.about"));
+    CHECK(shell.top() == shell.find("about"));
+    CHECK(shell.find("about/version")->accessibleName == "Version " SPAMSHERIFF_VERSION);
+    CHECK(shell.find("about/copyright")->accessibleName.find("Aleksandr Oreshkin") != std::string::npos);
+    CHECK(shell.find("about/warranty")->accessibleName.find("assume all risk") != std::string::npos);
+    CHECK(shell.find("about/warranty")->accessibleName.find("warranty") != std::string::npos);
+    CHECK(shell.find("about/license")->accessibleName.find("AGPL-3.0-only") != std::string::npos);
+    assertAuditsPass(shell, *h.ctx, 1024U, 680U, "about");
+    clickWidget(*h.ctx, shell, *shell.find("about/copy"));
+    CHECK(h.ctx->paste() == "https://cyberfracture.com/software/spamsheriff/");
+    CHECK(shell.find("about/website")->accessibleName == h.ctx->paste());
+    clickWidget(*h.ctx, shell, *shell.find("about/done"));
+    h.ctx->flushDeferred();
+    CHECK(!shell.top());
+
+    CHECK(actions.trigger("tools.guide"));
+    CHECK(shell.top() == shell.find("guide"));
+    assertAuditsPass(shell, *h.ctx, 1024U, 680U, "reporting_guide");
+    auto* search = dynamic_cast<nuski::ui::LineEdit*>(shell.find("guide/search"));
+    auto* tabs = dynamic_cast<nuski::ui::SegmentedControl*>(shell.find("guide/tabs"));
+    CHECK(search && tabs);
+    if (search && tabs) {
+        search->setText("WEBFLOW.IO");
+        CHECK(shell.find("guide/provider")->accessibleName == "Webflow");
+        clickWidget(*h.ctx, shell, *shell.find("guide/copy"));
+        CHECK(h.ctx->paste() == "abuse@webflow.com");
+        search->setText("Porkbun");
+        CHECK(!shell.find("guide/copy")->visible && shell.find("guide/form")->visible);
+        search->setText("nobody.example");
+        CHECK(!shell.find("guide/form")->visible && !shell.find("guide/copy")->visible);
+        tabs->select(1);
+        search->setText("APWG");
+        CHECK(shell.find("guide/provider")->accessibleName == "APWG");
+        CHECK(shell.find("guide/status")->accessibleName.find("never") != std::string::npos);
+        assertAuditsPass(shell, *h.ctx, 1024U, 680U, "guide/manual");
+    }
+    clickWidget(*h.ctx, shell, *shell.find("guide/done"));
+    h.ctx->flushDeferred();
+    CHECK(!shell.top());
+
+    CHECK(actions.find("view.theme.midnight")->checked);
+    sendKey(*h.ctx, shell, nuski::window::Key::T, nuski::window::ModCtrl);
+    CHECK(actions.find("view.theme.daylight")->checked);
+    std::size_t choices = 0;
+    for (const auto& choice : actions.all()) {
+        if (!choice.id.starts_with("view.theme.")) continue;
+        ++choices;
+        CHECK(actions.trigger(choice.id));
+        CHECK(choice.checked);
+        CHECK(std::ranges::count_if(actions.all(), [](const auto& item) {
+            return item.id.starts_with("view.theme.") && item.checked;
+        }) == 1);
+    }
+    CHECK(choices == 8);
+    CHECK(actions.trigger("view.theme.sage"));
+    CHECK(actions.trigger("view.theme.sage"));
+    CHECK(actions.find("view.theme.sage")->checked);
+    CHECK(h.ctx->theme.accent == nuski::themeTokens(nuski::Theme::Sage).accent);
+    CHECK(shell.statusBar().segmentText("theme") == "Theme: Sage");
+    CHECK(actions.trigger("help.about"));
+    assertAuditsPass(shell, *h.ctx, 1280U, 800U, "about_light");
+    sendKey(*h.ctx, shell, nuski::window::Key::Escape);
+    h.ctx->flushDeferred();
+    CHECK(!shell.top());
+
+    auto reopen = [&] {
+        h.shell.reset();
+        h.ctx = std::make_unique<nuski::ui::UiContext>(font, nuski::themeTokens(), &h.loop);
+        h.shell = std::make_unique<ui::AppShell>(*h.engine, h.loop, *h.ctx);
+    };
+    reopen();
+    CHECK(h.shell->statusBar().segmentText("theme") == "Theme: Sage");
+    CHECK(h.ctx->theme.window == nuski::themeTokens(nuski::Theme::Sage).window);
+    writeFile(h.engine->store().dataDir() / "ui-theme", "unknown theme");
+    reopen();
+    CHECK(h.shell->actionRegistry().find("view.theme.midnight")->checked);
+}
+
 void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     TestHarness h("drop_paste", font);
     CHECK(h.shell->accessibleName == "SpamSheriff Forensic Cockpit");
@@ -314,12 +521,40 @@ void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     CHECK(!h.shell->onFileDrop(drop, *h.ctx));
     drop.paths = {test::utf8PathToString(eml_path)};
     CHECK(h.ctx->dispatch(*h.shell, nuski::window::PlatformEvent{drop}));
+    auto* state = h.shell->find("workflow/state");
+    CHECK(state && state->accessibleName == "Analyzing");
+    auto* progress = dynamic_cast<nuski::ui::ProgressBar*>(h.shell->find("workflow/progress"));
+    CHECK(progress && progress->visible && progress->indeterminate());
 
     CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
     pumpHeadless(h.loop, 60);
 
     CHECK(h.shell->triageView().queueTable().rowCount() == 1U);
     CHECK(h.shell->triageView().queueTable().selectedMessageId().has_value());
+    CHECK(!h.shell->find("shell/welcome")->visible && h.shell->mainSplitter().visible);
+    CHECK(!progress->visible && !progress->indeterminate());
+    CHECK(state->accessibleName == "Set up sending");
+    CHECK(h.shell->toastHost().count() == 1U);
+    CHECK(h.shell->toastHost().children().back()->accessibleName == "1 message added");
+    h.shell->clearToasts();
+    CHECK(h.shell->onFileDrop(drop, *h.ctx));
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    CHECK(h.shell->triageView().queueTable().rowCount() == 1U);
+    CHECK(h.shell->toastHost().count() == 1U);
+    CHECK(h.shell->toastHost().children().back()->accessibleName == "Already in the queue");
+    drop.paths = {test::utf8PathToString(h.dir.path / "missing.eml")};
+    CHECK(h.shell->onFileDrop(drop, *h.ctx));
+    pumpHeadless(h.loop, 60);
+    CHECK(!progress->visible && h.shell->toastHost().children().back()->accessibleName == "No messages added");
+    h.shell->clearToasts();
+
+    auto& triage = h.shell->triageView();
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterFailed));
+    CHECK(state->accessibleName == "No matches");
+    clickWidget(*h.ctx, *h.shell, *h.shell->find("workflow/action"));
+    CHECK(triage.activeFilter() == ui::TriageView::kFilterAll);
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterFailed));
 
     // (b) The platform paste shortcut opens PasteDrawer.
 #ifdef __APPLE__
@@ -339,7 +574,11 @@ void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     CHECK(drawer != nullptr);
 
     if (drawer != nullptr) {
+        CHECK(!drawer->ingestButton().states.enabled);
+        drawer->editor().setText("   \n");
+        CHECK(!drawer->ingestButton().states.enabled);
         drawer->editor().setText(buildSyntheticSpamEmail(2, "Pasted"));
+        CHECK(drawer->ingestButton().states.enabled);
         clickWidget(*h.ctx, *h.shell, drawer->ingestButton());
         h.ctx->flushDeferred();
     }
@@ -349,10 +588,15 @@ void testFileDropAndPasteIngest(const nuski::gfx::FontFace& font) {
     pumpHeadless(h.loop, 60);
 
     CHECK(h.shell->triageView().queueTable().rowCount() == 2U);
+    CHECK(triage.activeFilter() == ui::TriageView::kFilterAll);
+    CHECK(triage.queueTable().selectedSummary()->subject_utf8.find("Pasted") != std::string::npos);
 }
 
 void testForensicEditorReflow(const nuski::gfx::FontFace& font) {
     TestHarness h("editor_reflow", font);
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(3, "Reflow"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop);
     nuski::gfx::DrawList frame;
     std::string source = "Received:";
     for (int i = 0; i < 32; ++i) source += " from mail.example";
@@ -846,6 +1090,39 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
     CHECK(insp.selectedTarget().has_value());
     CHECK(insp.approvedTargetCount() >= 1U);
 
+    // Copy one field at a time, preserving edits to the complaint while switching fields.
+    auto click = [&](const char* id) {
+        auto* w = h.shell->find(id);
+        CHECK(w != nullptr);
+        if (w) clickWidget(*h.ctx, *h.shell, *w);
+    };
+    CHECK(insp.currentArfPreviewText().find("Report chain") == std::string::npos);
+    click("inspector/targets/chain");
+    CHECK(insp.currentArfPreviewText().find("[your role: Sending network]") != std::string::npos);
+    click("inspector/targets/form_fields");
+    CHECK(h.shell->top() && h.shell->top() == h.shell->find("form"));
+    CHECK(!h.shell->find("form/open"));
+    assertAuditsPass(*h.shell, *h.ctx, 1024U, 680U, "form/minimum");
+    auto* editor = dynamic_cast<nuski::ui::TextEdit*>(h.shell->find("form/value"));
+    CHECK(editor && !editor->readOnly);
+    if (editor) editor->setText("Please investigate this email. I did not request it.");
+    click("form/copy/chain");
+    CHECK(h.ctx->paste().find("[your role: Sending network]") != std::string::npos);
+    click("form/copy/mail_ip");
+    CHECK(h.ctx->paste() == "198.51.100.42");
+    CHECK(editor && editor->readOnly && editor->text() == h.ctx->paste());
+    click("form/copy/url_0");
+    CHECK(h.ctx->paste() == "https://spamorigin.example/claim/20");
+    click("form/copy/description");
+    CHECK(h.ctx->paste() == "Please investigate this email. I did not request it.");
+    CHECK(editor && !editor->readOnly);
+    CHECK(h.shell->find("form/status")->accessibleName == "Description copied.");
+    click("form/done");
+    h.ctx->flushDeferred();
+    CHECK(!h.shell->top());
+
+    click("inspector/targets/chain");
+    CHECK(insp.currentArfPreviewText().find("Report chain") == std::string::npos);
     // Tab 1: Hops & Infra
     insp.selectTab("hops");
     CHECK(insp.currentTabKey() == "hops");
@@ -935,6 +1212,14 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
             CHECK(spawned_argv.size() == 2U);
             CHECK(spawned_argv[1] == "https://abuse.curated.example/report");
         }
+        spawned_argv.clear();
+        click("inspector/targets/form_fields");
+        assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "form/portal");
+        CHECK(spawned_argv.empty());
+        click("form/open");
+        CHECK(spawned_argv.size() == 2 && spawned_argv.back() == "https://abuse.curated.example/report");
+        click("form/done");
+        h.ctx->flushDeferred();
     }
 
     // Tab 2: Campaign
@@ -1307,7 +1592,9 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
     CHECK(h.engine->addWhitelist("person@mail.example", "address"));
 
     nuski::agent::SweepConfig config;
-    config.themes = {nuski::Theme::Midnight, nuski::Theme::Daylight};
+    config.themes = {nuski::Theme::Midnight, nuski::Theme::Daylight, nuski::Theme::Graphite,
+                     nuski::Theme::Nord, nuski::Theme::SolarizedDark, nuski::Theme::Paper,
+                     nuski::Theme::Sage, nuski::Theme::Amber};
     config.widths = {1024U, 1280U};
     config.height = 720U;
     const auto sweep = nuski::agent::runAuditSweep(*h.shell, *h.ctx, config);
@@ -1315,7 +1602,7 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
         std::cerr << "[AUDIT SWEEP FAIL] " << sweep.toJson().serialize() << "\n";
     }
     CHECK(!sweep.truncated);
-    CHECK(sweep.configsEvaluated == 4U);
+    CHECK(sweep.configsEvaluated == config.themes.size() * config.widths.size());
     CHECK(sweep.failures.empty());
     CHECK(sweep.passed);
 
@@ -1342,6 +1629,9 @@ void testNuskiAgentAudits(const nuski::gfx::FontFace& font) {
             const std::string label = std::string("cockpit/ignored/") + tab;
             assertAuditsPass(*h.shell, *h.ctx, w, hgt, label.c_str());
         }
+        h.shell->inspectorTabs().selectTab("targets");
+        h.shell->inspectorTabs().setInferredMailhostHint("mx.mycorp.example");
+        assertAuditsPass(*h.shell, *h.ctx, w, hgt, "cockpit/undo_and_mailhost");
         CHECK(h.shell->undoLastAction());
 
         // Also audit Report tab with the inline Trust Mailhost banner visible!
@@ -1433,11 +1723,13 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         sendText(*h.ctx, *h.shell, bad_secret);
 
         clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
+        CHECK(dlg->testProfileButton().loading());
         CHECK(waitUntil([&]() {
             return dlg->testProfileButton().states.enabled &&
                    dlg->profileTestBadge().accessibleName != "Testing...";
         }));
         CHECK(dlg->profileTestBadge().accessibleName == "SMTP Failed");
+        CHECK(!dlg->testProfileButton().loading());
         CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Danger);
         CHECK(dlg->profileStatusText().find("authentication failed") != std::string::npos);
         CHECK(dlg->profileStatusText().find(bad_secret) == std::string::npos);
@@ -1501,13 +1793,13 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     auto& table = h.shell->triageView().queueTable();
     auto& insp = h.shell->inspectorTabs();
     CHECK(table.rowCount() == 1U);
-    CHECK(table.cellText(0, 1).rfind("UNSENT 0/", 0) == 0U);
-    CHECK(insp.progressBadge().accessibleName == "NOT SENT");
-    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Neutral);
+    CHECK(table.cellText(0, 1) == "READY 1/1");
+    CHECK(insp.progressBadge().accessibleName == "READY");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Info);
     CHECK(insp.progressBar().progress() == 0.f);
     if (auto* pill0 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_0"))) {
-        CHECK(pill0->accessibleName == "UNSENT");
-        CHECK(pill0->tone == nuski::ui::StatusPill::Tone::Neutral);
+        CHECK(pill0->accessibleName == "READY");
+        CHECK(pill0->tone == nuski::ui::StatusPill::Tone::Info);
     } else {
         CHECK(false);
     }
@@ -1515,10 +1807,19 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     // Dispatch over real loopback SMTP and verify immediate visual transition to SENT!
     h.shell->setDryRunDispatch(false);
     clickWidget(*h.ctx, *h.shell, insp.sendReportsButton());
+    CHECK(insp.sendReportsButton().loading());
+    CHECK(h.shell->find("workflow/state")->accessibleName == "Sending");
+    h.shell->triggerSendBatch();
+    CHECK(h.shell->sendBatchInvocationCount() == 1);
     CHECK(waitUntil([&]() {
         return !server.receivedMessages().empty() &&
+               !insp.sendReportsButton().loading() &&
                insp.progressBadge().accessibleName == "ALL SENT";
     }));
+    CHECK(!insp.sendReportsButton().states.enabled);
+    CHECK(h.shell->find("workflow/state")->accessibleName == "Sent");
+    CHECK(h.shell->toastHost().count() == 1U);
+    CHECK(server.receivedMessages().size() == 1U);
 
     CHECK(table.cellText(0, 1).rfind("SENT ", 0) == 0U);
     CHECK(table.selectedSummary().has_value() && table.selectedSummary()->sent_count >= 1U);
@@ -1532,6 +1833,30 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         CHECK(false);
     }
     assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/all_sent_progress");
+    auto* action = h.shell->find("workflow/action");
+    CHECK(action && action->accessibleName == "View Transcript");
+    if (action) {
+        clickWidget(*h.ctx, *h.shell, *action);
+        CHECK(insp.currentTabKey() == "transcript");
+        CHECK(action->accessibleName == "Back to Report");
+        clickWidget(*h.ctx, *h.shell, *action);
+        CHECK(insp.currentTabKey() == "targets");
+    }
+
+    // A profile deleted outside this window must not leave the send controls busy.
+    h.shell->clearToasts();
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(91, "MissingProfile"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    CHECK(h.engine->deleteProfile(h.shell->selectedSmtpProfileId()));
+    h.shell->triggerSendBatch();
+    CHECK(waitUntil([&]() { return h.shell->selectedSmtpProfileId() == 0; }));
+    CHECK(h.shell->find("workflow/state")->accessibleName != "Sending");
+    CHECK(h.shell->toastHost().count() == 1U);
+    if (h.shell->toastHost().count()) {
+        CHECK(h.shell->toastHost().children().back()->accessibleName == "Sending stopped");
+    }
+    CHECK(server.receivedMessages().size() == 1U);
 
     // 3. Verify mixed Partial / Failed / Sending row formatting & multi-pill inspector audits
     core::RowSummary r_sending;
@@ -1595,10 +1920,15 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         CHECK(p1->accessibleName == "FAILED" && p1->tone == nuski::ui::StatusPill::Tone::Danger);
     }
     if (auto* p2 = dynamic_cast<nuski::ui::StatusPill*>(h.shell->find("inspector/targets/pill_2"))) {
-        CHECK(p2->accessibleName == "UNSENT" && p2->tone == nuski::ui::StatusPill::Tone::Neutral);
+        CHECK(p2->accessibleName == "READY" && p2->tone == nuski::ui::StatusPill::Tone::Info);
     }
     assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/mixed_progress_1280");
     assertAuditsPass(*h.shell, *h.ctx, 1920U, 1080U, "cockpit/mixed_progress_1920");
+    mixed.targets[1].decision_state = core::DecisionState::DeliveryUnknown;
+    insp.setMessageDetail(mixed);
+    CHECK(insp.progressBadge().accessibleName == "UNCONFIRMED");
+    CHECK(insp.progressBadge().tone == nuski::ui::StatusPill::Tone::Warning);
+    assertAuditsPass(*h.shell, *h.ctx, 1024U, 680U, "cockpit/unconfirmed");
 
     // 4. Verify WebformDossier portal targets render as PORTAL (Info), uncheckable, and never
     //    penalize email ALL SENT progress!
@@ -1661,6 +1991,8 @@ int main() {
     }
 
     testCliPaths();
+    testStatisticsDashboard(*font);
+    testAboutAndThemes(*font);
     testFileDropAndPasteIngest(*font);
     testForensicEditorReflow(*font);
     testCoalescing500And5000Rows(*font);

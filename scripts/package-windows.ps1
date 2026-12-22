@@ -93,6 +93,7 @@ try {
             Copy-Item -Destination $stage -Force
     }
     Copy-Item -LiteralPath "$root\data" -Recurse -Destination $stage
+    Copy-Item -LiteralPath "$root\docs\assets\spamsheriff-icon.png" -Destination "$stage\data"
     Copy-Item -LiteralPath "$root\LICENSE", "$root\README.md", "$root\packaging\THIRD_PARTY_NOTICES.md" -Destination $stage
     $hostIsArm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64
     if (($Arch -eq 'amd64' -and !$hostIsArm64) -or ($Arch -eq 'arm64' -and $hostIsArm64)) {

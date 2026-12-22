@@ -1,6 +1,7 @@
 #include "cli/cli_runner.h"
 
 #include "cli/engine_facade.h"
+#include "core/app_info.h"
 #include "core/paths.h"
 #include "core/sanitize.h"
 
@@ -108,6 +109,7 @@ void printCliUsage(std::ostream& out, std::string_view program_name) {
         << "Usage: " << program_name << " [options] [paths...]\n"
         << "Options:\n"
         << "  --analyze <path>              Analyze .eml/.mbox file or directory\n"
+        << "  --include-chain               Include a recipient-specific chain summary in reports\n"
         << "  --dry-run                     Skip SMTP delivery (analysis can still use the network)\n"
         << "  --resume                      Retry eligible reports and send approved reports\n"
         << "  --send                        Dispatch approved reports via configured SMTP profile\n"
@@ -125,7 +127,9 @@ void printCliUsage(std::ostream& out, std::string_view program_name) {
         << "  --smtp-ca-file <path>         Custom PEM CA bundle for SMTP/IMAP TLS verification\n"
         << "  --smtp-verify-host <host>     Expected TLS verification hostname for SMTP/IMAP\n"
         << "  --help                        Show this help message\n"
-        << "  --version                     Show version information\n";
+        << "  --version                     Show version information\n\n"
+        << core::kCopyright << " (AGPL-3.0-only)\n"
+        << core::kWebsite << "\n" << core::kWarrantyNotice << "\n";
 }
 
 CliOptions parseCliArgs(const std::vector<std::string>& args) {
@@ -133,6 +137,7 @@ CliOptions parseCliArgs(const std::vector<std::string>& args) {
 
     nuski::CliParser parser;
     parser.addFlag("dry-run");
+    parser.addFlag("include-chain");
     parser.addFlag("json");
     parser.addFlag("send");
     parser.addFlag("resume");
@@ -188,6 +193,7 @@ CliOptions parseCliArgs(const std::vector<std::string>& args) {
     }
 
     opts.dry_run = parsed.has("dry-run");
+    opts.include_chain = parsed.has("include-chain");
     opts.json_output = parsed.has("json");
     opts.send = parsed.has("send");
     opts.resume = parsed.has("resume");
@@ -288,6 +294,7 @@ int runCli(
         eopts.data_dir = *opts.data_dir;
     }
     eopts.initial_opsec_mode = opts.opsec_mode;
+    eopts.include_chain = opts.include_chain;
     eopts.auto_start_whodis = needs_analysis;
 
     if (opts.smtp_ca_file.has_value() || opts.smtp_verify_host.has_value()) {

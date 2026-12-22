@@ -1,11 +1,23 @@
 #include "ui/inspector_tabs.h"
 
 #include "ui/triage_view.h"
+#include "forensics/target_policy.h"
 
+#include <nuski/core/json.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <utility>
 
 namespace spamsheriff::ui {
+
+bool requiresIndividualReview(const core::TargetRecord& target) {
+    return target.decision_state == core::DecisionState::ReviewHold &&
+           (target.role == core::TargetRole::Registrar ||
+            target.evidence_class == core::EvidenceClass::ClassC_Unauthenticated ||
+            (target.eligibility_flags & forensics::EligibilityFlags::kFlagProviderReview) != 0U);
+}
+
 namespace {
 
 std::string formatHex64(uint64_t v) {
@@ -22,7 +34,7 @@ std::string formatConfidence(double conf) {
 
 std::string shortDecisionTag(core::DecisionState st) {
     switch (st) {
-        case core::DecisionState::Approved: return "UNSENT";
+        case core::DecisionState::Approved: return "READY";
         case core::DecisionState::Accepted: return "SENT";
         case core::DecisionState::Queued: return "QUEUED";
         case core::DecisionState::Sending: return "SENDING";
@@ -41,17 +53,31 @@ nuski::ui::StatusPill::Tone decisionPillTone(core::DecisionState st) noexcept {
     switch (st) {
         case core::DecisionState::Accepted: return nuski::ui::StatusPill::Tone::Success;
         case core::DecisionState::Queued:
-        case core::DecisionState::Sending: return nuski::ui::StatusPill::Tone::Info;
+        case core::DecisionState::Sending:
+        case core::DecisionState::Approved: return nuski::ui::StatusPill::Tone::Info;
         case core::DecisionState::ReviewHold:
         case core::DecisionState::Deferred:
         case core::DecisionState::DeliveryUnknown: return nuski::ui::StatusPill::Tone::Warning;
         case core::DecisionState::Rejected:
         case core::DecisionState::Suppressed: return nuski::ui::StatusPill::Tone::Danger;
-        case core::DecisionState::Approved:
         case core::DecisionState::Draft:
         case core::DecisionState::Skipped: return nuski::ui::StatusPill::Tone::Neutral;
     }
     return nuski::ui::StatusPill::Tone::Neutral;
+}
+
+std::string holdExplanation(const core::TargetRecord& target) {
+    if (target.eligibility_flags & forensics::EligibilityFlags::kFlagProviderReview)
+        return "Check instructions in Form Fields.";
+    if (target.role == core::TargetRole::Registrar) return "Review for DNS abuse first.";
+    using nuski::core::JsonValue;
+    const auto reasons = JsonValue::parse(target.reasons_json);
+    if (const auto* obj = reasons ? reasons->getIf<JsonValue::Object>() : nullptr) {
+        if (const auto it = obj->find("operator_hold_reason"); it != obj->end()) {
+            if (const auto* text = it->second.getIf<std::string>()) return toSafeAsciiLine(*text, 96U);
+        }
+    }
+    return "Review this recipient before sending.";
 }
 
 std::string shortTargetTag(const core::TargetRecord& t) {
@@ -224,9 +250,8 @@ InspectorTabs::InspectorTabs()
         auto& scroll = page.emplace<nuski::ui::ScrollArea>();
         scroll.semanticId = "inspector/targets/checklist_scroll";
         scroll.accessibleName = "Abuse Report Recipients";
-        scroll.preferred = {320.f, 108.f};
-        scroll.minSize = {220.f, 104.f};
-        scroll.flexShrink = 0.f;
+        scroll.preferred.width = 320.f;
+        scroll.minSize = {220.f, 42.f};
         checklist_scroll_ = &scroll;
 
         auto& items = scroll.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Column, 4.f, 4.f);
@@ -241,6 +266,7 @@ InspectorTabs::InspectorTabs()
         auto& send_btn = primary_row.emplace<nuski::ui::Button>(
             "Send Reports", nuski::ui::ButtonVariant::Primary);
         send_btn.semanticId = "inspector/targets/send_reports";
+        send_btn.tooltip = "Send checked email reports for this message only";
         send_btn.minSize = {144.f, 34.f};
         send_btn.flexShrink = 0.f;
         send_reports_btn_ = &send_btn;
@@ -278,29 +304,47 @@ InspectorTabs::InspectorTabs()
         auto& tools = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 6.f, 0.f);
         tools.semanticId = "inspector/targets/tools";
         tools.flexShrink = 0.f;
+        auto& fields = tools.emplace<nuski::ui::Button>(
+            "Form Fields...", nuski::ui::ButtonVariant::Tonal);
+        fields.semanticId = "inspector/targets/form_fields";
+        fields.tooltip = "Review and copy fields or save a redacted email for the selected provider";
+        fields.flexShrink = 0.f;
+        form_btn_ = &fields;
+        keep(fields.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
+                                    [](InspectorTabs& self) { self.formRequested.emit(); }));
         auto& copy_btn = tools.emplace<nuski::ui::Button>(
             "Copy Dossier", nuski::ui::ButtonVariant::Tonal);
         copy_btn.semanticId = "inspector/targets/copy_dossier";
+        copy_btn.tooltip = "Copy the combined report with Strict Privacy redactions";
+        copy_dossier_btn_ = &copy_btn;
         copy_btn.minSize = {104.f, 30.f};
         copy_btn.flexShrink = 0.f;
 
         auto& open_btn = tools.emplace<nuski::ui::Button>(
             "Open Portal", nuski::ui::ButtonVariant::Tonal);
         open_btn.semanticId = "inspector/targets/open_portal";
+        open_btn.tooltip = "Open the selected provider's submission form";
+        open_portal_btn_ = &open_btn;
         open_btn.minSize = {96.f, 30.f};
         open_btn.flexShrink = 0.f;
 
         auto& suppress_btn = tools.emplace<nuski::ui::Button>(
             "Suppress", nuski::ui::ButtonVariant::Danger);
         suppress_btn.semanticId = "inspector/targets/suppress";
+        suppress_btn.tooltip = "Suppress reports to this contact";
+        suppress_btn_ = &suppress_btn;
         suppress_btn.minSize = {82.f, 30.f};
         suppress_btn.flexShrink = 0.f;
 
         auto& retry = tools.emplace<nuski::ui::Button>("Retry Failed", nuski::ui::ButtonVariant::Tonal);
         retry.semanticId = "inspector/targets/retry_failed";
+        retry.tooltip = "Retry eligible failures and send approved reports for this message";
         retry.visible = false;
         retry.flexShrink = 0.f;
         retry_failed_btn_ = &retry;
+        for (auto* button : {&all_btn, &none_btn, &fields, &copy_btn, &open_btn, &suppress_btn, &retry}) {
+            button->buttonSize = nuski::ui::ButtonSize::Compact;
+        }
         keep(retry.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self) {
             if (self.detail_) {
                 self.retryMessageFailedRequested.emit(self.detail_->message.id);
@@ -329,10 +373,23 @@ InspectorTabs::InspectorTabs()
         status_lbl.flexGrow = 1.f;
         target_status_label_ = &status_lbl;
 
-        auto& meta_lbl = page.emplace<nuski::ui::Label>("No target selected.", 12.f, true);
+        auto& meta = page.emplace<nuski::ui::FlexBox>(nuski::ui::Direction::Row, 8.f, 0.f);
+        meta.align = nuski::ui::Align::Center;
+        meta.flexShrink = 0.f;
+        auto& chain = meta.emplace<nuski::ui::CheckBox>("Include report chain", false);
+        chain_box_ = &chain;
+        chain.semanticId = "inspector/targets/chain";
+        chain.tooltip = "Add a role-specific summary to every recipient's report for this message during this session";
+        chain.flexShrink = 0.f;
+        keep(chain.toggled.connect(nuski::WeakRef<InspectorTabs>(*this), [](InspectorTabs& self, bool enabled) {
+            if (!self.detail_) return;
+            self.chainChanged.emit(self.detail_->message.id, enabled);
+            self.refreshSelectedTargetView();
+        }));
+        auto& meta_lbl = meta.emplace<nuski::ui::Label>("No target selected.", 12.f, true);
         meta_lbl.semanticId = "inspector/targets/meta";
         meta_lbl.allowElide = true;
-        meta_lbl.flexShrink = 0.f;
+        meta_lbl.flexGrow = 1.f;
         target_meta_label_ = &meta_lbl;
 
         auto& arf_edit = page.emplace<nuski::ui::TextEdit>();
@@ -343,7 +400,7 @@ InspectorTabs::InspectorTabs()
         arf_edit.monospace = true;
         arf_edit.wordWrap = true;
         arf_edit.flexGrow = 1.f;
-        arf_edit.minSize = {200.f, 110.f};
+        arf_edit.minSize = {200.f, 88.f};
         arf_preview_edit_ = &arf_edit;
 
         keep(all_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
@@ -506,7 +563,7 @@ void InspectorTabs::setMessageDetail(std::optional<core::MessageDetail> detail) 
 
     if (header_label_) {
         if (!detail_.has_value()) {
-            header_label_->accessibleName = "Paste or drop spam to inspect & report";
+            header_label_->accessibleName = "No message selected";
         } else {
             const std::string subj = toSafeAsciiLine(detail_->message.subject_utf8, 80U);
             const std::string ip_part = detail_->message.injection_ip.empty()
@@ -661,10 +718,38 @@ void InspectorTabs::setUserIdentitiesProvider(UserIdentitiesProvider provider) {
 
 void InspectorTabs::setCuratedPortalUrls(std::vector<std::string> urls) {
     curated_portal_urls_ = std::move(urls);
+    open_portal_btn_->states.enabled = !selectedPortal().empty();
+}
+
+void InspectorTabs::setPortalProvider(PortalProvider provider) {
+    portal_provider_ = std::move(provider);
+    open_portal_btn_->states.enabled = !selectedPortal().empty();
+}
+
+std::string InspectorTabs::selectedPortal() const {
+    const auto t = selectedTarget();
+    if (!t) return {};
+    std::string url;
+    if (t->contact_kind == core::ContactKind::WebformDossier) url = t->abuse_contact;
+    else if (portal_provider_) url = portal_provider_(*t);
+    return dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl(url, curated_portal_urls_)
+        ? url : std::string{};
+}
+
+bool InspectorTabs::launchPortal(const std::string& url, std::string* error) {
+    return dispatch::WebformDossierExporter::openCuratedPortal(
+        url, curated_portal_urls_, error, portal_spawn_override_);
 }
 
 void InspectorTabs::setPortalSpawnOverride(dispatch::WebformDossierExporter::SpawnFn fn) {
     portal_spawn_override_ = std::move(fn);
+}
+
+void InspectorTabs::setDispatchBusy(bool busy) {
+    if (dispatch_busy_ == busy) return;
+    dispatch_busy_ = busy;
+    chain_box_->states.enabled = !busy && selectedTarget().has_value();
+    rebuildChecklist();
 }
 
 void InspectorTabs::rebuildChecklist() {
@@ -677,8 +762,6 @@ void InspectorTabs::rebuildChecklist() {
     ignore_msg_btn_->states.enabled = detail_.has_value();
     whitelist_msg_btn_->states.enabled = detail_.has_value();
     delete_msg_btn_->states.enabled = detail_.has_value();
-    check_all_btn_->states.enabled = check_none_btn_->states.enabled = !ignored;
-    send_reports_btn_->states.enabled = !ignored;
 
     const std::size_t approved = approvedTargetCount();
     std::size_t email_total = 0U;
@@ -687,6 +770,8 @@ void InspectorTabs::rebuildChecklist() {
     std::size_t sending_n = 0U;
     std::size_t resumable = 0U;
     std::size_t failed_n = 0U;
+    std::size_t unconfirmed_n = 0U;
+    std::size_t checkable = 0U;
     if (detail_.has_value()) {
         for (const auto& t : detail_->targets) {
             if (t.contact_kind == core::ContactKind::WebformDossier) {
@@ -694,6 +779,7 @@ void InspectorTabs::rebuildChecklist() {
                 continue;
             }
             ++email_total;
+            if (isTargetCheckable(t) && !requiresIndividualReview(t)) ++checkable;
             switch (t.decision_state) {
                 case core::DecisionState::Accepted:
                     ++sent_n;
@@ -705,8 +791,10 @@ void InspectorTabs::rebuildChecklist() {
                 case core::DecisionState::Deferred:
                 case core::DecisionState::Rejected:
                     ++resumable;
-                    [[fallthrough]];
+                    ++failed_n;
+                    break;
                 case core::DecisionState::DeliveryUnknown:
+                    ++unconfirmed_n;
                     ++failed_n;
                     break;
                 default:
@@ -715,30 +803,37 @@ void InspectorTabs::rebuildChecklist() {
         }
     }
 
+    // Give unused recipient space to the preview. Narrow windows can still
+    // scroll the list when both the mailhost and undo banners are present.
+    const auto visible_rows = std::clamp<std::size_t>(email_total + portal_total, 1U, 3U);
+    checklist_scroll_->preferred.height = 4.f + 38.f * static_cast<float>(visible_rows);
+    check_all_btn_->states.enabled = !ignored && checkable > approved;
+    check_none_btn_->states.enabled = !ignored && approved > 0;
+    send_reports_btn_->states.enabled = !dispatch_busy_ && !ignored && approved > 0 && !sending_n;
+    retry_failed_btn_->states.enabled = !dispatch_busy_ && !sending_n;
     if (recipients_header_label_) {
         if (!detail_.has_value()) {
-            recipients_header_label_->accessibleName = "Paste or drop spam to identify abuse desks:";
+            recipients_header_label_->accessibleName = "Select a message to review recipients";
         } else if (ignored) {
-            recipients_header_label_->accessibleName = "Marked OK / Ignored - will not be reported:";
+            recipients_header_label_->accessibleName = "Ignored message";
         } else if (email_total == 0U && portal_total == 0U) {
-            recipients_header_label_->accessibleName = "No abuse desks resolved for this email:";
+            recipients_header_label_->accessibleName = "No abuse contacts found";
         } else if (email_total == 0U) {
             recipients_header_label_->accessibleName =
-                std::to_string(portal_total) + " webform portal(s) (manual submit):";
+                "Web forms for manual submission";
         } else if (sent_n == email_total) {
             recipients_header_label_->accessibleName =
-                "All " + std::to_string(email_total) + " email report(s) sent" +
-                (portal_total > 0U ? (" (+" + std::to_string(portal_total) + " portal):") : ":");
+                "All email reports sent" + std::string(portal_total ? " (web forms are manual)" : "");
         } else if (sent_n > 0U) {
             recipients_header_label_->accessibleName =
                 "Recipients (" + std::to_string(sent_n) + " sent, " +
                 std::to_string(approved) + " ready of " + std::to_string(email_total) +
-                (portal_total > 0U ? (", +" + std::to_string(portal_total) + " portal") : "") + "):";
+                (portal_total > 0U ? (", +" + std::to_string(portal_total) + " portal") : "") + ")";
         } else {
             recipients_header_label_->accessibleName =
                 "Report recipients (" + std::to_string(approved) + " of " +
                 std::to_string(email_total) + " selected" +
-                (portal_total > 0U ? (", +" + std::to_string(portal_total) + " portal") : "") + "):";
+                (portal_total > 0U ? (", +" + std::to_string(portal_total) + " portal") : "") + ")";
         }
     }
 
@@ -752,12 +847,12 @@ void InspectorTabs::rebuildChecklist() {
             progress_badge_->accessibleName = "NO TARGETS";
             progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
             progress_bar_->setProgress(0.f);
-            progress_text_->accessibleName = "0/0 sent";
+            progress_text_->accessibleName = "No email to send";
         } else if (email_total == 0U) {
             progress_badge_->accessibleName = "PORTAL ONLY";
             progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
             progress_bar_->setProgress(0.f);
-            progress_text_->accessibleName = std::to_string(portal_total) + " webform portal(s)";
+            progress_text_->accessibleName = std::to_string(portal_total) + (portal_total == 1 ? " portal" : " portals");
         } else {
             progress_bar_->setProgress(static_cast<float>(sent_n) / static_cast<float>(email_total));
             if (sending_n > 0U) {
@@ -766,6 +861,9 @@ void InspectorTabs::rebuildChecklist() {
             } else if (sent_n >= email_total) {
                 progress_badge_->accessibleName = "ALL SENT";
                 progress_badge_->tone = nuski::ui::StatusPill::Tone::Success;
+            } else if (unconfirmed_n > 0U) {
+                progress_badge_->accessibleName = "UNCONFIRMED";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
             } else if (sent_n > 0U && failed_n > 0U) {
                 progress_badge_->accessibleName = "PARTIAL / FAIL";
                 progress_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
@@ -775,13 +873,18 @@ void InspectorTabs::rebuildChecklist() {
             } else if (failed_n > 0U) {
                 progress_badge_->accessibleName = "FAILED";
                 progress_badge_->tone = nuski::ui::StatusPill::Tone::Danger;
+            } else if (approved > 0U) {
+                progress_badge_->accessibleName = "READY";
+                progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
             } else {
-                progress_badge_->accessibleName = "NOT SENT";
+                progress_badge_->accessibleName = "REVIEW";
                 progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
             }
             std::string ptxt = std::to_string(sent_n) + "/" + std::to_string(email_total) + " sent";
             if (sending_n > 0U) {
                 ptxt += " (" + std::to_string(sending_n) + " sending)";
+            } else if (unconfirmed_n > 0U) {
+                ptxt += " (" + std::to_string(unconfirmed_n) + " unconfirmed)";
             } else if (failed_n > 0U) {
                 ptxt += " (" + std::to_string(failed_n) + " failed)";
             } else if (portal_total > 0U) {
@@ -795,6 +898,8 @@ void InspectorTabs::rebuildChecklist() {
         resumable = resumable_count_provider_(detail_->message.id);
     }
     retry_failed_btn_->visible = !ignored && resumable > 0;
+    // The same portal is also available from Form Fields during a retry.
+    open_portal_btn_->visible = !retry_failed_btn_->visible;
     retry_failed_btn_->accessibleName = "Retry Failed (" + std::to_string(resumable) + ")";
 
     if (send_reports_btn_) {
@@ -874,7 +979,7 @@ void InspectorTabs::rebuildChecklist() {
         auto& empty_lbl = checklist_items_->emplace<nuski::ui::Label>(
             detail_.has_value()
                 ? "No abuse contacts found. Inspect Hops or Raw tabs for details."
-                : "Click 'Paste Clipboard' or drop .eml files anywhere to start.",
+                : "Choose All Messages to see the full queue.",
             12.f,
             true);
         empty_lbl.semanticId = "inspector/targets/checklist_empty";
@@ -977,11 +1082,19 @@ void InspectorTabs::refreshSelectedTargetView() {
         return;
     }
     const auto t = selectedTarget();
+    copy_dossier_btn_->states.enabled = t.has_value();
+    form_btn_->states.enabled = t.has_value();
+    open_portal_btn_->states.enabled = !selectedPortal().empty();
+    suppress_btn_->states.enabled = t && !t->abuse_contact.empty() &&
+                                    t->contact_kind != core::ContactKind::WebformDossier;
+    chain_box_->states.enabled = t.has_value() && !dispatch_busy_;
+    chain_box_->states.checked = detail_ && chain_provider_ && chain_provider_(detail_->message.id);
+    munge_seg_->states.enabled = t && t->contact_kind != core::ContactKind::WebformDossier;
     if (!t.has_value()) {
         target_meta_label_->accessibleName = "No target selected.";
         arf_preview_edit_->setText("");
         if (target_status_label_) {
-            target_status_label_->accessibleName = "Ready.";
+            target_status_label_->accessibleName = "";
         }
         return;
     }
@@ -996,10 +1109,10 @@ void InspectorTabs::refreshSelectedTargetView() {
     if (is_portal) {
         if (target_status_label_) {
             target_status_label_->accessibleName =
-                "Webform only - click Copy Dossier then Open Portal";
+                "Use Form Fields to prepare a manual report.";
         }
         if (dossier_builder_) {
-            const std::string dossier = dossier_builder_(t->id, selectedMungeMode());
+            const std::string dossier = dossier_builder_(t->id, core::MungeMode::StrictPrivacy);
             if (!dossier.empty()) {
                 arf_preview_edit_->setText(toSafeAsciiMultiline(dossier, 32768U));
                 return;
@@ -1013,7 +1126,7 @@ void InspectorTabs::refreshSelectedTargetView() {
             }
         }
         arf_preview_edit_->setText(
-            "Webform-only operator: click Copy Dossier then Open Portal to submit.");
+            "Use Form Fields to review the evidence and open the provider's form.");
         return;
     }
 
@@ -1032,10 +1145,15 @@ void InspectorTabs::refreshSelectedTargetView() {
         if (res.ok) {
             arf_preview_edit_->setText(toSafeAsciiMultiline(res.rfc5322_message, 32768U));
             if (!retry_hint && target_status_label_) {
-                target_status_label_->accessibleName =
-                    "ARF ready (" +
-                    std::string(res.effective_munge_mode == core::MungeMode::DkimSafe ? "DKIM-Safe" : "Strict Privacy") +
-                    (res.used_headers_only_fallback ? ", headers-only" : "") + ")";
+                if (t->decision_state == core::DecisionState::ReviewHold) {
+                    target_status_label_->accessibleName = holdExplanation(*t);
+                } else if (res.used_headers_only_fallback) {
+                    target_status_label_->accessibleName = "Headers only";
+                } else if (res.effective_munge_mode != selectedMungeMode()) {
+                    target_status_label_->accessibleName = "No valid DKIM. Using Strict Privacy.";
+                } else {
+                    target_status_label_->accessibleName = "Preview ready";
+                }
             }
             return;
         }
@@ -1231,9 +1349,9 @@ void InspectorTabs::onCopyDossier() {
 
     std::string dossier;
     if (dossier_builder_) {
-        dossier = dossier_builder_(t->id, selectedMungeMode());
+        dossier = dossier_builder_(t->id, core::MungeMode::StrictPrivacy);
     }
-    if (dossier.empty()) {
+    if (!dossier_builder_) {
         dispatch::ArfRequest req;
         req.reporter_from = reporter_from_provider_ ? reporter_from_provider_() : std::string{};
         if (req.reporter_from.empty()) {
@@ -1251,12 +1369,7 @@ void InspectorTabs::onCopyDossier() {
         if (user_identities_provider_) {
             req.user_identities = user_identities_provider_();
         }
-        req.requested_munge_mode = selectedMungeMode();
-        for (const auto& a : detail_->artifacts) {
-            if (a.kind == core::ArtifactKind::Url && !a.canonical_value.empty()) {
-                req.reported_uris.push_back(a.canonical_value);
-            }
-        }
+        req.requested_munge_mode = core::MungeMode::StrictPrivacy;
         dossier = dispatch::WebformDossierExporter::buildDossierText(req);
     }
     if (dossier.empty()) {
@@ -1284,10 +1397,7 @@ void InspectorTabs::onOpenPortal() {
         return;
     }
 
-    std::string portal_url;
-    if (t->abuse_contact.rfind("https://", 0) == 0U) {
-        portal_url = t->abuse_contact;
-    }
+    const auto portal_url = selectedPortal();
     if (portal_url.empty()) {
         if (target_status_label_) {
             target_status_label_->accessibleName = "Selected target has no curated https:// portal URL.";
@@ -1296,8 +1406,7 @@ void InspectorTabs::onOpenPortal() {
     }
 
     std::string err;
-    const bool ok = dispatch::WebformDossierExporter::openCuratedPortal(
-        portal_url, curated_portal_urls_, &err, portal_spawn_override_);
+    const bool ok = launchPortal(portal_url, &err);
     if (target_status_label_) {
         target_status_label_->accessibleName = ok
             ? "Opened curated abuse portal."

@@ -7,17 +7,17 @@
 **Stop spam at the source.** A native C++20 desktop app and command-line tool for **Windows, Linux, and macOS** that traces raw spam emails back to the real sending server and reports them directly to the network operators responsible.
 
 [![Release](https://img.shields.io/github/v/release/masterhej/spamsheriff?style=for-the-badge&logo=github&label=Release&color=f59e0b&labelColor=0f172a)](https://github.com/masterhej/spamsheriff/releases/latest)
-[![Website](https://img.shields.io/badge/Website-cyberfracture.com-22d3ee?style=for-the-badge&labelColor=0f172a)](https://cyberfracture.com/software/spamsheriff)
+[![Website](https://img.shields.io/badge/Website-cyberfracture.com-22d3ee?style=for-the-badge&labelColor=0f172a)](https://cyberfracture.com/software/spamsheriff/)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows_%7C_Linux_%7C_macOS-38bdf8?style=for-the-badge&labelColor=0f172a)](#build-and-test)
 [![C++20](https://img.shields.io/badge/Native-C%2B%2B20_%2B_Nuski-10b981?style=for-the-badge&logo=cplusplus&logoColor=white&labelColor=0f172a)](#build-and-test)
 [![Whodis](https://img.shields.io/badge/Lookups-Whodis_RDAP_%26_WHOIS-38bdf8?style=for-the-badge&labelColor=0f172a)](#what-spamsheriff-does)
 [![ARF RFC 5965](https://img.shields.io/badge/Reports-RFC_5965_ARF-f59e0b?style=for-the-badge&labelColor=0f172a)](#what-spamsheriff-does)
-[![Verified Operators](https://img.shields.io/badge/Abuse_Directory-164_Operators-34d399?style=for-the-badge&labelColor=0f172a)](data/abuse_routing.json)
+[![Verified Operators](https://img.shields.io/badge/Abuse_Directory-202_Operators-34d399?style=for-the-badge&labelColor=0f172a)](data/abuse_routing.json)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0--only-22d3ee?style=for-the-badge&labelColor=0f172a)](LICENSE)
 
 <br/>
 
-[Website](https://cyberfracture.com/software/spamsheriff) &bull;
+[Website](https://cyberfracture.com/software/spamsheriff/) &bull;
 [Demo Video](#demo-video) &bull;
 [How It Works](#how-it-works) &bull;
 [Screenshots](#desktop-screenshots) &bull;
@@ -60,15 +60,15 @@ See SpamSheriff in action — pasting a raw spam email, automatically finding th
 
 ![SpamSheriff 3-Step Workflow: Paste Spam, Notify the Real Host, Stop the Spammer](docs/assets/spamsheriff-explainer.png)
 
-1. **Put your spam in** — Click **Paste Clipboard**, paste raw RFC 5322 email source, drop `.eml` / `.mbox` files, watch a directory, or pull directly from a spam folder over IMAP.
-2. **Hit Send to notify the real host** — SpamSheriff walks your trusted `Received` chain past forged headers, resolves the real connecting IP and infrastructure via DNS and [Whodis](https://github.com/masterhej/whodis), runs 10 anti-false-blame policy checks, redacts your address, and dispatches RFC 5965 ARF reports (or copies a ready dossier for web-only portals).
-3. **The host shuts the spam machine down** — Once the server operator gets verifiable proof of an infected or abused machine on their network, they terminate the spammer's access.
+1. **Import the original message.** Choose **Analyze Clipboard**, paste the full email source, drop `.eml` or `.mbox` files, watch a directory, or pull messages from a spam folder over IMAP.
+2. **Review the evidence.** SpamSheriff follows the trusted `Received` headers, checks the connecting IP with DNS and [Whodis](https://github.com/masterhej/whodis), and suggests abuse contacts. Check each recipient and the redacted report preview.
+3. **Notify the operator.** Choose **Send Reports** to send the selected email reports, or use **Form Fields** to copy evidence into a provider's web form. The operator decides what action to take.
 
 ---
 
 ## Desktop Screenshots
 
-Native desktop interface built with C++20 and [Nuski](https://github.com/cyberfracture/nuski) for Windows, Linux, and macOS, supporting **Midnight** (dark) and **Daylight** (light) themes.
+The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows, Linux, and macOS. Choose **Midnight**, **Daylight**, **Graphite**, **Nord**, **Solarized Dark**, **Paper**, **Sage**, or **Amber** from **View**. Use **Ctrl+T** (**Cmd+T** on macOS) to cycle through them. SpamSheriff remembers your choice in the current state directory.
 
 <table>
   <tr>
@@ -78,7 +78,7 @@ Native desktop interface built with C++20 and [Nuski](https://github.com/cyberfr
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/screenshots/screenshot-10-cockpit-daylight.png" alt="SpamSheriff Report Cockpit (Daylight Theme)" width="100%" /><br/>
-      <b>Report Cockpit (Daylight)</b> — Instant light/dark theme toggle from the View menu.
+      <b>Report Cockpit (Daylight)</b> — Select a color theme from the View menu.
     </td>
   </tr>
   <tr>
@@ -139,12 +139,13 @@ Native desktop interface built with C++20 and [Nuski](https://github.com/cyberfr
 
 | Area | Capabilities |
 | --- | --- |
-| **Flexible Intake** | One-click **Paste Clipboard**, raw paste drawer, `.eml` and `.mbox` drag-and-drop / file open, directory watcher, and IMAP spam-folder pulling. |
+| **Flexible Intake** | One-click **Analyze Clipboard**, raw paste drawer, `.eml` and `.mbox` drag-and-drop / file open, directory watcher, and IMAP spam-folder pulling. |
 | **Header & Auth Forensics** | Walks your calibrated trusted `Received` ingress boundary, flags forged lower hops and timestamp inversions, and verifies **SPF**, **DKIM**, **DMARC**, **ARC**, and reverse DNS. |
-| **Abuse Routing & Whodis** | Runs local DNS and [Whodis](https://github.com/masterhej/whodis) RDAP / ASN / WHOIS lookups matched against the audited [164-operator abuse directory](data/abuse_routing.json) — covering origin networks, ESPs, hosting providers, registrars, and compromised hosts while filtering parking CIDRs, CDNs, and privacy proxies. |
+| **Abuse Routing & Whodis** | Runs local DNS and [Whodis](https://github.com/masterhej/whodis) RDAP / ASN / WHOIS lookups matched against the [202-operator abuse directory](data/abuse_routing.json) — covering origin networks, ESPs, hosting providers, registrars, and compromised hosts while filtering parking CIDRs, CDNs, and privacy proxies. |
 | **10 Safety Policy Checks** | Prevents false blame by flagging spoofed victims (anti-Joe-Job), stale evidence, unverified relays, whitelisted addresses, and suppressed desks before sending. |
 | **Privacy Redaction** | Choose **DKIM-Safe** (preserves cryptographically signed headers so operators can verify proof) or **Strict Privacy** (redacts your configured identities more aggressively even where signatures cover them). |
-| **RFC 5965 ARF & Portals** | Dispatches compliant `multipart/report` (`feedback-report`) messages over TLS 1.2/1.3 SMTP with connection pooling, rate limits, and one-click resume after quota pauses — or uses **Copy Dossier** + **Open Portal** for web-only desks. |
+| **RFC 5965 ARF & Portals** | Dispatches `multipart/report` (`feedback-report`) messages over TLS 1.2/1.3 SMTP with connection pooling, rate limits, and one-click resume after quota pauses — or prepares individual **Form Fields** and a redacted email for manual submission. |
+| **Spam Statistics** | Chart incoming messages by day and hour, rank addresses and sites, and export the results to a private or anonymized PDF. |
 | **Campaign Grouping** | Automatically clusters related spam waves together so you can inspect and report an entire run at once. |
 | **100% Local & Private** | Native C++20 desktop app + headless CLI (`spamsheriff-cli`) for Windows, Linux, and macOS with local SQLite state and cache, immutable compressed message blobs, and an encrypted local credential vault — zero cloud backend or telemetry. |
 
@@ -156,13 +157,13 @@ Download packages and `SHA256SUMS.txt` from [GitHub Releases](https://github.com
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **Windows (x64)** | [spamsheriff-0.2.0-windows-amd64-setup.exe](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-windows-amd64-setup.exe) | Per-user NSIS installer (`%LOCALAPPDATA%\Programs\SpamSheriff`) |
-| **Windows (x64 Portable)** | [spamsheriff-0.2.0-windows-amd64-portable.zip](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-windows-amd64-portable.zip) | Self-contained folder (`spamsheriff.exe`, `spamsheriff-cli.exe`, `whodis-gui-engine.exe`, `data/`, DLLs) |
-| **macOS (Apple Silicon)** | [spamsheriff-0.2.0-macos-arm64.dmg](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-macos-arm64.dmg) | Universal-ready `SpamSheriff.app` bundle (arm64, bundled Frameworks, ad-hoc signed) |
-| **Linux (x86-64 AppImage)** | [spamsheriff-0.2.0-x86_64.AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-x86_64.AppImage) (+ `.zsync`) | Portable AppImage built on Ubuntu 24.04 (`glibc 2.39`), X11 & Wayland |
-| **Arch / Artix Linux (x86-64)** | [spamsheriff-0.2.0-1-x86_64.pkg.tar.zst](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-1-x86_64.pkg.tar.zst) | Install with `sudo pacman -U spamsheriff-0.2.0-1-x86_64.pkg.tar.zst` |
-| **Linux (x86-64 Tarball)** | [spamsheriff-0.2.0-linux-x86_64.tar.gz](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-linux-x86_64.tar.gz) | Portable archive (`spamsheriff`, `spamsheriff-cli`, `whodis-gui-engine`, `data/`) |
-| **Checksums** | [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/SHA256SUMS.txt) | Verify downloads before running (`sha256sum --check --ignore-missing SHA256SUMS.txt`) |
+| **Windows (x64)** | [spamsheriff-0.3.0-windows-amd64-setup.exe](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-windows-amd64-setup.exe) | Per-user NSIS installer (`%LOCALAPPDATA%\Programs\SpamSheriff`) |
+| **Windows (x64 Portable)** | [spamsheriff-0.3.0-windows-amd64-portable.zip](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-windows-amd64-portable.zip) | Self-contained folder (`spamsheriff.exe`, `spamsheriff-cli.exe`, `whodis-gui-engine.exe`, `data/`, DLLs) |
+| **macOS (Apple Silicon)** | [spamsheriff-0.3.0-macos-arm64.dmg](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-macos-arm64.dmg) | Universal-ready `SpamSheriff.app` bundle (arm64, bundled Frameworks, ad-hoc signed) |
+| **Linux (x86-64 AppImage)** | [spamsheriff-0.3.0-x86_64.AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-x86_64.AppImage) (+ `.zsync`) | Portable AppImage built on Ubuntu 24.04 (`glibc 2.39`), X11 & Wayland |
+| **Arch / Artix Linux (x86-64)** | [spamsheriff-0.3.0-1-x86_64.pkg.tar.zst](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-1-x86_64.pkg.tar.zst) | Install with `sudo pacman -U spamsheriff-0.3.0-1-x86_64.pkg.tar.zst` |
+| **Linux (x86-64 Tarball)** | [spamsheriff-0.3.0-linux-x86_64.tar.gz](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/spamsheriff-0.3.0-linux-x86_64.tar.gz) | Portable archive (`spamsheriff`, `spamsheriff-cli`, `whodis-gui-engine`, `data/`) |
+| **Checksums** | [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.3.0/SHA256SUMS.txt) | Verify downloads before running (`sha256sum --check --ignore-missing SHA256SUMS.txt`) |
 
 > **Unsigned desktop builds:** Desktop binaries are intentionally unsigned (macOS `.app` uses ad-hoc signing). On macOS, open via Right-Click → **Open** (or remove quarantine with `xattr -dr com.apple.quarantine /Applications/SpamSheriff.app`); on Windows, click **More info → Run anyway** if SmartScreen prompts.
 
@@ -178,8 +179,46 @@ Download packages and `SHA256SUMS.txt` from [GitHub Releases](https://github.com
 
 1. Open **Settings** and add your email addresses and inbound mail servers under **Mailhosts & IDs** for accurate boundary detection and redaction.
 2. Add and verify your SMTP profile under **SMTP / IMAP**.
-3. Click **Paste Clipboard**, press **Ctrl+Shift+V** to paste raw email source, or press **Ctrl+O** to open `.eml` / `.mbox` files.
-4. Review the selected abuse desks and ARF draft in the **Report** tab, then click **Send Reports** (or **Copy Dossier** / **Open Portal** for web-only operators).
+3. Click **Analyze Clipboard**, press **Ctrl+Shift+V** to paste raw email source, or press **Ctrl+O** to open `.eml` / `.mbox` files.
+4. The bar below the toolbar shows what SpamSheriff is doing and suggests the next step. In **Report**, select a recipient to preview its draft. Use the checkboxes to approve who receives a report.
+5. **Send Reports** sends the checked reports for the selected message. **Report All** sends approved reports across the entire queue, including messages hidden by a filter. Web forms always require manual submission.
+6. An SMTP acceptance confirms that the mail server took the report. Check the delivery summary and **Transcript** tab for failures. **Retry Failed** applies to the selected message. **Resume Failed** applies to the full queue. Both include approved reports in their scope. If delivery is unconfirmed, check the server records before taking further action.
+
+Open **Help → About SpamSheriff** for the version, website, license, and warranty notice.
+
+### Spam statistics and PDF reports
+
+Open **Tools → Spam Statistics** for a local snapshot of your saved mail. Select **All time**, **7 days**, **30 days** or **90 days**. Hover over a bar for the exact count. **Refresh** includes recent imports and reporting decisions.
+
+![Spam statistics with daily and hourly charts and a ranking of synthetic recipient addresses](docs/assets/screenshots/screenshot-14-statistics.png)
+
+- **Recipients** ranks original or envelope addresses. If neither is present, SpamSheriff uses Delivered-To, then a single unambiguous To address. **Mailboxes** groups by the final Delivered-To address so aliases can be compared with the inbox receiving them.
+- **Senders** and **From domains** use the claimed From header, which can be forged. **Sending IPs** uses the recorded mail server at the receiving boundary. Each **Linked sites** entry counts a stored host once per message, regardless of repeated links.
+- **Filter by selected** or double-click a row to narrow the charts and all rankings. Selecting a recipient this way opens the sender list for that address. **Clear filter** restores the full period. Search only filters the visible list.
+- **Export PDF...** saves the charts and all ranking pages for the selected period and filter. **Anonymize PDF** replaces email addresses, domains, IPs and sites with numbered labels by default. Turn it off to include the full identifiers. The export retains dates and counts. Save under a new filename.
+
+Each saved message counts once. Ignored mail, delivery failures and unreadable originals are excluded. **Reported** counts messages with at least one report accepted by a mail server. It does not indicate that an abuse team took action. Calendar periods include today in UTC. Undated mail appears in the all-time totals only.
+
+### Choosing a reporting channel
+
+Open **Tools → Reporting Guide** and search by provider, domain or abuse address. Check the published procedure before sharing evidence. **Other channels** lists 15 manual options, including SpamCop, APWG and regional agencies. These services stay out of the send queue.
+
+![SpamSheriff reporting guide showing manual channels and SpamCop's review step](docs/assets/screenshots/screenshot-12-reporting-guide.png)
+
+In **Report**, turn on **Include report chain** to add context for each recipient. The checkbox starts off and applies to one message during the current session. A mail provider can see the trusted SMTP peer and queue ID. A website host sees the relevant site and hosting IP. Each copy marks the recipient's role. Review the preview or copy the **Report chain** field separately.
+
+See the [reporting guide and sources](docs/reporting-practices.md) for evidence requirements, privacy considerations and follow-ups.
+
+### Preparing an abuse form
+
+![SpamSheriff showing Porkbun instructions, copy buttons for each field and an editable description](docs/assets/screenshots/screenshot-11-abuse-form.png)
+
+1. In **Report**, select a recipient and choose **Form Fields...**. Read the provider's instructions. For ordinary spam, start with the sending provider. Check for evidence of DNS abuse before individually approving a held registrar.
+2. Edit **Description** for the form's narrative field. Edits last until you close the dialog and leave your email draft unchanged. Choose **Copy** beside a field for just its value. Website reports separate the hosting IP and relevant links from the mail server. Sender reports include delivery details when available.
+3. Check the plain-text URLs and redactions before sharing. Form fields, **Copy Dossier** and **Save Redacted .eml...** use Strict Privacy. A provider may still request the original message, the recipient address, or a dated screenshot. Decide separately whether to disclose those.
+4. Choose **Open Portal** when available, paste the fields, attach any evidence you choose and submit on the provider's site. SpamSheriff opens the site without uploading the evidence. **Copy Dossier** remains available for a single combined text field.
+
+For follow-ups, reply to the provider's existing case. For Vercel, SpamSheriff holds repeat individual email reports with the same URL set while delivery is pending or uncertain and for 72 hours after SMTP acceptance.
 
 ### Headless Command Line (`spamsheriff-cli`)
 
@@ -191,7 +230,7 @@ workdir=$(mktemp -d)
   --analyze ./message.eml --dry-run --json --arf-out "$workdir/drafts"
 ```
 
-You can pass a single `.eml`, an `.mbox`, or a directory to `--analyze`. A dry run still performs lookups and saves results. Run `spamsheriff-cli --help` for the full option set, including `--calibrate-mailhosts`, `--watch`, `--imap-pull`, `--send`, and `--resume`.
+Add `--include-chain` to include the recipient's role and related evidence in each draft. You can pass a single `.eml`, an `.mbox`, or a directory to `--analyze`. A dry run still performs lookups and saves results. Run `spamsheriff-cli --help` for the full option set, including `--calibrate-mailhosts`, `--watch`, `--imap-pull`, `--send`, and `--resume`.
 
 ---
 
@@ -205,15 +244,15 @@ SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski]
 - **CMake 3.24+** and **Ninja**
 - **Libraries:** `sqlite3`, `c-ares` (>= 1.34, or automatic `SPAMSHERIFF_FETCH_CARES=ON` static fallback), `libcurl`, `openssl` 3+, `libidn2`, `zlib`, and `iconv` (auto-managed via `vcpkg.json` on Windows, Homebrew on macOS, or system packages on Linux)
 - **Python 3.9+** (test mocks and NSIS manifest generation)
-- **[Nuski](https://github.com/cyberfracture/nuski)** (`v0.2.2` fetched automatically via CMake `FetchContent`, or point `NUSKI_DIR` to a local checkout)
+- **[Nuski](https://github.com/cyberfracture/nuski)** 0.2.2 or newer. CMake can use a local checkout via `NUSKI_DIR`, a sibling checkout or an installed package. Otherwise it fetches the pinned 0.2.2 revision.
 - **Optional:** **[Whodis](https://github.com/masterhej/whodis)** checkout (`WHODIS_DIR`, containing `v2/go.mod`) + Go toolchain (or `-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=...`) to bundle `whodis-gui-engine`
 
-The `v0.2.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
+The `v0.3.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
 
 ### Compile & Run Tests
 
 ```bash
-# Linux / macOS (uses FetchContent for Nuski v0.2.2 automatically if NUSKI_DIR is unset)
+# Linux / macOS
 cmake --preset release
 cmake --build --preset release --parallel
 ctest --preset release --output-on-failure
@@ -222,7 +261,7 @@ ctest --preset release --output-on-failure
 On Windows (x64 MSVC developer shell with `VCPKG_ROOT` set):
 
 ```powershell
-.\scripts\package-windows.ps1 -Version 0.2.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
+.\scripts\package-windows.ps1 -Version 0.3.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
 ```
 
 This builds `spamsheriff` (desktop + CLI) and `spamsheriff-cli` (headless CLI without GUI dependencies). Packaging scripts are provided under `scripts/`: `package-linux.sh` (AppImage + `.zsync` + portable `.tar.gz`), `package-arch.sh` (`.pkg.tar.zst`), `package-macos.sh` (`.app` + `.dmg`), and `package-windows.ps1` (`_setup.exe` + `_portable.zip`).
@@ -252,6 +291,8 @@ Passing `--data-dir` overrides both `SPAMSHERIFF_STATE_DIR` and the platform def
 
 ## License
 
-Copyright (C) 2026 Master Hej (`masterhej`)
+Copyright © 2026 Aleksandr Oreshkin
 
 SpamSheriff is free software licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).
+
+SpamSheriff is provided as is, without any express or implied warranty. You assume all risk from its use. Review the recipients and the information in each report before sending. See sections 15 and 16 of the [license](LICENSE) for warranty and liability terms.

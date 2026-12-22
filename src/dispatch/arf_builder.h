@@ -96,7 +96,17 @@ struct DigestSample {
     std::string subject_utf8;
 };
 
+// Other operators contribute only a stage name, never a contact, account or URL.
+struct ReportChain {
+    bool enabled = false;
+    bool delivery_notice = false;
+    bool trusted_ingress = false;
+    std::size_t link_hosts = 0;
+    std::vector<core::TargetRole> roles;
+};
+
 struct ArfRequest {
+    ReportChain chain;
     std::string reporter_from;
     std::string abuse_to;
     std::string reporting_mta;
@@ -107,6 +117,7 @@ struct ArfRequest {
     std::string source_ip;
     uint32_t source_asn = 0;
     std::string target_host_ip;
+    std::vector<std::string> target_host_ips;
     std::string queue_id;
     std::string esp_account_ref;
     std::string original_mail_from;
@@ -118,8 +129,7 @@ struct ArfRequest {
     std::vector<std::string> reported_uris;
     std::string target_operator;
     core::TargetRole target_role = core::TargetRole::OriginNetwork;
-    std::string action_requested =
-        "Please investigate and mitigate the abusive activity described below.";
+    std::string action_requested; // Empty selects the request for this operator's role.
     uint32_t incident_count = 1;
     std::vector<DigestSample> digest_samples;
     std::string raw_original_email;
@@ -227,6 +237,18 @@ private:
     std::unordered_map<std::string, ResourceRecord> resource_states_;
 };
 
+struct AbuseFormField {
+    std::string key;
+    std::string label;
+    std::string value;
+};
+
+struct AbuseForm {
+    std::string description;
+    std::vector<AbuseFormField> fields;
+    std::string redacted_email;
+};
+
 // Generates copyable operator dossiers and launches ONLY curated https:// portals
 // through the platform URL launcher without constructing a shell command.
 class WebformDossierExporter {
@@ -242,6 +264,7 @@ public:
         const std::vector<std::string>& curated_urls);
 
     [[nodiscard]] static std::string buildDossierText(const ArfRequest& req);
+    [[nodiscard]] static AbuseForm buildForm(const ArfRequest& req);
 
     [[nodiscard]] static bool openCuratedPortal(
         std::string_view url,

@@ -59,6 +59,7 @@ public:
     void selectTab(std::string_view key);
     [[nodiscard]] std::string_view currentTabKey() const noexcept;
     void refreshFromEngine();
+    void showSendingSetupHint();
 
     [[nodiscard]] SecretLineEdit& passwordEdit() noexcept { return *prof_password_; }
     [[nodiscard]] nuski::ui::LineEdit& profileLabelEdit() noexcept { return *prof_label_; }
@@ -150,6 +151,7 @@ private:
 
     // Tab 2: Automation & OpSec
     nuski::ui::LineEdit* canary_sender_ = nullptr;
+    nuski::ui::Button* send_canary_btn_ = nullptr;
     nuski::ui::LineEdit* canary_target_ = nullptr;
     nuski::ui::LineEdit* canary_token_ = nullptr;
     nuski::ui::Label* canary_status_ = nullptr;

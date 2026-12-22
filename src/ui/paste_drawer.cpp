@@ -22,7 +22,7 @@ PasteDrawer::PasteDrawer()
     buttonBar.flexShrink = 0.f;
 
     auto& prompt = body.emplace<nuski::ui::Label>(
-        "Paste one or more raw RFC 5322 messages (multi-message paste supported):", 13.f, true);
+        "Use Show original or View source in your mail app. Paste one or more complete messages.", 13.f, true);
     prompt.semanticId = "paste_drawer/prompt";
     prompt.allowElide = true;
     prompt.flexShrink = 0.f;
@@ -30,7 +30,7 @@ PasteDrawer::PasteDrawer()
     auto& edit = body.emplace<nuski::ui::TextEdit>();
     edit.semanticId = "paste_drawer/editor";
     edit.accessibleName = "Raw Email Source";
-    edit.placeholder = "Paste raw RFC 5322 email headers and body here...";
+    edit.placeholder = "Paste the original email, including the headers and body...";
     edit.monospace = true;
     edit.wordWrap = true;
     edit.flexGrow = 1.f;
@@ -39,7 +39,7 @@ PasteDrawer::PasteDrawer()
     editor_ = &edit;
     initialFocus = nuski::WeakRef<nuski::ui::Widget>(edit);
 
-    auto& status = body.emplace<nuski::ui::Label>("Ready for paste.", 12.f, true);
+    auto& status = body.emplace<nuski::ui::Label>("Waiting for email source.", 13.f, true);
     status.semanticId = "paste_drawer/status";
     status.allowElide = true;
     status.flexShrink = 0.f;
@@ -52,12 +52,22 @@ PasteDrawer::PasteDrawer()
     cancel_btn_ = &cancel;
 
     auto& ingest = buttonBar.emplace<nuski::ui::Button>(
-        "Ingest & Analyze", nuski::ui::ButtonVariant::Primary);
+        "Analyze Email", nuski::ui::ButtonVariant::Primary);
     ingest.semanticId = "paste_drawer/ingest";
     ingest.minSize = {144.f, 32.f};
     ingest.flexShrink = 0.f;
     ingest_btn_ = &ingest;
+    ingest.states.enabled = false;
 
+    keep(edit.changed.connect(nuski::WeakRef<PasteDrawer>(*this),
+        [](PasteDrawer& self, const std::string& text) {
+            const bool has_text = text.find_first_not_of(" \t\r\n") != std::string::npos;
+            self.ingest_btn_->states.enabled = has_text;
+            self.status_label_->accessibleName = !has_text ? "Waiting for email source."
+                : text.find(':') == std::string::npos || text.find_first_of("\r\n") == std::string::npos
+                    ? "Headers may be missing. Copy the full original for better results."
+                    : "Ready to analyze. You can review the recipients in the Report tab.";
+        }));
     keep(cancel.clicked.connect(nuski::WeakRef<PasteDrawer>(*this),
                                 [](PasteDrawer& self) { self.reject(); }));
     keep(ingest.clicked.connect(nuski::WeakRef<PasteDrawer>(*this),
@@ -66,14 +76,18 @@ PasteDrawer::PasteDrawer()
                                     [](PasteDrawer& self) { self.reject(); }));
 }
 
+void PasteDrawer::showClipboardHint() {
+    status_label_->accessibleName = "No email headers found on the clipboard. Paste the full source here.";
+}
+
 void PasteDrawer::submitCurrent() {
     if (!editor_) {
         return;
     }
     std::string raw = editor_->text();
-    if (raw.empty()) {
+    if (raw.find_first_not_of(" \t\r\n") == std::string::npos) {
         if (status_label_) {
-            status_label_->accessibleName = "Paste at least one RFC 5322 message before ingesting.";
+            status_label_->accessibleName = "Paste a complete email to begin.";
         }
         return;
     }

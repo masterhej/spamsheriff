@@ -59,6 +59,16 @@ struct ParseOptions {
 // Parses an RFC 5322 Date header value into UTC Unix epoch seconds.
 [[nodiscard]] std::optional<int64_t> parseRfc5322Date(std::string_view date_str);
 
+// Attribution for display only. Never use a visible To or From as routing proof.
+struct Mailboxes {
+    std::string recipient;
+    std::string delivered_to;
+    std::string sender;
+    bool inferred_recipient = false;
+};
+[[nodiscard]] Mailboxes statisticsMailboxes(
+    const core::ParsedMessage& message, const std::vector<std::string>& identities = {});
+
 // Zero-copy ByteSpan RFC 5322 + recursive MIME/HTML/ICS/SVG/PDF parser
 // using a per-message std::pmr::monotonic_buffer_resource arena.
 class MimeParser {

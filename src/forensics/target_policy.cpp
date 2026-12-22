@@ -7,6 +7,7 @@
 #include <nuski/core/json.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <ctime>
 #include <fstream>
@@ -269,27 +270,6 @@ bool hasValidNonWeakDkimForDomain(
     return false;
 }
 
-bool hasPhishingOrMalwareIndicators(const PolicyEvaluationInput& input) {
-    if (input.is_phishing_or_malware) {
-        return true;
-    }
-    if (input.message == nullptr) {
-        return false;
-    }
-    for (const auto& u : input.message->urls) {
-        if (u.is_homoglyph) {
-            return true;
-        }
-    }
-    for (const auto& w : input.message->parser_warnings) {
-        if (w.find("homoglyph") != std::string::npos ||
-            w.find("html_smuggling") != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool detectUserPiiInSignedHeaders(const PolicyEvaluationInput& input) {
     if (input.user_pii_in_dkim_signed_region) {
         return true;
@@ -423,8 +403,10 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
         return false;
     }
 
-    std::vector<VerifiedOperatorEntry> operators;
-    if (const auto it = root->find("verified_operators"); it != root->end()) {
+    const auto readEntries = [&](const char* key) {
+        std::vector<VerifiedOperatorEntry> operators;
+        const auto it = root->find(key);
+        if (it == root->end()) return operators;
         if (const auto* arr = it->second.getIf<nuski::core::JsonValue::Array>(); arr != nullptr) {
             for (const auto& elem : *arr) {
                 const auto* obj = elem.getIf<nuski::core::JsonValue::Object>();
@@ -433,19 +415,25 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
                 }
                 VerifiedOperatorEntry op;
                 op.name = getStringField(*obj, "name");
-                op.role = core::toLowerAscii(getStringField(*obj, "role"));
+                op.role = getStringField(*obj, "role");
                 op.abuse_email = core::toLowerAscii(getStringField(*obj, "abuse_email"));
                 op.domains = getLowerStringArrayField(*obj, "domains");
                 op.asns = getU32ArrayField(*obj, "asns");
                 op.webform_url = getStringField(*obj, "webform_url");
                 op.prefers_arf = getBoolField(*obj, "prefers_arf", true);
                 op.webform_only = getBoolField(*obj, "webform_only", false);
+                op.legacy_contacts = getLowerStringArrayField(*obj, "legacy_contacts");
+                op.report_guidance = getStringField(*obj, "report_guidance");
+                op.source_url = getStringField(*obj, "source_url");
+                op.review_required = getBoolField(*obj, "review_required", false);
+                op.deduplicate_urls = getBoolField(*obj, "deduplicate_urls", false);
                 if (!op.name.empty()) {
                     operators.push_back(std::move(op));
                 }
             }
         }
-    }
+        return operators;
+    };
 
     std::unordered_set<uint32_t> cdns;
     for (uint32_t asn : getU32ArrayField(*root, "cdn_asns")) {
@@ -467,7 +455,8 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
         disallowed.insert(std::move(loc));
     }
 
-    verified_operators_ = std::move(operators);
+    verified_operators_ = readEntries("verified_operators");
+    manual_channels_ = readEntries("manual_channels");
     cdn_asns_ = std::move(cdns);
     registrar_parking_cidrs_ = std::move(parking_cidrs);
     freemail_domains_ = std::move(freemails);
@@ -600,21 +589,45 @@ bool TargetPolicyEngine::isDisallowedAbuseLocal(std::string_view email) const {
     return disallowed_abuse_locals_.count(local) > 0U;
 }
 
+std::string TargetPolicyEngine::canonicalAbuseEmail(std::string_view email) const {
+    auto normalized = core::toLowerAscii(trimAscii(email));
+    for (const auto& op : verified_operators_) {
+        if (!op.abuse_email.empty() && std::ranges::find(op.legacy_contacts, normalized) != op.legacy_contacts.end()) {
+            return op.abuse_email;
+        }
+    }
+    return normalized;
+}
+
+std::vector<std::pair<std::string, std::string>> TargetPolicyEngine::webformReplacements() const {
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto& op : verified_operators_) {
+        if (!op.webform_only || !op.webform_url.starts_with("https://")) continue;
+        if (!op.abuse_email.empty()) result.emplace_back(op.abuse_email, op.webform_url);
+        for (const auto& old : op.legacy_contacts) {
+            if (!old.empty()) result.emplace_back(old, op.webform_url);
+        }
+    }
+    return result;
+}
+
+const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedContact(std::string_view contact) const {
+    if (contact.empty()) return nullptr;
+    const auto email = core::toLowerAscii(trimAscii(contact));
+    for (const auto& op : verified_operators_) {
+        if ((!op.abuse_email.empty() && email == op.abuse_email) ||
+            (!op.webform_url.empty() && contact == op.webform_url)) return &op;
+    }
+    return nullptr;
+}
+
 const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperator(
     std::string_view contact_email,
     std::string_view domain,
     uint32_t asn) const {
-    const std::string email_low = core::toLowerAscii(trimAscii(contact_email));
-    const std::string email_dom = extractEmailDomain(email_low);
+    if (auto* op = findVerifiedContact(contact_email)) return op;
+    const std::string email_dom = extractEmailDomain(contact_email);
     const std::string dom_low = normalizeDomain(domain);
-
-    if (!email_low.empty()) {
-        for (const auto& op : verified_operators_) {
-            if (!op.abuse_email.empty() && email_low == op.abuse_email) {
-                return &op;
-            }
-        }
-    }
 
     for (const auto& op : verified_operators_) {
         if (!email_dom.empty()) {
@@ -652,9 +665,12 @@ const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperatorByOrgName(
         if (norm == op_low) {
             return &op;
         }
-        if (op_low.size() >= 6U && norm.find(op_low) != std::string::npos) {
-            return &op;
-        }
+        if (op_low.size() < 6U) continue;
+        const auto at = norm.find(op_low);
+        if (at == std::string::npos) continue;
+        const auto end = at + op_low.size();
+        auto boundary = [&](std::size_t i) { return !std::isalnum(static_cast<unsigned char>(norm[i])); };
+        if ((at == 0 || boundary(at - 1)) && (end == norm.size() || boundary(end))) return &op;
     }
     return nullptr;
 }
@@ -776,17 +792,27 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             break;
         case AttributionSource::EspHeaderOrFeedbackId:
         case AttributionSource::CompromisedHostMarker: {
-            // Require trusted ingress boundary AND corroborating infrastructure/auth evidence
-            // (curated ASN/operator match, Whodis ok, or valid DKIM/SPF) — never bare untrusted X-headers.
+            // Require a trusted ingress boundary and evidence for this specific provider.
             const uint32_t probe_asn = (candidate.resource_asn != 0U)
                 ? candidate.resource_asn
                 : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
-            const bool corroborated =
-                (candidate.whodis.has_value() && candidate.whodis->ok) ||
-                (findVerifiedOperator({}, resource_host, probe_asn) != nullptr) ||
-                hasValidNonWeakDkim(input.auth) ||
-                input.auth.spf_verdict == core::AuthVerdict::Pass ||
-                sameIpAddress(candidate.resource_value, input.received_chain.injection_ip);
+            const auto* provider = findVerifiedContact(
+                candidate.fallback_contact.empty() ? candidate.webform_url : candidate.fallback_contact);
+            const auto* network = findVerifiedOperator({}, {}, probe_asn);
+            // A successful SPF or DKIM check for an unrelated sender does not
+            // authenticate vendor-specific headers copied into that message.
+            const bool provider_authenticated = provider && std::ranges::any_of(provider->domains, [&](const auto& domain) {
+                if (input.auth.spf_verdict == core::AuthVerdict::Pass &&
+                    domainMatchesSuffix(normalizeDomain(input.auth.spf_domain), domain)) return true;
+                return std::ranges::any_of(input.auth.dkim_sigs, [&](const auto& sig) {
+                    return sig.verdict == core::AuthVerdict::Pass && !sig.weak_algorithm &&
+                           !sig.is_test_key && !sig.body_length_tampered &&
+                           domainMatchesSuffix(normalizeDomain(sig.domain_d), domain);
+                });
+            });
+            const bool corroborated = candidate.attribution_source == AttributionSource::CompromisedHostMarker
+                ? sameIpAddress(candidate.resource_value, input.received_chain.injection_ip)
+                : provider && (candidate.provider_network_verified || provider == network || provider_authenticated);
             if (input.received_chain.has_trusted_boundary &&
                 !input.received_chain.injection_ip.empty() &&
                 corroborated) {
@@ -814,7 +840,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
                 candidate.role == core::TargetRole::SaasBackend ||
                 candidate.role == core::TargetRole::UrlShortener ||
                 candidate.role == core::TargetRole::CdnOperator ||
-                hasPhishingOrMalwareIndicators(input);
+                input.is_phishing_or_malware;
             if (input.received_chain.has_trusted_boundary &&
                 !input.received_chain.injection_ip.empty() &&
                 !is_spoofed_victim_lure &&
@@ -835,7 +861,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     bool rejected_disallowed_local = false;
 
     auto tryAcceptEmailCandidate = [&](std::string_view cand, std::string_view source) -> bool {
-        const std::string c = core::toLowerAscii(trimAscii(cand));
+        const std::string c = canonicalAbuseEmail(cand);
         if (c.empty()) {
             return false;
         }
@@ -986,12 +1012,14 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
                 webform_op = findVerifiedOperatorByOrgName(candidate.whodis->org_name);
             }
         }
-        if (webform_op != nullptr && webform_op->webform_only &&
+        // Also offer a verified form when the provider publishes no mailbox
+        // in our directory. Keep a valid RDAP desk unless the form is mandatory.
+        if (webform_op != nullptr && (webform_op->webform_only || resolved_contact.empty()) &&
             !webform_op->webform_url.empty() &&
             webform_op->webform_url.rfind("https://", 0) == 0U) {
             out.record.contact_kind = core::ContactKind::WebformDossier;
             resolved_contact = webform_op->webform_url;
-            contact_source = "curated_webform_only_operator";
+            contact_source = webform_op->webform_only ? "curated_webform_only_operator" : "curated_webform";
             if (out.record.operator_name.empty()) {
                 out.record.operator_name = webform_op->name;
             }
@@ -1023,7 +1051,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
         if (age_s <= kEvidenceFreshnessMaxSeconds) {
             flags |= EligibilityFlags::kGate2_FreshEvidence;
             pushUnique(out.why_eligible, "gate2_fresh_evidence_within_48h");
-        } else if (input.manual_stale_override && hasPhishingOrMalwareIndicators(input)) {
+        } else if (input.manual_stale_override && input.is_phishing_or_malware) {
             flags |= EligibilityFlags::kGate2_FreshEvidence;
             pushUnique(out.why_eligible, "gate2_manual_stale_override_live_phishing");
         } else {
@@ -1077,29 +1105,11 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
                    pid == "exim_source_args" ||
                    pid == "exim_source_dir";
         };
-        const std::string from_reg = !from_domain.empty() ? registrableOf(from_domain, input.psl) : std::string{};
-        const std::string helo_norm = normalizeDomain(input.received_chain.injection_helo);
-        const std::string rdns_norm = normalizeDomain(input.received_chain.injection_rdns);
-        const std::string server_reg = !rdns_norm.empty()
-            ? registrableOf(rdns_norm, input.psl)
-            : (!helo_norm.empty() ? registrableOf(helo_norm, input.psl) : std::string{});
-        const bool self_owned_dedicated_mta =
-            !from_reg.empty() && !server_reg.empty() && from_reg == server_reg &&
-            input.auth.spf_verdict == core::AuthVerdict::Pass &&
-            hasValidNonWeakDkimForDomain(input.auth, from_domain, input.psl);
-
         for (const auto& em : input.message->esp_matches) {
             if (!em.is_compromised_host) {
                 continue;
             }
             if (isHardScriptCompromiseMarker(em.provider_id)) {
-                msg_has_compromised_marker = true;
-                break;
-            }
-            // Soft cPanel/Exim auth headers (X-AntiAbuse, X-Authenticated-Sender, esmtpsa)
-            // indicate a hijacked third-party account ONLY when the server does not belong to
-            // the spammer's own DKIM+SPF-authenticated domain.
-            if (!self_owned_dedicated_mta) {
                 msg_has_compromised_marker = true;
                 break;
             }
@@ -1210,7 +1220,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     if (out.record.contact_kind == core::ContactKind::WebformDossier &&
         !resolved_contact.empty()) {
         const std::string portal_host = extractHostFromResource(resolved_contact);
-        if (!portal_host.empty() && findVerifiedOperator({}, portal_host, 0U) != nullptr) {
+        if (!portal_host.empty() && findVerifiedOperator(resolved_contact, portal_host, 0U) != nullptr) {
             flags |= EligibilityFlags::kFlagVerifiedOperatorExempt;
             pushUnique(out.why_eligible, "gate6_verified_operator_exempt");
         }
@@ -1221,8 +1231,7 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
 
         // Determine if the resolved abuse contact ITSELF belongs to a verified ESP/ISP/SaaS/Registrar entity
         // (NEVER exempt an attacker's abuse_contact merely because the spammer's VM sits on a known hosting ASN!)
-        const VerifiedOperatorEntry* verified_op =
-            findVerifiedOperator(resolved_contact, contact_dom, 0U);
+        const auto* verified_op = findVerifiedContact(resolved_contact);
         const bool rdap_auth_role =
             candidate.whodis.has_value() &&
             whodisHasAuthoritativeOperatorRole(*candidate.whodis, contact_dom, input.psl);
@@ -1452,7 +1461,13 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     // GATE 9: ICANN DNS-Abuse Policy & Privacy Policy
     // =========================================================================
     bool gate9_ok = true;
-    const bool phishing_or_malware = hasPhishingOrMalwareIndicators(input);
+    const auto* desk = findVerifiedOperator(resolved_contact, {}, 0U);
+    if (desk && desk->review_required && out.record.contact_kind != core::ContactKind::WebformDossier) {
+        gate9_ok = false;
+        flags |= EligibilityFlags::kFlagProviderReview;
+        pushUnique(out.why_held, "PROVIDER_SUBMISSION_REVIEW");
+    }
+    const bool phishing_or_malware = input.is_phishing_or_malware;
     if (candidate.role == core::TargetRole::Registrar && !phishing_or_malware) {
         gate9_ok = false;
         pushUnique(out.why_held, "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD");
@@ -1548,7 +1563,8 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
     // --- Final Eligibility, Confidence, Disclosure Summary & Auto-Send Lock ---
     const bool all_ten_passed = (flags & EligibilityFlags::kAllTenGatesMask) == EligibilityFlags::kAllTenGatesMask;
     out.eligible = all_ten_passed;
-    out.auto_send_allowed = all_ten_passed && input.user_requested_auto_send && lock_status.allowed;
+    out.auto_send_allowed = all_ten_passed && input.user_requested_auto_send && lock_status.allowed &&
+                            out.record.contact_kind != core::ContactKind::WebformDossier;
     if (out.auto_send_allowed) {
         flags |= EligibilityFlags::kFlagAutoSendAllowed;
     }

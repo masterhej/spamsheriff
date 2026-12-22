@@ -321,6 +321,96 @@
       "kind": "hosting",
       "host_suffixes": ["figma.site"],
       "abuse_email": "abuse@figma.com"
+    },
+    {
+      "id": "webflow",
+      "operator": "Webflow",
+      "kind": "hosting",
+      "host_suffixes": ["webflow.io"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "abuse@webflow.com",
+      "webform_url": "https://support.webflow.com/resources/report-abuse"
+    },
+    {
+      "id": "wordpress",
+      "operator": "WordPress.com",
+      "kind": "hosting",
+      "host_suffixes": ["wordpress.com", "wpcomstaging.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://wordpress.com/abuse/"
+    },
+    {
+      "id": "shopify",
+      "operator": "Shopify",
+      "kind": "hosting",
+      "host_suffixes": ["myshopify.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://www.shopify.com/legal/tools/report-an-issue/spam"
+    },
+    {
+      "id": "wix",
+      "operator": "Wix",
+      "kind": "hosting",
+      "host_suffixes": ["wixsite.com", "wixstudio.io"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://www.wix.com/abuse"
+    },
+    {
+      "id": "framer",
+      "operator": "Framer",
+      "kind": "hosting",
+      "host_suffixes": ["framer.app", "framer.website"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "abuse@framer.com",
+      "webform_url": ""
+    },
+    {
+      "id": "jimdo",
+      "operator": "Jimdo",
+      "kind": "hosting",
+      "host_suffixes": ["jimdosite.com", "jimdofree.com", "jimdoweb.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "abuse@jimdo.com",
+      "webform_url": "https://legal.jimdo.com/hc/en-us/requests/new?ticket_form_id=202146"
+    },
+    {
+      "id": "weebly",
+      "operator": "Weebly",
+      "kind": "hosting",
+      "host_suffixes": ["weebly.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://www.weebly.com/spam"
+    },
+    {
+      "id": "strikingly",
+      "operator": "Strikingly",
+      "kind": "hosting",
+      "host_suffixes": ["mystrikingly.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://support.strikingly.com/hc/en-us/articles/206051452-Identifying-and-Reporting-Phishing-Websites"
+    },
+    {
+      "id": "siteground",
+      "operator": "SiteGround",
+      "kind": "hosting",
+      "host_suffixes": ["sg-host.com"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "compliance@siteground.com",
+      "webform_url": ""
+    },
+    {
+      "id": "infomaniak",
+      "operator": "Infomaniak",
+      "kind": "hosting",
+      "host_suffixes": ["infomaniak.site", "preview.infomaniak.website"],
+      "tenant_subdomain_only": true,
+      "abuse_email": "",
+      "webform_url": "https://www.infomaniak.com/en/report_abuse"
     }
   ]
 }

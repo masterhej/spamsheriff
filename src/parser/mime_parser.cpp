@@ -1420,6 +1420,53 @@ std::string decodeRfc2047(std::string_view input) {
     return core::sanitizeUtf8(out);
 }
 
+Mailboxes statisticsMailboxes(const core::ParsedMessage& message, const std::vector<std::string>& identities) {
+    Mailboxes result;
+    auto mailbox = [](std::string_view addr) -> std::string {
+        const auto at = addr.find('@');
+        if (!at || at == addr.npos || at != addr.rfind('@') || addr.size() > 254 ||
+            addr.find_first_of(" \t\r\n<>;,") != addr.npos) return {};
+        const auto domain = normalizeRecipientDomain(addr.substr(at + 1));
+        if (domain.empty()) return {};
+        return core::toLowerAscii(addr.substr(0, at)) + "@" + domain;
+    };
+    if (!message.has_duplicate_or_multi_from) result.sender = mailbox(message.from_address);
+    // A delivery chain can have several Delivered-To lines. The uppermost
+    // mailbox is the final delivery, and aliases remain individually visible.
+    for (const auto name : {"delivered-to", "x-original-to", "envelope-to", "x-envelope-to", "to"}) {
+        std::unordered_set<std::string> candidates;
+        const bool visible = std::string_view(name) == "to";
+        for (const auto& h : message.headers) {
+            if (h.name_lower != name) continue;
+            for (const auto& mb : splitMailboxList(h.value_utf8)) {
+                auto address = mailbox(extractAddrSpec(mb));
+                if (!address.empty()) candidates.insert(std::move(address));
+            }
+            if (!visible && !candidates.empty()) break;
+        }
+        if (candidates.empty()) continue;
+        // Do not count all the other people on a mailing list as local recipients.
+        if (candidates.size() > 1) {
+            std::erase_if(candidates, [&](const auto& addr) {
+                return std::none_of(identities.begin(), identities.end(),
+                                    [&](const auto& identity) { return core::toLowerAscii(identity) == addr; });
+            });
+        }
+        if (std::string_view(name) == "delivered-to") {
+            if (candidates.size() == 1) result.delivered_to = *candidates.begin();
+            continue;
+        }
+        if (visible && !result.delivered_to.empty()) break;
+        if (candidates.size() == 1) {
+            result.recipient = *candidates.begin();
+            result.inferred_recipient = visible;
+        }
+        break;
+    }
+    if (result.recipient.empty()) result.recipient = result.delivered_to;
+    return result;
+}
+
 std::optional<int64_t> parseRfc5322Date(std::string_view date_str) {
     // Strip RFC 5322 comments (...) and optional weekday prefix "Fri,"
     std::string cleaned;

@@ -47,6 +47,9 @@ public:
     // Modals & primary commands
     void pasteFromClipboard();
     PasteDrawer* openPasteDrawer();
+    void openAboutDialog();
+    void openReportingGuide();
+    void openStatistics();
     SettingsDialog* openSettingsDialog(std::string_view initial_tab = "profiles");
     nuski::ui::CommandPalette* openCommandPalette();
     void openFilePicker();
@@ -109,6 +112,13 @@ public:
 private:
     void registerActions();
     void buildChrome();
+    void buildWelcome(nuski::ui::FlexBox& parent);
+    void openAbuseForm();
+    void buildWorkflowBar(nuski::ui::FlexBox& parent);
+    void updateWorkflow();
+    void beginImport();
+    void updateImport();
+    void startDispatch(std::optional<int64_t> message, bool retry);
     void wireEngineObservers();
 
     void scheduleCoalescedFlush();
@@ -124,8 +134,6 @@ private:
     void handleSuppressMessage(int64_t msg_id);
     void handleSuppressContact(std::string contact);
     void handleTrustMailhost(std::string hostname);
-    void handleDispatchComplete(int64_t target_id, dispatch::SmtpSendResult result);
-
     void handleBatchComplete(const cli::BatchDispatchSummary& summary);
     void refreshResumeButton();
     void refreshSmtpProfiles();
@@ -152,8 +160,19 @@ private:
     nuski::ui::ComboBox* smtp_combo_ = nullptr;
     nuski::ui::Button* resume_failed_btn_ = nullptr;
     nuski::ui::Button* send_batch_btn_ = nullptr;
+    nuski::ui::Button* sending_button_ = nullptr;
+    std::string dispatch_hint_;
+    nuski::ui::FlexBox* workflow_ = nullptr;
+    nuski::ui::StatusPill* workflow_badge_ = nullptr;
+    nuski::ui::Label* workflow_hint_ = nullptr;
+    nuski::ui::Button* workflow_action_ = nullptr;
+    nuski::ui::ProgressBar* workflow_progress_ = nullptr;
+    enum class NextStep { None, AllMessages, Smtp, Report, Transcript, Hops };
+    NextStep next_step_ = NextStep::None;
+    std::optional<cli::IntakeProgress> import_start_;
     nuski::ui::FlexBox* undo_banner_ = nullptr;
     nuski::ui::Label* undo_banner_label_ = nullptr;
+    nuski::ui::FlexBox* welcome_ = nullptr;
     nuski::ui::Splitter* main_splitter_ = nullptr;
     TriageView* triage_ = nullptr;
     InspectorTabs* inspector_ = nullptr;

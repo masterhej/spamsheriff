@@ -17,6 +17,7 @@ struct CliOptions {
     bool help_requested = false;
     bool version_requested = false;
     bool dry_run = false;
+    bool include_chain = false;
     bool send = false;
     bool imap_pull = false;
     bool watch = false;

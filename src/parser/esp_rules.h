@@ -76,6 +76,7 @@ private:
         std::string kind;
         std::vector<std::string> host_exact;
         std::vector<std::string> host_suffixes;
+        bool tenant_subdomain_only = false;
         std::string host_contains;
         std::vector<std::string> path_prefixes;
         std::string abuse_email;

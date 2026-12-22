@@ -126,7 +126,7 @@ std::string formatSendProgressCell(const core::RowSummary& r) {
         return "FAILED";
     }
     if (r.approved_count > 0U) {
-        return "UNSENT 0/" + std::to_string(r.target_count);
+        return "READY " + std::to_string(r.approved_count) + "/" + std::to_string(r.target_count);
     }
     if (r.held_count > 0U || r.state == core::MessageState::Held) {
         if (r.target_count > 0U) {
@@ -142,7 +142,7 @@ std::string formatSendProgressCell(const core::RowSummary& r) {
         r.state == core::MessageState::Enriching) {
         return "SCANNING...";
     }
-    return "UNSENT";
+    return r.target_count ? "REVIEW" : "NO CONTACTS";
 }
 
 } // namespace
@@ -157,7 +157,7 @@ QueueTableView::QueueTableView() {
 
     setColumns({
         {"id", "ID", 54.f, 44.f, true, true},
-        {"state", "Sent", 116.f, 88.f, true, true},
+        {"state", "Status", 116.f, 88.f, true, true},
         {"subject", "Subject", 196.f, 100.f, true, true},
         {"from", "From", 136.f, 80.f, true, true},
         {"ip", "Injection IP", 120.f, 80.f, true, true},

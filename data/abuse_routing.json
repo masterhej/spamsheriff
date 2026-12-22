@@ -7,7 +7,8 @@
       "abuse_email": "abuse@sendgrid.com",
       "domains": ["sendgrid.com", "sendgrid.net", "sendgrid.me", "sendgrid.info"],
       "asns": [11377],
-      "webform_url": "https://sendgrid.com/report-spam/",
+      "webform_url": "",
+      "report_guidance": "SendGrid asks for headers and message content inline. If support needs the recipient address, add it yourself after reviewing what you want to disclose.",
       "prefers_arf": true
     },
     {
@@ -16,6 +17,7 @@
       "abuse_email": "abuse@amazonaws.com",
       "domains": ["amazonaws.com", "aws.amazon.com", "cloudfront.net"],
       "asns": [16509, 14618],
+      "report_guidance": "AWS prefers the form. For a website, use its exact URL and hosting IP. For a follow-up, reply to the existing case.",
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
       "prefers_arf": true
     },
@@ -26,12 +28,15 @@
       "domains": ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "c.gle", "g.co", "goo.gl", "gmail.com", "googlemail.com", "forms.gle", "web.app", "firebaseapp.com", "gappssmtp.com"],
       "asns": [15169, 396982],
       "webform_url": "https://support.google.com/mail/contact/abuse",
+      "report_guidance": "For Gmail accounts, provide one sender, full headers and body. Gmail users can use Report spam for ordinary junk. Use a service-specific form for Google-hosted content.",
       "prefers_arf": true
     },
     {
       "name": "Microsoft Corporation",
       "role": "isp_esp_saas",
       "abuse_email": "abuse@microsoft.com",
+      "legacy_contacts": ["abuse@messaging.microsoft.com"],
+      "report_guidance": "For unwanted Microsoft 365 mail, include the headers, delivery time and Network Message ID when present. Report a hosted site separately using its URL.",
       "domains": ["microsoft.com", "onmicrosoft.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net", "protection.outlook.com"],
       "asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
@@ -80,7 +85,8 @@
       "abuse_email": "domainabuse@service.aliyun.com",
       "domains": ["service.aliyun.com", "hichina.com"],
       "asns": [],
-      "webform_url": "",
+      "webform_url": "https://www.alibabacloud.com/report",
+      "report_guidance": "For website complaints, include the exact link and a clear screenshot or video with a timestamp from the past week. Email arrival time is separate.",
       "prefers_arf": false
     },
     {
@@ -89,7 +95,8 @@
       "abuse_email": "abuse@alibaba-inc.com",
       "domains": ["alibaba-inc.com", "alibaba.com", "aliyun.com", "aliyuncs.com"],
       "asns": [45102, 37963, 24429],
-      "webform_url": "https://www.alibabacloud.com/trust-center",
+      "webform_url": "https://www.alibabacloud.com/report",
+      "report_guidance": "For website complaints, include the exact link and a clear screenshot or video with a timestamp from the past week. Email arrival time is separate.",
       "prefers_arf": true
     },
     {
@@ -171,6 +178,7 @@
       "domains": ["porkbun.com"],
       "asns": [],
       "webform_url": "https://porkbun.com/abuse",
+      "report_guidance": "Choose File Abuse Complaint and attach an .eml or .txt with full headers. Review the redacted copy first. Keep the original if Porkbun asks for unmodified evidence.",
       "prefers_arf": false,
       "webform_only": true
     },
@@ -199,6 +207,8 @@
       "domains": ["dynadot.com"],
       "asns": [],
       "webform_url": "https://www.dynadot.com/report-abuse",
+      "legacy_contacts": ["info@dynadot.com", "https://www.dynadot.com/report_abuse"],
+      "report_guidance": "File a complaint on the form. Include the domain, the specific URL and supporting evidence.",
       "prefers_arf": false,
       "webform_only": true
     },
@@ -272,6 +282,8 @@
       "domains": ["vercel.com", "vercel.app"],
       "asns": [],
       "webform_url": "https://vercel.com/abuse",
+      "deduplicate_urls": true,
+      "report_guidance": "Report each URL once. Reply to your existing case for updates. Use the form for urgent content.",
       "prefers_arf": true
     },
     {
@@ -458,6 +470,7 @@
       "name": "Amazon SES",
       "role": "esp",
       "abuse_email": "email-abuse@amazon.com",
+      "report_guidance": "Only report unwanted mail sent through SES here. Include the headers and explain your concern. Use AWS Trust & Safety for other AWS services.",
       "domains": ["amazonses.com"],
       "asns": [],
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
@@ -962,6 +975,7 @@
       "name": "Gandi",
       "role": "registrar",
       "abuse_email": "abuse@support.gandi.net",
+      "report_guidance": "Gandi handles domain registration. Send website content complaints to the host. Quote the existing ticket number for follow-ups.",
       "domains": ["gandi.net"],
       "asns": [],
       "webform_url": "",
@@ -982,7 +996,20 @@
       "abuse_email": "abuse@key-systems.net",
       "domains": ["key-systems.net", "rrpproxy.net"],
       "asns": [],
-      "webform_url": "",
+      "webform_url": "https://abuse.cleandns.space/keysystems",
+      "webform_only": true,
+      "report_guidance": "Choose the matching category in CleanDNS. Send one complaint per domain. Key-Systems routes it to the reseller when applicable.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Global Domain Group",
+      "role": "registrar",
+      "abuse_email": "abuse@globaldomaingroup.com",
+      "domains": ["globaldomaingroup.com"],
+      "asns": [],
+      "webform_url": "https://globaldomaingroup.com/report-abuse",
+      "webform_only": true,
+      "report_guidance": "Submit the complaint through the form. Include the domain and evidence for the category you select.",
       "prefers_arf": false
     },
     {
@@ -1072,7 +1099,9 @@
       "abuse_email": "abusecomplaints@markmonitor.com",
       "domains": ["markmonitor.com"],
       "asns": [],
-      "webform_url": "",
+      "webform_url": "https://corp.markmonitor.com/domain/ui/abuse-report",
+      "report_guidance": "Use Spam (as Delivery) only when the email delivers another DNS threat, such as phishing or malware. Include the exact domain, URLs and evidence.",
+      "webform_only": true,
       "prefers_arf": false
     },
     {
@@ -1479,6 +1508,539 @@
       "asns": [204957, 208091],
       "webform_url": "",
       "prefers_arf": false
+    },
+    {
+      "name": "netcup",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@netcup.de",
+      "domains": ["netcup.com", "netcup.de"],
+      "asns": [],
+      "webform_url": "https://www.netcup.com/en/abuse",
+      "source_url": "https://www.netcup.com/en/contact/data-privacy",
+      "report_guidance": "Send one incident per report. Give the source, time and evidence. Keep personal details out of the description.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Exoscale",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@exoscale.com",
+      "domains": ["exoscale.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.exoscale.com/abuse/",
+      "report_guidance": "Give the IP, incident type, exact date and time, and relevant logs or screenshots.",
+      "prefers_arf": false
+    },
+    {
+      "name": "HostHatch",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@hosthatch.com",
+      "domains": ["hosthatch.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://hosthatch.com/contact",
+      "report_guidance": "For spam, identify the sending IP on the HostHatch network and include the headers and time.",
+      "prefers_arf": false
+    },
+    {
+      "name": "HOSTKEY",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@hostkey.com",
+      "domains": ["hostkey.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://hostkey.com/documentation/general/terms_of_service/",
+      "report_guidance": "Use plain text in English with one IP per notice. Include [Spam] or [Phishing] in the body, the precise URL and the time. Review the format before sending.",
+      "review_required": true,
+      "prefers_arf": false
+    },
+    {
+      "name": "Hivelocity",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@hivelocity.net",
+      "domains": ["hivelocity.net"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.hivelocity.net/legal/",
+      "report_guidance": "For a direct complaint, include the category, domain and IP in the subject. Use the form fields to compose this manually.",
+      "review_required": true,
+      "prefers_arf": false
+    },
+    {
+      "name": "Zenlayer",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@zenlayer.com",
+      "domains": ["zenlayer.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.zenlayer.com/acceptable-use-policy/",
+      "report_guidance": "Include the IP, date and time with time zone, and supporting evidence.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Lumen",
+      "role": "isp",
+      "abuse_email": "abuse@aup.lumen.com",
+      "domains": ["lumen.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.lumen.com/en-us/about/legal/acceptable-use-policy.html",
+      "report_guidance": "Identify the source of the message or the specific hosted site advertised in it.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Cogent Communications",
+      "role": "isp",
+      "abuse_email": "abuse@cogentco.com",
+      "domains": ["cogentco.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.cogentco.com/en/faq/202-billing-faq/1614-how-do-i-properly-report-abuse-complaints",
+      "report_guidance": "Email the complaint with evidence connecting the incident to the Cogent network.",
+      "prefers_arf": false
+    },
+    {
+      "name": "STRATO",
+      "role": "isp_hosting",
+      "abuse_email": "abuse@strato.de",
+      "domains": ["strato.de"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.strato.de/faq/vertrag/was-ist-abuse-und-wie-geht-strato-damit-um/",
+      "report_guidance": "Explain the issue in the body, including the domain, precise URL, time and headers where available.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Fasthosts",
+      "role": "isp_hosting",
+      "abuse_email": "misuse@fasthosts.co.uk",
+      "domains": ["fasthosts.co.uk"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.fasthosts.co.uk/terms/policies/reporting-misuse",
+      "report_guidance": "Include full headers and message content. Review the requested contact email and phone number yourself before sharing.",
+      "review_required": true,
+      "prefers_arf": false
+    },
+    {
+      "name": "CDNetworks",
+      "role": "cdn_dns",
+      "abuse_email": "abuse@cdnetworks.com",
+      "domains": ["cdnetworks.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.cdnetworks.com/wos/wp-content/2019/01/CDNetworks-AUP-52009.pdf#page=2",
+      "report_guidance": "Include the IP, date and time and evidence. Review your contact details before sharing.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Aruba",
+      "role": "isp_hosting",
+      "abuse_email": "",
+      "domains": ["aruba.it", "arubacloud.com"],
+      "asns": [],
+      "webform_url": "https://www.aruba.it/abuse.aspx",
+      "source_url": "https://guide.aruba.it/en/notifications/2024/segnalazione-phishing",
+      "report_guidance": "Include category, exact URL and evidence. Review contact details and the declaration on the form.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Sakura Internet",
+      "role": "isp_hosting",
+      "abuse_email": "",
+      "domains": ["sakura.ad.jp"],
+      "asns": [],
+      "webform_url": "https://secure.sakura.ad.jp/abuse/form/",
+      "source_url": "https://abuse.sakura.ad.jp/en/handling/",
+      "report_guidance": "For spam originating on this network, provide the full headers and message body.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Time4VPS",
+      "role": "isp_hosting",
+      "abuse_email": "",
+      "domains": ["time4vps.com"],
+      "asns": [],
+      "webform_url": "https://www.time4vps.com/abuse-report/",
+      "source_url": "https://help.time4vps.com/en/articles/315925-abuse-report-procedure",
+      "report_guidance": "Include the full headers for a spam complaint.",
+      "prefers_arf": false
+    },
+    {
+      "name": "MXroute",
+      "role": "esp",
+      "abuse_email": "abuse@mxroute.com",
+      "domains": ["mxroute.com", "mxrouting.net"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://mxroute.com/terms",
+      "report_guidance": "Check the direction of the SMTP handoff. A server receiving your inbox mail is not the sender.",
+      "prefers_arf": false
+    },
+    {
+      "name": "SiteGround",
+      "role": "isp_hosting",
+      "abuse_email": "compliance@siteground.com",
+      "domains": ["siteground.com", "sg-host.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.siteground.com/kb/report-abuse",
+      "report_guidance": "Identify the specific hosted pages and explain what you observed.",
+      "prefers_arf": false
+    },
+    {
+      "name": "HostGator",
+      "role": "isp_hosting",
+      "abuse_email": "",
+      "domains": ["hostgator.com"],
+      "asns": [],
+      "webform_url": "https://newfold.com/abuse",
+      "source_url": "https://www.hostgator.com/help/article/where-can-i-report-abuse-and-or-spamming",
+      "report_guidance": "Use the Newfold form. Select spam or phishing, name the domain and provide the available headers or logs.",
+      "webform_only": true,
+      "prefers_arf": false
+    },
+    {
+      "name": "Webflow",
+      "role": "saas",
+      "abuse_email": "abuse@webflow.com",
+      "domains": ["webflow.com", "webflow.io"],
+      "asns": [],
+      "webform_url": "https://support.webflow.com/resources/report-abuse",
+      "source_url": "https://webflow.com/legal/aup",
+      "report_guidance": "Choose the issue and explain the violation. Separate multiple URLs with commas on the form.",
+      "prefers_arf": false
+    },
+    {
+      "name": "WordPress.com",
+      "role": "saas",
+      "abuse_email": "",
+      "domains": ["wordpress.com", "wpcomstaging.com"],
+      "asns": [],
+      "webform_url": "https://wordpress.com/abuse/",
+      "source_url": "https://wordpress.com/support/report-blogs/",
+      "report_guidance": "Check that Automattic hosts the site. Under Technological Harm, select Phishing or Spam. Installing WordPress alone does not establish hosting.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Shopify",
+      "role": "saas",
+      "abuse_email": "",
+      "domains": ["shopify.com", "myshopify.com"],
+      "asns": [],
+      "webform_url": "https://www.shopify.com/legal/tools/report-an-issue/spam",
+      "source_url": "https://www.shopify.com/legal/tools/report-an-issue/report-a-merchant",
+      "report_guidance": "Use the merchant form for spam, malware or phishing. Supply the store URL and describe the incident.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Wix",
+      "role": "saas",
+      "abuse_email": "",
+      "domains": ["wix.com", "wixsite.com", "wixstudio.io"],
+      "asns": [],
+      "webform_url": "https://www.wix.com/abuse",
+      "source_url": "https://support.wix.com/en/article/identifying-and-reporting-phishing",
+      "report_guidance": "Choose the appropriate website or email category and include the full site path.",
+      "prefers_arf": false
+    },
+    {
+      "name": "one.com",
+      "role": "registrar_isp",
+      "abuse_email": "abuse@one.com",
+      "domains": ["one.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.one.com/en-us/legal/abuse/",
+      "report_guidance": "For spam, give the source and full headers. For phishing, include the URL, impersonated site and a screenshot if available.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Framer",
+      "role": "saas",
+      "abuse_email": "abuse@framer.com",
+      "domains": ["framer.com", "framer.app", "framer.website"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.framer.com/contact/",
+      "report_guidance": "Identify the affected hosted page and what you observed. Include the exact URL.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Jimdo",
+      "role": "saas",
+      "abuse_email": "abuse@jimdo.com",
+      "domains": ["jimdo.com", "jimdosite.com", "jimdofree.com", "jimdoweb.com"],
+      "asns": [],
+      "webform_url": "https://legal.jimdo.com/hc/en-us/requests/new?ticket_form_id=202146",
+      "source_url": "https://legal.jimdo.com/hc/en-us/articles/28383933146780-Jimdo-Legal-Notice",
+      "report_guidance": "Use this portal for spam or select the separate phishing category in the Jimdo help center. Include the page URL.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Weebly",
+      "role": "saas",
+      "abuse_email": "",
+      "domains": ["weebly.com"],
+      "asns": [],
+      "webform_url": "https://www.weebly.com/spam",
+      "source_url": "https://www.weebly.com/abuse",
+      "report_guidance": "Use the spam form to identify the Weebly site involved and explain the issue.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Strikingly",
+      "role": "saas",
+      "abuse_email": "",
+      "domains": ["strikingly.com", "mystrikingly.com"],
+      "asns": [],
+      "webform_url": "https://support.strikingly.com/hc/en-us/articles/206051452-Identifying-and-Reporting-Phishing-Websites",
+      "source_url": "https://support.strikingly.com/hc/en-us/articles/206051452-Identifying-and-Reporting-Phishing-Websites",
+      "report_guidance": "Use this form only for evidence of a phishing or malicious site hosted by Strikingly.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Infomaniak",
+      "role": "isp_hosting",
+      "abuse_email": "",
+      "domains": ["infomaniak.com", "infomaniak.site", "preview.infomaniak.website"],
+      "asns": [],
+      "webform_url": "https://www.infomaniak.com/en/report_abuse",
+      "source_url": "https://www.infomaniak.com/en/report_abuse",
+      "report_guidance": "Identify the Infomaniak domain or product involved and supply the specific evidence.",
+      "prefers_arf": false
+    },
+    {
+      "name": "MailPoet",
+      "role": "esp",
+      "abuse_email": "abuse@sendingservice.net",
+      "domains": ["mailpoet.com", "sendingservice.net"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://kb.mailpoet.com/article/354-reporting-abuse",
+      "report_guidance": "For the MailPoet sending service, include the full email with complete headers.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Kit",
+      "role": "esp",
+      "abuse_email": "abuse@kit.com",
+      "domains": ["kit.com", "ck.page"],
+      "asns": [],
+      "webform_url": "https://kit.com/report-spam",
+      "source_url": "https://kit.com/report-spam",
+      "report_guidance": "Select the email or landing page form according to the evidence you have.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Moosend",
+      "role": "esp",
+      "abuse_email": "abuse@moosend.com",
+      "domains": ["moosend.com"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://moosend.com/wp-content/uploads/2025/06/Moosend-Acceptable-Use-Policy-June-2025-1-.pdf#page=8",
+      "report_guidance": "Forward a copy of the message for review under the acceptable use policy.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Benchmark Email",
+      "role": "esp",
+      "abuse_email": "abuse@benchmarkemail.com",
+      "domains": ["benchmarkemail.com", "clients.bmsend.com"],
+      "asns": [],
+      "webform_url": "https://www.benchmarkemail.com/contact/report-abuse/",
+      "source_url": "https://www.benchmarkemail.com/spam-free-zone/",
+      "report_guidance": "Include the sender, headers and reason. Add the affected URL where applicable.",
+      "prefers_arf": false
+    },
+    {
+      "name": "EmailOctopus",
+      "role": "esp",
+      "abuse_email": "abuse@emailoctopus.com",
+      "domains": ["emailoctopus.com", "send.eocampaign1.com", "sp.eomail5.com"],
+      "asns": [],
+      "webform_url": "https://eomail1.com/complaint",
+      "source_url": "https://emailoctopus.com/legal/acceptable-use-policy",
+      "report_guidance": "Explain the violation with the precise URL or email and headers. Check the requested contact details before disclosing them.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Drip",
+      "role": "esp",
+      "abuse_email": "spam@drip.com",
+      "domains": ["drip.com", "dripemail2.com"],
+      "asns": [],
+      "webform_url": "https://www.drip.com/contact/spam",
+      "source_url": "https://help.drip.com/hc/en-us/articles/4424702532621-Reporting-Drip-Spam-Emails",
+      "report_guidance": "Send the full headers or forward the email.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Sender.net",
+      "role": "esp",
+      "abuse_email": "abuse@sender.net",
+      "domains": ["sender.net"],
+      "asns": [],
+      "webform_url": "",
+      "source_url": "https://www.sender.net/anti-spam-policy/",
+      "report_guidance": "Forward the email including headers for review.",
+      "prefers_arf": false
+    },
+    {
+      "name": "Elastic Email",
+      "role": "esp",
+      "abuse_email": "",
+      "domains": ["elasticemail.com"],
+      "asns": [],
+      "webform_url": "https://elasticemail.com/report-spam",
+      "source_url": "https://elasticemail.com/report-spam",
+      "report_guidance": "Provide sender and headers. Review the requested name and recipient details before sharing.",
+      "prefers_arf": false
+    },
+    {
+      "name": "beehiiv",
+      "role": "esp",
+      "abuse_email": "",
+      "domains": ["beehiiv.com"],
+      "asns": [],
+      "webform_url": "https://www.beehiiv.com/report_abuse",
+      "source_url": "https://www.beehiiv.com/report_abuse",
+      "report_guidance": "Use the publication URL or name, choose the reason and review any optional personal information.",
+      "prefers_arf": false
+    },
+    {
+      "name": "SocketLabs",
+      "role": "esp",
+      "abuse_email": "",
+      "domains": ["socketlabs.com", "email-od.com"],
+      "asns": [],
+      "webform_url": "https://www.socketlabs.com/abuse/",
+      "source_url": "https://www.socketlabs.com/abuse/",
+      "report_guidance": "Use the abuse form to report a sending policy violation. Include headers and explain why you received unwanted email.",
+      "prefers_arf": false
+    }
+  ],
+  "manual_channels": [
+    {
+      "name": "SpamCop",
+      "role": "Bulk spam",
+      "abuse_email": "",
+      "webform_url": "https://www.spamcop.net/",
+      "source_url": "https://members.spamcop.net/fom-serve/cache/166.html",
+      "report_guidance": "Use for unsolicited bulk mail received directly within 48 hours. Attach the original using your private submission address, then review recipients and confirm. Check for overlap with reports already filed."
+    },
+    {
+      "name": "APWG",
+      "role": "Phishing",
+      "abuse_email": "reportphishing@apwg.org",
+      "webform_url": "https://apwg.org/submissions/report-phishing",
+      "source_url": "https://apwg.org/reportphishing/",
+      "report_guidance": "For suspected phishing, use the form with the URL, type and date or forward the original as an attachment. APWG may retain the whole email."
+    },
+    {
+      "name": "Google Safe Browsing",
+      "role": "Phishing site",
+      "abuse_email": "",
+      "webform_url": "https://safebrowsing.google.com/safebrowsing/report_phish/",
+      "source_url": "",
+      "report_guidance": "Report a deceptive page using the exact URL. Check it for personal tracking values first."
+    },
+    {
+      "name": "Microsoft SmartScreen",
+      "role": "Unsafe site",
+      "abuse_email": "",
+      "webform_url": "https://feedback.smartscreen.microsoft.com/en-us/wdsi/support/report-unsafe-site-guest",
+      "source_url": "",
+      "report_guidance": "Report the specific unsafe page. Provide an accurate category and review the URL before sharing."
+    },
+    {
+      "name": "Gmail",
+      "role": "Mailbox controls",
+      "abuse_email": "",
+      "webform_url": "",
+      "source_url": "https://support.google.com/mail/answer/1366858?hl=en",
+      "report_guidance": "In Gmail select the message and choose Report spam. For phishing, open More beside Reply and choose Report phishing. Google receives a copy when you report spam."
+    },
+    {
+      "name": "Outlook",
+      "role": "Mailbox controls",
+      "abuse_email": "",
+      "webform_url": "",
+      "source_url": "https://learn.microsoft.com/en-us/defender-office-365/submissions-outlook-report-messages",
+      "report_guidance": "Use Report junk or Report phishing. A work account may notify Microsoft, your organization or both. Avoid submitting another copy."
+    },
+    {
+      "name": "United States FTC",
+      "role": "Fraud and scams",
+      "abuse_email": "",
+      "webform_url": "https://reportfraud.ftc.gov/",
+      "source_url": "",
+      "report_guidance": "Use ReportFraud for a scam. Describe what happened and the communication method. Review any personal information before sharing."
+    },
+    {
+      "name": "UK ICO",
+      "role": "Unwanted marketing",
+      "abuse_email": "",
+      "webform_url": "https://ico.org.uk/make-a-complaint/nuisance-calls-and-messages/spam-emails/report-spam-emails/",
+      "source_url": "",
+      "report_guidance": "Use for unsolicited marketing email in the UK. Provide the sender and date received."
+    },
+    {
+      "name": "UK NCSC",
+      "role": "Suspicious email",
+      "abuse_email": "report@phishing.gov.uk",
+      "webform_url": "",
+      "source_url": "https://www.ncsc.gov.uk/collection/phishing-scams/report-scam-email",
+      "report_guidance": "Forward a suspicious inbox message. Skip messages already filtered into junk. Forwarding can disclose your email address."
+    },
+    {
+      "name": "Canada Spam Reporting Centre",
+      "role": "Spam and electronic threats",
+      "abuse_email": "",
+      "webform_url": "https://ised-isde.canada.ca/site/canada-anti-spam-legislation/en/form/report-spam-form",
+      "source_url": "",
+      "report_guidance": "Use the Canadian reporting form. Review its privacy and consent terms before submitting evidence."
+    },
+    {
+      "name": "Australia ACMA",
+      "role": "Commercial spam",
+      "abuse_email": "report@submit.spam.acma.gov.au",
+      "webform_url": "https://www.acma.gov.au/spam-complaint-form",
+      "source_url": "https://www.acma.gov.au/dealing-with-spam",
+      "report_guidance": "Forward the original commercial spam unchanged, including the subject. Use the separate complaint form for a formal complaint."
+    },
+    {
+      "name": "France Signal Spam",
+      "role": "Spam and phishing",
+      "abuse_email": "",
+      "webform_url": "https://www.signal-spam.fr/parcours-signalant/",
+      "source_url": "",
+      "report_guidance": "Requires an account and the complete original source. Review what you are sharing first."
+    },
+    {
+      "name": "Germany Internet Complaints Office",
+      "role": "Spam originating in Germany",
+      "abuse_email": "",
+      "webform_url": "",
+      "source_url": "https://www.internet-beschwerdestelle.de/en/how-to-submit-your-complaint/e-mail-spam/",
+      "report_guidance": "Check that the complaint concerns a German source and provide the original headers."
+    },
+    {
+      "name": "Resend",
+      "role": "Manual support",
+      "abuse_email": "support@resend.com",
+      "webform_url": "",
+      "source_url": "https://resend.com/legal/terms-of-service",
+      "report_guidance": "For prohibited use of Resend, explain the incident to support. Include relevant evidence after reviewing its contents."
+    },
+    {
+      "name": "SendPulse",
+      "role": "Manual support",
+      "abuse_email": "support@sendpulse.com",
+      "webform_url": "",
+      "source_url": "https://sendpulse.com/legal/terms",
+      "report_guidance": "Send support a copy of the spam, including the date and time it arrived."
     }
   ],
   "registrar_parking_cidrs": [

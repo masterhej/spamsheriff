@@ -19,6 +19,8 @@
 
 namespace spamsheriff::ui {
 
+[[nodiscard]] bool requiresIndividualReview(const core::TargetRecord& target);
+
 // Right-pane 5-tab forensic inspector (opens directly on Report for 1-click workflow):
 //   Tab 0 ("targets"):    1-click recipient checklist, Send Reports (N), privacy toggle, dossier/portal, ARF preview
 //   Tab 1 ("hops"):       Received chain TreeView + Auth summary + Extracted artifacts
@@ -39,6 +41,7 @@ public:
     InspectorTabs();
 
     void setMessageDetail(std::optional<core::MessageDetail> detail);
+    void setDispatchBusy(bool busy);
     void setInferredMailhostHint(std::optional<std::string> hostname);
     void appendLiveTranscriptLine(std::string_view line);
     void clearLiveTranscript();
@@ -62,6 +65,12 @@ public:
     void setUserIdentitiesProvider(UserIdentitiesProvider provider);
     void setCuratedPortalUrls(std::vector<std::string> urls);
     void setPortalSpawnOverride(dispatch::WebformDossierExporter::SpawnFn fn);
+    using PortalProvider = std::function<std::string(const core::TargetRecord&)>;
+    void setChainProvider(std::function<bool(int64_t)> enabled) { chain_provider_ = std::move(enabled); }
+    nuski::Signal<int64_t, bool> chainChanged;
+    void setPortalProvider(PortalProvider provider);
+    [[nodiscard]] std::string selectedPortal() const;
+    [[nodiscard]] bool launchPortal(const std::string& url, std::string* error);
 
     [[nodiscard]] nuski::ui::TabBar& tabBar() noexcept { return *tab_bar_; }
     [[nodiscard]] nuski::ui::TreeView& hopsTree() noexcept { return *hops_tree_; }
@@ -76,6 +85,7 @@ public:
 
     nuski::Signal<int64_t> approveTargetRequested;
     nuski::Signal<int64_t> holdTargetRequested;
+    nuski::Signal<> formRequested;
     nuski::Signal<int64_t> selectAllTargetsRequested;
     nuski::Signal<int64_t> selectNoTargetsRequested;
     nuski::Signal<int64_t> retryMessageFailedRequested;
@@ -126,11 +136,17 @@ private:
     std::vector<ChecklistRowWidgets> checklist_rows_;
     nuski::ui::Button* retry_failed_btn_ = nullptr;
     nuski::ui::Button* send_reports_btn_ = nullptr;
+    nuski::ui::Button* copy_dossier_btn_ = nullptr;
+    nuski::ui::Button* form_btn_ = nullptr;
+    nuski::ui::Button* open_portal_btn_ = nullptr;
+    nuski::ui::Button* suppress_btn_ = nullptr;
     nuski::ui::Button* ignore_msg_btn_ = nullptr;
     nuski::ui::Button* whitelist_msg_btn_ = nullptr;
     nuski::ui::Button* delete_msg_btn_ = nullptr;
     nuski::ui::Button* check_all_btn_ = nullptr;
     nuski::ui::Button* check_none_btn_ = nullptr;
+    nuski::ui::CheckBox* chain_box_ = nullptr;
+    std::function<bool(int64_t)> chain_provider_;
     nuski::ui::Label* target_meta_label_ = nullptr;
     nuski::ui::SegmentedControl* munge_seg_ = nullptr;
     nuski::ui::Label* target_status_label_ = nullptr;
@@ -160,6 +176,7 @@ private:
     std::size_t selected_target_index_ = 0;
     bool syncing_munge_control_ = false;
     bool syncing_checklist_ = false;
+    bool dispatch_busy_ = false;
     std::string live_transcript_lines_;
 
     ArfPreviewBuilder arf_builder_;
@@ -169,6 +186,7 @@ private:
     ReporterFromProvider reporter_from_provider_;
     UserIdentitiesProvider user_identities_provider_;
     std::vector<std::string> curated_portal_urls_;
+    PortalProvider portal_provider_;
     dispatch::WebformDossierExporter::SpawnFn portal_spawn_override_;
 };
 

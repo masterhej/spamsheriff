@@ -28,7 +28,8 @@ Section "SpamSheriff"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\spamsheriff.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://cyberfracture.com/software/spamsheriff"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Aleksandr Oreshkin"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://cyberfracture.com/software/spamsheriff/"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1

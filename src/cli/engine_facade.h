@@ -2,6 +2,7 @@
 
 #include "cli/dir_watcher.h"
 #include "core/interfaces.h"
+#include "core/mail_statistics.h"
 #include "core/psl.h"
 #include "core/types.h"
 #include "core/vault.h"
@@ -39,6 +40,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <stop_token>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -52,6 +54,7 @@ struct EngineOptions {
     std::size_t thread_pool_queue_capacity = 4096U;
     std::filesystem::path whodis_engine_path;
     bool auto_start_whodis = true;
+    bool include_chain = false;
     bool enable_whodis_cli_fallback = true;
     std::vector<std::string> dns_servers;
     std::string unroller_proxy_url;
@@ -74,6 +77,7 @@ struct WhitelistMessageResult {
 };
 
 struct BatchDispatchSummary {
+    enum class Failure { None, MissingProfile, Credentials, DispatchLock, Internal };
     int64_t profile_id = 0;
     std::size_t sent_count = 0;
     std::size_t deferred_count = 0;
@@ -84,6 +88,16 @@ struct BatchDispatchSummary {
     bool profile_paused = false;
     int64_t retry_after_seconds = 0;
     std::string pause_or_quota_detail;
+    Failure failure = Failure::None;
+};
+
+// Lifetime counters. A mailbox counts as one pending reader while its
+// individual messages are discovered, so pending is not a percentage.
+struct IntakeProgress {
+    uint64_t pending = 0;
+    uint64_t added = 0;
+    uint64_t duplicates = 0;
+    uint64_t skipped = 0;
 };
 
 struct EngineObservers {
@@ -91,6 +105,7 @@ struct EngineObservers {
     std::function<void(std::string)> on_transcript_line;
     std::function<void(int64_t target_id, dispatch::SmtpSendResult)> on_dispatch_complete;
     std::function<void(const BatchDispatchSummary&)> on_batch_complete{};
+    std::function<void()> on_intake_idle{};
 };
 
 struct WhodisMetrics {
@@ -129,6 +144,7 @@ public:
     [[nodiscard]] bool initialize(std::string* error = nullptr);
     [[nodiscard]] bool isInitialized() const noexcept { return initialized_.load(std::memory_order_acquire); }
     [[nodiscard]] bool waitUntilIdle(std::chrono::milliseconds timeout = std::chrono::seconds(30));
+    [[nodiscard]] IntakeProgress intakeProgress() const noexcept;
 
     void setObservers(EngineObservers observers);
 
@@ -161,6 +177,8 @@ public:
     [[nodiscard]] std::vector<core::RowSummary> listRowSummaries() const override;
     [[nodiscard]] std::optional<core::MessageDetail> getMessageDetail(int64_t msg_id) const override;
     [[nodiscard]] core::EngineStatus status() const override;
+    // The completion runs on an engine worker. Post it back to the UI loop.
+    [[nodiscard]] bool requestStatistics(std::stop_token stop, std::function<void(stats::Snapshot)> done);
 
     void shutdown() override;
 
@@ -186,6 +204,9 @@ public:
         int64_t target_id,
         std::optional<core::MungeMode> requested_munge = std::nullopt,
         int64_t smtp_profile_id = 0) const;
+
+    [[nodiscard]] dispatch::AbuseForm buildFormForTarget(int64_t target_id) const;
+    [[nodiscard]] const forensics::VerifiedOperatorEntry* reportOperator(const core::TargetRecord& target) const;
 
     [[nodiscard]] std::size_t writeArfDraftsToDir(
         const std::filesystem::path& out_dir,
@@ -307,6 +328,11 @@ public:
         return active_smtp_profile_id_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] const auto& providerDirectory() const noexcept { return policy_engine_.operators(); }
+    [[nodiscard]] const auto& manualChannels() const noexcept { return policy_engine_.manualChannels(); }
+    [[nodiscard]] std::string reportPortal(const core::TargetRecord& target) const;
+    void setMessageChainEnabled(int64_t msg_id, bool enabled);
+    [[nodiscard]] bool messageChainEnabled(int64_t msg_id) const;
     void setTargetMungeMode(int64_t target_id, core::MungeMode mode);
     [[nodiscard]] std::optional<core::MungeMode> targetMungeMode(int64_t target_id) const;
 
@@ -326,9 +352,12 @@ private:
         std::optional<int64_t> filter_msg_id, bool include_rejected) const;
     void scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
                        bool resume, bool include_rejected);
+    void notifyBatchComplete(const BatchDispatchSummary& summary);
     bool dispatchBatchSync(int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
                            std::string* error, std::optional<int64_t> filter_msg_id,
                            bool resume, bool include_rejected);
+    bool runBatch(BatchDispatchSummary& summary, bool dry_run, std::vector<DispatchItemResult>* results_out,
+                  std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected);
 
     struct PendingIntakeItem {
         enum class Kind { EmlFile, MboxFile, RawBytes };
@@ -480,6 +509,7 @@ private:
     std::size_t in_flight_phase_a_ = 0;
 
     std::atomic<uint64_t> in_flight_messages_{0};
+    std::atomic<uint64_t> intake_added_{0}, intake_duplicates_{0}, intake_skipped_{0};
     std::atomic<uint32_t> dns_in_flight_{0};
     mutable std::mutex phase_c_retry_mu_;
     std::deque<std::shared_ptr<MessageWorkContext>> phase_c_retry_queue_;
@@ -504,6 +534,7 @@ private:
     std::vector<core::MailhostRecord> cached_mailhosts_;
     std::vector<core::UserIdentityRecord> cached_identities_;
     std::unordered_set<std::string> cached_suppressions_;
+    std::unordered_set<int64_t> chain_messages_;
     std::unordered_map<int64_t, core::MungeMode> target_munge_overrides_;
     std::string active_unroller_proxy_url_;
 

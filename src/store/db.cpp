@@ -2216,6 +2216,28 @@ std::vector<core::MessageRecord> Store::listMessages(int64_t limit) {
     });
 }
 
+// The triage window is limited. Read only the metadata needed for a full
+// history scan, counting each message once even if several desks accepted it.
+std::optional<std::vector<Store::StatisticsSource>> Store::statisticsSources() {
+    if (!isOpen()) return std::nullopt;
+    return runOnStateLane([this]() -> std::optional<std::vector<StatisticsSource>> {
+        auto stmt = prepareStmt(state_db_,
+            "SELECT m.id, m.blob_sha256, m.arrived_at, m.injection_ip, m.state='IGNORED', "
+            "EXISTS(SELECT 1 FROM targets t WHERE t.msg_id=m.id AND t.decision_state='ACCEPTED') "
+            "FROM messages m ORDER BY m.id DESC;", nullptr);
+        if (!stmt) return std::nullopt;
+        std::vector<StatisticsSource> out;
+        auto* s = stmt.get();
+        int rc;
+        while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+            out.push_back({sqlite3_column_int64(s, 0), colText(s, 1), sqlite3_column_int64(s, 2),
+                           colText(s, 3), sqlite3_column_int(s, 4) != 0, sqlite3_column_int(s, 5) != 0});
+        }
+        if (rc != SQLITE_DONE) return std::nullopt;
+        return out;
+    });
+}
+
 bool Store::replaceReceivedHops(
     int64_t msg_id,
     const std::vector<core::ReceivedHop>& hops,
@@ -2559,13 +2581,15 @@ bool Store::updateTargetDecision(
     return ok;
 }
 
-std::size_t Store::migrateLegacyTargetContacts(std::string* error) {
+std::size_t Store::migrateLegacyTargetContacts(
+    const std::vector<std::pair<std::string, std::string>>& webforms,
+    uint64_t auto_send_flag, std::string* error) {
     clearError(error);
     if (!isOpen()) {
         return 0U;
     }
     std::string local_err;
-    const std::size_t migrated = runOnStateLane([this, &local_err]() -> std::size_t {
+    const std::size_t migrated = runOnStateLane([this, &local_err, &webforms, auto_send_flag]() -> std::size_t {
         if (!execSql(state_db_, "BEGIN IMMEDIATE;", &local_err)) {
             return 0U;
         }
@@ -2594,7 +2618,7 @@ std::size_t Store::migrateLegacyTargetContacts(std::string* error) {
                 "UPDATE targets SET "
                 "abuse_contact = 'abuse@microsoft.com', "
                 "decision_state = CASE "
-                "  WHEN decision_state IN ('REJECTED', 'DEFERRED', 'SUPPRESSED') "
+                "  WHEN decision_state IN ('REJECTED', 'DEFERRED') "
                 "   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = targets.msg_id AND m.state != 'IGNORED') "
                 "   AND NOT EXISTS (SELECT 1 FROM suppressions s "
                 "                   WHERE lower(s.contact_or_domain) IN ('abuse@microsoft.com', 'microsoft.com')) "
@@ -2612,51 +2636,43 @@ std::size_t Store::migrateLegacyTargetContacts(std::string* error) {
             return 0U;
         }
 
-        // 2. Proven webform-only operators -> curated https:// portal WebformDossier in DRAFT state.
-        static constexpr const char* kWebformMigrations[] = {
-            "UPDATE targets SET "
-            "abuse_contact = 'https://porkbun.com/abuse', "
-            "contact_kind = 'webform_dossier', "
+        // Use the same curated routes as fresh analysis. Preserve delivery history and
+        // anything already claimed by the outbox, including an uncertain SMTP handoff.
+        auto convert = prepareStmt(state_db_,
+            "UPDATE targets SET abuse_contact = ?2, contact_kind = 'webform_dossier', "
+            "eligibility_flags = eligibility_flags & ~?3, "
             "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
-            "WHERE lower(abuse_contact) = 'abuse@porkbun.com' "
-            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
-            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
-            "  );",
-
-            "UPDATE targets SET "
-            "abuse_contact = 'https://www.dynadot.com/report-abuse', "
-            "contact_kind = 'webform_dossier', "
-            "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
-            "WHERE lower(abuse_contact) IN ('abuse@dynadot.com', 'info@dynadot.com', 'https://www.dynadot.com/report_abuse') "
-            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
-            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
-            "  );",
-
-            "UPDATE targets SET "
-            "abuse_contact = 'https://abuse.cloudflare.com/', "
-            "contact_kind = 'webform_dossier', "
-            "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
-            "WHERE lower(abuse_contact) = 'abuse@cloudflare.com' "
-            "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
-            "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
-            "  );",
-        };
-
-        for (const char* sql : kWebformMigrations) {
-            if (!runUpdate(sql, true)) {
+            "WHERE lower(abuse_contact) = ?1 "
+            "AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+            "AND NOT EXISTS (SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+            "AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN'));", &local_err);
+        if (!convert) {
+            rollback();
+            return 0U;
+        }
+        for (const auto& [old_contact, portal] : webforms) {
+            sqlite3_reset(convert.get());
+            sqlite3_bind_text(convert.get(), 1, old_contact.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(convert.get(), 2, portal.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(convert.get(), 3, static_cast<int64_t>(auto_send_flag));
+            if (sqlite3_step(convert.get()) != SQLITE_DONE) {
+                local_err = sqlite3_errmsg(state_db_);
                 rollback();
                 return 0U;
             }
+            targets_changed += static_cast<std::size_t>(sqlite3_changes(state_db_));
         }
 
         // 3. Reconcile parent message states when legacy targets migrated.
         if (targets_changed > 0U) {
+            if (!runUpdate(
+                    "UPDATE messages SET state = 'ANALYZED' WHERE state IN ('APPROVED', 'FAILED') "
+                    "AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id AND t.contact_kind = 'webform_dossier') "
+                    "AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id AND t.contact_kind != 'webform_dossier');",
+                    false)) {
+                rollback();
+                return 0U;
+            }
             if (!runUpdate(
                     "UPDATE messages SET state = 'APPROVED' "
                     "WHERE state IN ('FAILED', 'HELD', 'ANALYZED') "
@@ -2909,6 +2925,23 @@ std::vector<core::OutboxDispatchRecord> Store::listOutboxForTarget(int64_t targe
             out.push_back(readOutboxRow(stmt.get()));
         }
         return out;
+    });
+}
+
+bool Store::hasRecentUrlReport(std::string_view url_set_sha256, int64_t since) {
+    if (!isOpen() || url_set_sha256.empty()) return false;
+    return runOnStateLane([this, url_set_sha256, since] {
+        // A queued report or uncertain delivery is still outstanding. A rejected
+        // or deferred attempt must leave the URL available for a real retry.
+        auto stmt = prepareStmt(state_db_,
+            "SELECT 1 FROM outbox_dispatches WHERE dedup_key GLOB ?1 "
+            "AND state IN ('QUEUED','SENDING','ACCEPTED','DELIVERY_UNKNOWN') "
+            "AND (state != 'ACCEPTED' OR max(sent_at, created_at) > ?2) LIMIT 1;", nullptr);
+        if (!stmt) return false;
+        const std::string pattern = "urls:" + std::string(url_set_sha256) + ":*";
+        sqlite3_bind_text(stmt.get(), 1, pattern.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt.get(), 2, since);
+        return sqlite3_step(stmt.get()) == SQLITE_ROW;
     });
 }
 

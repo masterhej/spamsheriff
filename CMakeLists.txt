@@ -3,7 +3,7 @@ if((CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin") AND
     NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
   set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
 endif()
-project(spamsheriff VERSION 0.2.0 LANGUAGES C CXX)
+project(spamsheriff VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ option(SPAMSHERIFF_FETCH_CARES "Fetch c-ares when no installed package is availa
 
 include(FetchContent)
 include(CTest)
-option(SPAMSHERIFF_REQUIRE_PINNED_NUSKI "Skip the sibling Nuski checkout" OFF)
+option(SPAMSHERIFF_REQUIRE_PINNED_NUSKI "Fetch pinned Nuski unless given an explicit source tree" OFF)
 set(NUSKI_DIR "$ENV{NUSKI_DIR}" CACHE PATH "Path to a Nuski source tree")
 set(NUSKI_SOURCE_DIR "" CACHE PATH "Alternative path to a Nuski source tree")
 set(NUSKI_GIT_TAG "464c14f364ba2ee731b2aba1abafa8856de6d8ae" CACHE STRING "Nuski v0.2.2 revision")
@@ -34,8 +34,14 @@ if(NOT SPAMSHERIFF_NUSKI_SOURCE_DIR AND NOT SPAMSHERIFF_REQUIRE_PINNED_NUSKI AND
 endif()
 if(SPAMSHERIFF_NUSKI_SOURCE_DIR)
   add_subdirectory("${SPAMSHERIFF_NUSKI_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/nuski" EXCLUDE_FROM_ALL)
+  get_directory_property(_nuski_version DIRECTORY "${SPAMSHERIFF_NUSKI_SOURCE_DIR}" DEFINITION PROJECT_VERSION)
+  if(_nuski_version VERSION_LESS 0.2.2)
+    message(FATAL_ERROR "SpamSheriff requires Nuski 0.2.2 or newer. Update ${SPAMSHERIFF_NUSKI_SOURCE_DIR}.")
+  endif()
 else()
-  find_package(Nuski QUIET COMPONENTS core gfx window gpu ui a11y agent)
+  if(NOT SPAMSHERIFF_REQUIRE_PINNED_NUSKI)
+    find_package(Nuski 0.2.2 QUIET COMPONENTS core gfx window gpu ui a11y agent desktop pdf)
+  endif()
   if(Nuski_FOUND AND BUILD_TESTING)
     # Installed packages may omit the UI test fixture. Fetch just the source
     # tree in that case, without adding a second copy of the library targets.
@@ -270,15 +276,21 @@ target_link_libraries(spamsheriff
   PRIVATE
     spamsheriff_core
     Nuski::ui
+    Nuski::desktop
     Nuski::a11y
     Nuski::gpu
     Nuski::window
     Nuski::gfx
+    Nuski::pdf
     spamsheriff_warnings
 )
 set_target_properties(spamsheriff PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+# Use the same artwork in the desktop shell and platform packages.
+set(_app_icon docs/assets/spamsheriff-icon.png)
+configure_file("${_app_icon}" bin/data/spamsheriff-icon.png COPYONLY)
 
 # Pure-core headless CLI companion binary (zero UI dependencies)
 add_executable(spamsheriff-cli
@@ -308,6 +320,7 @@ elseif(APPLE)
     OUTPUT_NAME SpamSheriff
     MACOSX_BUNDLE_BUNDLE_NAME SpamSheriff
     MACOSX_BUNDLE_GUI_IDENTIFIER com.cyberfracture.spamsheriff
+    MACOSX_BUNDLE_COPYRIGHT "Copyright © 2026 Aleksandr Oreshkin"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${SPAMSHERIFF_VERSION}"
     MACOSX_BUNDLE_BUNDLE_VERSION "${SPAMSHERIFF_BUNDLE_VERSION}"
   )
@@ -319,6 +332,8 @@ elseif(APPLE)
     set_target_properties(spamsheriff PROPERTIES MACOSX_BUNDLE_ICON_FILE "${_icon}")
   endif()
   file(GLOB_RECURSE _assets CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "data/*")
+  target_sources(spamsheriff PRIVATE "${_app_icon}")
+  set_source_files_properties("${_app_icon}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/data")
   foreach(_asset IN LISTS _assets)
     get_filename_component(_folder "${_asset}" DIRECTORY)
     target_sources(spamsheriff PRIVATE "${_asset}")
@@ -328,6 +343,7 @@ endif()
 
 install(TARGETS spamsheriff spamsheriff-cli BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 install(DIRECTORY data/ DESTINATION share/spamsheriff/data)
+install(FILES "${_app_icon}" DESTINATION share/spamsheriff/data)
 if(TARGET whodis-gui-engine)
   if(APPLE)
     set(_engine_stage "$<TARGET_BUNDLE_DIR:spamsheriff>/Contents/Helpers")
@@ -364,17 +380,17 @@ if(UNIX AND NOT APPLE)
       install(FILES "packaging/linux/${_name}.metainfo.xml" DESTINATION share/metainfo)
     endif()
   endforeach()
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/assets/spamsheriff-icon.png")
-    install(FILES docs/assets/spamsheriff-icon.png DESTINATION share/icons/hicolor/512x512/apps
-      RENAME spamsheriff.png)
-  endif()
+  install(FILES "${_app_icon}" DESTINATION share/icons/hicolor/512x512/apps RENAME spamsheriff.png)
 endif()
 install(FILES LICENSE packaging/THIRD_PARTY_NOTICES.md DESTINATION share/licenses/spamsheriff)
 
 # Tests
 if(BUILD_TESTING)
+  configure_file("${_app_icon}" data/spamsheriff-icon.png COPYONLY)
   if(NOT SPAMSHERIFF_DEV_PATHS)
     # Tests run both in the build root and through the binaries in bin/.
+    file(GLOB _test_data CONFIGURE_DEPENDS "data/*.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_test_data})
     file(COPY data DESTINATION "${CMAKE_BINARY_DIR}")
     file(COPY data DESTINATION "${CMAKE_BINARY_DIR}/bin")
   endif()

@@ -545,7 +545,7 @@ void testHeadlessBothBinariesAnalyze() {
             bin_path,
             {"--data-dir", core::pathToUtf8(data_dir),
              "--analyze", core::pathToUtf8(fix_dir),
-             "--dry-run",
+             "--dry-run", "--include-chain",
              "--json",
              "--arf-out", core::pathToUtf8(arf_dir)},
             env);
@@ -601,6 +601,7 @@ void testHeadlessBothBinariesAnalyze() {
                 const std::string body = readFileText(ent.path());
                 if (body.find("report-type=feedback-report") != std::string::npos &&
                     body.find("Source-IP: 198.51.100.42") != std::string::npos) {
+                    CHECK(body.find("Report chain") != std::string::npos);
                     saw_arf_marker = true;
                 }
             }
@@ -1228,6 +1229,27 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
         CHECK(missing_results[0].smtp_result.error_detail.find("original raw message blob unavailable") != std::string::npos);
     }
 
+    // A URL-based provider wants one ticket even if several messages carry that link.
+    auto add_url_target = [&](store::Store& store, int64_t msg_id, const std::string& path) {
+        auto t = seed;
+        t.id = 0;
+        t.msg_id = msg_id;
+        t.role = core::TargetRole::SaasBackend;
+        t.operator_name = "Vercel";
+        t.abuse_contact = "abuse@vercel.com";
+        t.decision_state = core::DecisionState::Approved;
+        t.reasons_json = R"({"target_resources":["https://site.example/)" + path + R"("]})";
+        t.frozen_evidence_sha256 = core::sha256Hex(t.reasons_json + std::to_string(msg_id));
+        return store.insertTarget(t).value_or(0);
+    };
+    const auto url_target = add_url_target(db, msg_ids[0], "Offer");
+    CHECK(engine.sendApprovedBatchSync(profile2_id, false, nullptr, nullptr, msg_ids[0]));
+    CHECK(db.getTargetById(url_target)->decision_state == core::DecisionState::Accepted);
+    const auto url_rows = db.listOutboxForTarget(url_target);
+    CHECK(url_rows.size() == 1);
+    CHECK(!url_rows.empty() && url_rows[0].dedup_key.starts_with("urls:"));
+    CHECK(!url_rows.empty() && url_rows[0].dedup_key.find("Offer") == std::string::npos);
+
     engine.shutdown();
 
     // A fresh EngineFacade on the same data_dir must reload persisted MessageState::Reported rows.
@@ -1243,6 +1265,18 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
             CHECK(it->state == core::MessageState::Reported);
         }
     }
+    const auto before_repeat = smtp_server.receivedMessages().size();
+    const auto repeated = add_url_target(reopened.store(), msg_ids[1], "Offer");
+    results.clear();
+    CHECK(reopened.sendApprovedBatchSync(profile2_id, false, &results, nullptr, msg_ids[1]));
+    CHECK(results.size() == 1 && results[0].smtp_result.error_detail.find("Repeat URL") != std::string::npos);
+    CHECK(reopened.store().getTargetById(repeated)->decision_state == core::DecisionState::ReviewHold);
+    CHECK(reopened.store().listOutboxForTarget(repeated).empty());
+    CHECK(smtp_server.receivedMessages().size() == before_repeat);
+    const auto distinct = add_url_target(reopened.store(), msg_ids[2], "offer");
+    CHECK(reopened.sendApprovedBatchSync(profile2_id, false, nullptr, nullptr, msg_ids[2]));
+    CHECK(reopened.store().getTargetById(distinct)->decision_state == core::DecisionState::Accepted);
+    CHECK(smtp_server.receivedMessages().size() == before_repeat + 1);
     reopened.shutdown();
 }
 
@@ -1547,7 +1581,7 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
 
     // 2. Zero-config first paste (0 configured mailhosts):
     //    - Top LMTP hop skipped, external injection IP inferred (198.51.100.77 -> mx.myhost.example)
-    //    - SendGrid numeric account ID (118475432) extracted into operator_name & ARF X-ESP-Account-Ref
+    //    - SendGrid numeric account ID (118475432) extracted into operator_name & ARF ESP-Account-Ref
     //    - Calendly + Telegram matched as SaaS abuse desks (not registrar lookups)
     //    - Clean targets deduplicated & pre-approved while Auto-Send remains strictly locked!
     TempDir tmp("zero_config_dedup");
@@ -1620,7 +1654,11 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
                 if (t.abuse_contact == "abuse@sendgrid.com") {
                     saw_sendgrid = true;
                     sendgrid_tid = t.id;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    // Only the sender's custom domain passed SPF. Neither the mock
+                    // network nor that domain corroborates the claimed SendGrid ID.
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
+                    CHECK(t.reasons_json.find("CLASS_C_UNAUTHENTICATED_REJECTED") != std::string::npos);
                     CHECK(t.operator_name.find("118475432") != std::string::npos);
                 } else if (t.abuse_contact == "trust@calendly.com") {
                     saw_calendly = true;
@@ -1637,7 +1675,7 @@ void testZeroConfigEspSaasDedupAndDkimCanary() {
             if (sendgrid_tid > 0) {
                 const auto arf = engine.buildArfForTarget(sendgrid_tid);
                 CHECK(arf.ok);
-                CHECK(arf.rfc5322_message.find("X-ESP-Account-Ref: 118475432") != std::string::npos);
+                CHECK(arf.rfc5322_message.find("ESP-Account-Ref: 118475432") != std::string::npos);
                 CHECK(arf.rfc5322_message.find("Source-IP: 198.51.100.77") != std::string::npos);
             }
         }
@@ -2224,7 +2262,8 @@ void testHostingIpAndFcrdnsHeloAttribution() {
                 } else if (t.role == core::TargetRole::Registrar &&
                            t.abuse_contact == "abuse@acme-registrar.example") {
                     saw_fcrdns_registrar = true;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
                     CHECK(t.operator_name.find("Acme Domain Registrar") != std::string::npos);
                     CHECK(t.operator_name.find("spammer-mta.example") != std::string::npos);
                 }
@@ -2358,12 +2397,14 @@ void testHostingIpAndFcrdnsHeloAttribution() {
                 } else if (t.role == core::TargetRole::Registrar &&
                            t.abuse_contact == "abuse@exim-registrar.example") {
                     saw_exim_rdns_registrar = true;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
                     CHECK(t.operator_name.find("Exim Registrar LLC") != std::string::npos);
                     CHECK(t.operator_name.find("exim-rdns.example") != std::string::npos);
                 } else if (t.role == core::TargetRole::SaasBackend &&
                            t.abuse_contact == "abuse@google.com") {
                     saw_google_saas = true;
+                    CHECK(engine.reportPortal(t) != "https://support.google.com/mail/contact/abuse");
                     CHECK(t.decision_state == core::DecisionState::Approved);
                     CHECK(t.operator_name.find("Google LLC") != std::string::npos);
                 } else if (t.abuse_contact == "abuse@corp-reg-should-not-fire.example") {
@@ -2731,7 +2772,8 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 if (t.role == core::TargetRole::Registrar &&
                     t.abuse_contact == "abuse@track-registrar.example") {
                     saw_registrar = true;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
                 } else if (t.role == core::TargetRole::HostingProvider &&
                            t.abuse_contact == "abuse@track-host.example") {
                     saw_hosting = true;
@@ -2749,7 +2791,8 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 if (t.role == core::TargetRole::Registrar &&
                     t.abuse_contact == "abuse@evil-promo-reg.example") {
                     saw_evil_reg = true;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
                 }
                 if (t.abuse_contact == "abuse@victim-own-reg.example" ||
                     core::toLowerAscii(t.operator_name).find("victim-own") != std::string::npos) {
@@ -2791,7 +2834,8 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 if (t.role == core::TargetRole::Registrar &&
                     t.abuse_contact == "abuse@ndr-reg.example") {
                     saw_ndr_reg = true;
-                    CHECK(t.decision_state == core::DecisionState::Approved);
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
                 }
             }
             CHECK(!saw_outer_origin);
@@ -2861,7 +2905,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
         } else if (row.subject_utf8 == "Gap5 Five Day Old UserConfirmed") {
             ok_5d = true;
             bool saw_origin_approved = false;
-            bool saw_reg_approved = false;
+            bool saw_reg_held = false;
             for (const auto& t : detail->targets) {
                 CHECK((t.eligibility_flags & forensics::EligibilityFlags::kFlagAutoSendAllowed) == 0ULL);
                 if (t.role == core::TargetRole::OriginNetwork &&
@@ -2871,13 +2915,13 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                     saw_origin_approved = true;
                 } else if (t.role == core::TargetRole::Registrar &&
                            t.abuse_contact == "abuse@aging-reg.example") {
-                    CHECK(t.decision_state == core::DecisionState::Approved);
-                    CHECK(t.confidence >= 0.85);
-                    saw_reg_approved = true;
+                    CHECK(t.decision_state == core::DecisionState::ReviewHold);
+                    CHECK(t.reasons_json.find("ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") != std::string::npos);
+                    saw_reg_held = true;
                 }
             }
             CHECK(saw_origin_approved);
-            CHECK(saw_reg_approved);
+            CHECK(saw_reg_held);
         } else if (row.subject_utf8 == "Gap5 Twenty Day Old UserConfirmed") {
             ok_20d = true;
             CHECK(!detail->targets.empty());
@@ -3213,20 +3257,26 @@ void testSlice3HardeningRegressions() {
                     CHECK(arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
                     CHECK(arf.part2_feedback_report.find("198.51.100.92") == std::string::npos);
                     CHECK(arf.part1_brief.find("198.51.100.92") == std::string::npos);
+                    CHECK(arf.part1_brief.find("A delivery notice returned") != std::string::npos);
+                    CHECK(engine.buildFormForTarget(t.id).description.find("delivery notice") != std::string::npos);
+                    engine.setMessageChainEnabled(row.msg_id, true);
+                    const auto notice = engine.buildFormForTarget(t.id);
+                    CHECK(notice.description.find("Original sender unconfirmed") != std::string::npos);
+                    CHECK(notice.description.find("198.51.100.92") == std::string::npos);
                 }
             }
             CHECK(saw_calendly);
         } else if (row.subject_utf8 == "RegC Untrusted To Header Never Suppresses Domain") {
             ok_c = true;
-            bool saw_evil_reg_approved = false;
+            bool saw_evil_reg_held = false;
             for (const auto& t : detail->targets) {
                 if (t.role == core::TargetRole::Registrar &&
                     t.abuse_contact == "abuse@evil-promo-reg.example" &&
-                    t.decision_state == core::DecisionState::Approved) {
-                    saw_evil_reg_approved = true;
+                    t.decision_state == core::DecisionState::ReviewHold) {
+                    saw_evil_reg_held = true;
                 }
             }
-            CHECK(saw_evil_reg_approved);
+            CHECK(saw_evil_reg_held);
         } else if (row.subject_utf8 == "RegD Technical Entity Email Never Corroborates M365") {
             ok_d = true;
             CHECK(detail->auth.spf_verdict == core::AuthVerdict::PermError);
@@ -3437,7 +3487,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
                 if (t.abuse_contact == "abuse@landing-host.example" &&
                     t.decision_state == core::DecisionState::Approved) saw_landing_host = true;
                 if (t.abuse_contact == "abuse@godaddy.com" &&
-                    t.decision_state == core::DecisionState::Approved) saw_godaddy = true;
+                    t.decision_state == core::DecisionState::ReviewHold) saw_godaddy = true;
                 if (t.abuse_contact == "https://www.dynadot.com/report-abuse" &&
                     t.contact_kind == core::ContactKind::WebformDossier &&
                     t.decision_state == core::DecisionState::Draft) saw_dynadot_portal = true;
@@ -3753,7 +3803,7 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
     stub_whodis.addResult(
         "198.51.100.120",
         makeStubIpWhodis("198.51.100.120", "198.51.100.120/32", 8075U,
-                         "Microsoft Corporation", "abuse@microsoft.com"));
+                         "Microsoft Corporation", "abuse@messaging.microsoft.com"));
     stub_whodis.addResult(
         "15.197.148.33",
         makeStubIpWhodis("15.197.148.33", "15.197.148.0/24", 16509U,
@@ -3814,6 +3864,7 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
     int64_t legacy_dyn_tid = 0;
     int64_t legacy_cf_tid = 0;
     int64_t protected_pb_tid = 0;
+    int64_t old_key_tid = 0, old_global_tid = 0, old_mark_tid = 0, uncertain_key_tid = 0;
 
     {
         cli::EngineFacade engine(eopts);
@@ -3871,11 +3922,15 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 bool saw_ruvds = false;
                 bool saw_godaddy = false;
                 bool saw_porkbun_portal = false;
+                bool saw_updated_ms = false;
                 int64_t ruvds_tid = 0;
                 int64_t godaddy_tid = 0;
                 int64_t porkbun_tid = 0;
                 for (const auto& t : detail->targets) {
                     if (t.abuse_contact == "abuse@amazonaws.com") saw_aws = true;
+                    CHECK(t.abuse_contact != "abuse@messaging.microsoft.com");
+                    if (t.abuse_contact == "abuse@microsoft.com" &&
+                        t.decision_state == core::DecisionState::Approved) saw_updated_ms = true;
                     if (t.abuse_contact == "support@ruvds.com" &&
                         t.role == core::TargetRole::HostingProvider &&
                         t.decision_state == core::DecisionState::Approved) {
@@ -3884,7 +3939,7 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                     }
                     if (t.abuse_contact == "abuse@godaddy.com" &&
                         t.role == core::TargetRole::Registrar &&
-                        t.decision_state == core::DecisionState::Approved) {
+                        t.decision_state == core::DecisionState::ReviewHold) {
                         saw_godaddy = true;
                         godaddy_tid = t.id;
                     }
@@ -3900,6 +3955,7 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 CHECK(saw_ruvds);
                 CHECK(saw_godaddy);
                 CHECK(saw_porkbun_portal);
+                CHECK(saw_updated_ms);
 
                 // approveTarget must refuse to mark WebformDossier Approved!
                 engine.approveTarget(porkbun_tid);
@@ -3909,18 +3965,26 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 // Verify RUVDS HostingProvider ARF targets THEIR IP + domain + filtered URI!
                 const auto ruvds_arf = engine.buildArfForTarget(ruvds_tid);
                 CHECK(ruvds_arf.ok);
-                CHECK(ruvds_arf.rfc5322_message.find("Subject: Abuse Report [vps-landing.example @ 203.0.113.99]\r\n") != std::string::npos);
-                CHECK(ruvds_arf.part2_feedback_report.find("Source-IP: 203.0.113.99\r\n") != std::string::npos);
+                CHECK(ruvds_arf.rfc5322_message.find("Subject: FW: RepliesAudit1 Parking And Per-Target ARF\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part1_brief.find("Reported-Host-IP: 203.0.113.99\r\n") != std::string::npos);
                 CHECK(ruvds_arf.part2_feedback_report.find("Source-IP: 198.51.100.120\r\n") == std::string::npos);
-                CHECK(ruvds_arf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.120\r\n") != std::string::npos);
+                CHECK(ruvds_arf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.120\r\n") == std::string::npos);
                 CHECK(ruvds_arf.part2_feedback_report.find("Reported-Domain: vps-landing.example\r\n") != std::string::npos);
                 CHECK(ruvds_arf.part2_feedback_report.find("Reported-Uri: https://vps-landing.example/offer\r\n") != std::string::npos);
                 CHECK(ruvds_arf.part2_feedback_report.find("parked-link.example") == std::string::npos);
 
+                CHECK(ruvds_arf.part1_brief.find("Report chain") == std::string::npos);
+                engine.setMessageChainEnabled(row.msg_id, true);
+                CHECK(engine.buildArfForTarget(ruvds_tid).part1_brief.find("[your role: Website host]") != std::string::npos);
+                const auto contextual = engine.buildFormForTarget(porkbun_tid);
+                CHECK(contextual.description.find("[your role: Domain registrar]") != std::string::npos);
+                CHECK(contextual.description.find("vps-landing.example") == std::string::npos);
+                CHECK(contextual.description.find("abuse@") == std::string::npos);
+                CHECK(contextual.description.find("198.51.100.120") == std::string::npos);
                 // Verify GoDaddy Registrar ARF for unlinked From: domain omits unrelated IPs & URIs!
                 const auto gd_arf = engine.buildArfForTarget(godaddy_tid);
                 CHECK(gd_arf.ok);
-                CHECK(gd_arf.rfc5322_message.find("Subject: Abuse Report [from-parked.example]\r\n") != std::string::npos);
+                CHECK(gd_arf.rfc5322_message.find("Subject: FW: RepliesAudit1 Parking And Per-Target ARF\r\n") != std::string::npos);
                 CHECK(gd_arf.part2_feedback_report.find("Reported-Domain: from-parked.example\r\n") != std::string::npos);
                 CHECK(gd_arf.part2_feedback_report.find("Source-IP:") == std::string::npos);
                 CHECK(gd_arf.part2_feedback_report.find("vps-landing.example") == std::string::npos);
@@ -3929,6 +3993,11 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 const std::string pb_dossier = engine.buildDossierForTarget(porkbun_tid);
                 CHECK(pb_dossier.find("Reported-Domain: parked-link.example") != std::string::npos);
                 CHECK(pb_dossier.find("vps-landing.example") == std::string::npos);
+                const auto pb_form = engine.buildFormForTarget(porkbun_tid);
+                CHECK(pb_form.description.find("https://parked-link.example/park") != std::string::npos);
+                CHECK(pb_form.description.find("vps-landing.example") == std::string::npos);
+                CHECK(pb_form.description.find("198.51.100.120") == std::string::npos);
+                CHECK(pb_form.redacted_email.find("victim@example.org") == std::string::npos);
             } else if (row.subject_utf8 == "RepliesAudit2 ZeroAsnCdn And IronPort") {
                 bool saw_enom = false;
                 bool saw_cf_portal = false;
@@ -3972,6 +4041,10 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
         legacy_dyn_tid = seedLegacyTarget(core::TargetRole::Registrar, "info@dynadot.com", core::DecisionState::Approved);
         legacy_cf_tid = seedLegacyTarget(core::TargetRole::CdnOperator, "abuse@cloudflare.com", core::DecisionState::Approved);
         protected_pb_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@porkbun.com", core::DecisionState::Accepted);
+        old_key_tid = seedLegacyTarget(core::TargetRole::Registrar, "ABUSE@KEY-SYSTEMS.NET", core::DecisionState::Deferred);
+        old_global_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@globaldomaingroup.com", core::DecisionState::Approved);
+        old_mark_tid = seedLegacyTarget(core::TargetRole::Registrar, "abusecomplaints@markmonitor.com", core::DecisionState::Rejected);
+        uncertain_key_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@key-systems.net", core::DecisionState::DeliveryUnknown);
     }
 
     // Reopen EngineFacade: hydrateStateFromStore() MUST migrate legacy non-protected rows automatically!
@@ -4002,6 +4075,16 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
         const auto prot_t = db.getTargetById(protected_pb_tid);
         CHECK(prot_t.has_value() && prot_t->abuse_contact == "abuse@porkbun.com" &&
               prot_t->decision_state == core::DecisionState::Accepted);
+        for (const auto id : {old_key_tid, old_mark_tid, old_global_tid}) {
+            const auto migrated = db.getTargetById(id);
+            CHECK(migrated && migrated->contact_kind == core::ContactKind::WebformDossier &&
+                  migrated->decision_state == core::DecisionState::Draft);
+            CHECK(migrated && engine.reportOperator(*migrated) &&
+                  engine.reportOperator(*migrated)->webform_url == migrated->abuse_contact);
+        }
+        const auto uncertain = db.getTargetById(uncertain_key_tid);
+        CHECK(uncertain && uncertain->decision_state == core::DecisionState::DeliveryUnknown &&
+              uncertain->abuse_contact == "abuse@key-systems.net");
     }
 }
 

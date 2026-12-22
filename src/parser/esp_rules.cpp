@@ -584,6 +584,9 @@ bool EspRuleEngine::loadSaasPatternsJson(
             rule.kind = core::toLowerAscii(getStringField(*obj, "kind"));
             rule.host_exact = getLowerStringArrayField(*obj, "host_exact");
             rule.host_suffixes = getLowerStringArrayField(*obj, "host_suffixes");
+            if (const auto it = obj->find("tenant_subdomain_only"); it != obj->end()) {
+                if (auto value = it->second.getIf<bool>()) rule.tenant_subdomain_only = *value;
+            }
             rule.host_contains = core::toLowerAscii(getStringField(*obj, "host_contains"));
             rule.path_prefixes = getLowerStringArrayField(*obj, "path_prefixes");
             rule.abuse_email = getStringField(*obj, "abuse_email");
@@ -800,7 +803,8 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
         matches.push_back(std::move(m));
     }
 
-    // 2. Match compromised-host markers (PHP/Exim/cPanel/ESMTPSA)
+    // Authenticated submission and sender tracing headers alone are normal.
+    // Look for evidence of a local process or script instead.
     for (const auto& marker : compromised_markers_) {
         for (const auto& h : msg.headers) {
             if (h.name_lower != marker.header) {
@@ -868,6 +872,12 @@ std::vector<core::SaasMatch> EspRuleEngine::matchSaas(
                 for (const auto& suf : rule.host_suffixes) {
                     if (!domainMatchesSuffix(host, suf)) {
                         continue;
+                    }
+                    if (rule.tenant_subdomain_only) {
+                        if (host == suf) continue;
+                        const auto sub = std::string_view(host).substr(0, host.size() - suf.size() - 1);
+                        if (sub == "www" || sub == "help" || sub == "support" || sub == "docs" ||
+                            sub == "login" || sub == "accounts" || sub == "status") continue;
                     }
                     if (!rule.host_contains.empty()) {
                         // Match either specific prefix (e.g. s3.amazonaws.com), substring (.s3.),

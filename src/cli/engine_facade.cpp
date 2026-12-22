@@ -284,6 +284,18 @@ std::string serializeAuthSummary(const core::AuthSummary& auth) {
     return JsonValue(std::move(root)).serialize();
 }
 
+void appendScopeUnique(std::vector<std::string>& values, std::string_view value) {
+    value = trimAscii(value);
+    if (value.empty()) return;
+    // URL paths and query strings are case-sensitive, even on the same host.
+    const auto lower = core::toLowerAscii(value);
+    const bool url = lower.starts_with("http://") || lower.starts_with("https://");
+    for (const auto& existing : values) {
+        if (url ? existing == value : core::toLowerAscii(existing) == lower) return;
+    }
+    values.emplace_back(value);
+}
+
 JsonValue::Object targetReasons(std::string_view json) {
     if (auto parsed = JsonValue::parse(json)) {
         if (auto* obj = parsed->getIf<JsonValue::Object>()) return std::move(*obj);
@@ -406,20 +418,6 @@ core::AuthSummary deserializeAuthSummary(std::string_view json_text) {
     return out;
 }
 
-bool detectPhishingIndicators(const core::ParsedMessage& parsed) {
-    for (const auto& u : parsed.urls) {
-        if (!u.is_benign && u.is_homoglyph) {
-            return true;
-        }
-    }
-    for (const auto& w : parsed.parser_warnings) {
-        if (w.find("smuggling") != std::string::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::string selectPrimaryAbuseEmail(
     const std::optional<core::WhodisResult>& whodis,
     const forensics::TargetPolicyEngine& policy,
@@ -460,7 +458,7 @@ std::string selectPrimaryAbuseEmail(
                 if (core::toLowerAscii(role).find("abuse") != std::string::npos) {
                     for (const auto& em : ent.emails) {
                         if (!em.empty() && !policy.isPrivacyProxyContact(em) && !policy.isDisallowedAbuseLocal(em)) {
-                            return upgradeGenericContact(core::toLowerAscii(em));
+                            return upgradeGenericContact(policy.canonicalAbuseEmail(em));
                         }
                     }
                 }
@@ -468,7 +466,7 @@ std::string selectPrimaryAbuseEmail(
         }
         for (const auto& em : whodis->abuse_emails) {
             if (!em.empty() && !policy.isPrivacyProxyContact(em) && !policy.isDisallowedAbuseLocal(em)) {
-                return upgradeGenericContact(core::toLowerAscii(em));
+                return upgradeGenericContact(policy.canonicalAbuseEmail(em));
             }
         }
     }
@@ -489,7 +487,7 @@ std::string selectPrimaryAbuseEmail(
         }
     }
     if (!fallback.empty()) {
-        return core::toLowerAscii(fallback);
+        return policy.canonicalAbuseEmail(fallback);
     }
     return {};
 }
@@ -668,6 +666,14 @@ const forensics::VerifiedOperatorEntry* resolveVerifiedOperatorFromWhodis(
     if (!wr.ok) {
         return nullptr;
     }
+    const auto* organization = policy.findVerifiedOperatorByOrgName(wr.org_name);
+    const auto match_desk = [&](std::string_view email) -> const forensics::VerifiedOperatorEntry* {
+        if (const auto* exact = policy.findVerifiedContact(email)) return exact;
+        // A regional alias can identify the same operator behind a proxy ASN
+        // only when the network organization's name independently agrees.
+        if (organization && policy.findVerifiedOperator(email, {}, 0U) == organization) return organization;
+        return nullptr;
+    };
     for (const auto& ent : wr.entities) {
         bool is_abuse_role = false;
         for (const auto& r : ent.roles) {
@@ -680,13 +686,13 @@ const forensics::VerifiedOperatorEntry* resolveVerifiedOperatorFromWhodis(
             continue;
         }
         for (const auto& em : ent.emails) {
-            if (const auto* op = policy.findVerifiedOperator(em, {}, 0U); op != nullptr) {
+            if (const auto* op = match_desk(em); op != nullptr) {
                 return op;
             }
         }
     }
     for (const auto& em : wr.abuse_emails) {
-        if (const auto* op = policy.findVerifiedOperator(em, {}, 0U); op != nullptr) {
+        if (const auto* op = match_desk(em); op != nullptr) {
             return op;
         }
     }
@@ -695,11 +701,7 @@ const forensics::VerifiedOperatorEntry* resolveVerifiedOperatorFromWhodis(
             return op;
         }
     }
-    if (!wr.org_name.empty()) {
-        if (const auto* op = policy.findVerifiedOperatorByOrgName(wr.org_name); op != nullptr) {
-            return op;
-        }
-    }
+    if (organization) return organization;
     for (const auto& ent : wr.entities) {
         if (ent.name.empty()) {
             continue;
@@ -1108,6 +1110,10 @@ bool EngineFacade::waitUntilIdle(std::chrono::milliseconds timeout) {
     });
 }
 
+IntakeProgress EngineFacade::intakeProgress() const noexcept {
+    return {in_flight_messages_.load(), intake_added_.load(), intake_duplicates_.load(), intake_skipped_.load()};
+}
+
 void EngineFacade::setObservers(EngineObservers observers) {
     std::lock_guard<std::mutex> lock(observers_mu_);
     observers_ = std::move(observers);
@@ -1147,11 +1153,14 @@ void EngineFacade::ingestFilesWithTrust(
                 }
             }
             std::sort(dir_files.begin(), dir_files.end());
+            if (dir_files.empty()) ++intake_skipped_;
             for (auto& df : dir_files) {
                 expanded.push_back(std::move(df));
             }
         } else if (std::filesystem::is_regular_file(p, ec) && !ec) {
             expanded.push_back(p);
+        } else {
+            ++intake_skipped_;
         }
     }
 
@@ -1181,6 +1190,7 @@ void EngineFacade::ingestRawBytesWithTrust(
         auto split = parser::splitMultiPaste(raw_bytes);
         for (auto& sm : split) {
             if (sm.raw_bytes.empty() || sm.truncated_oversize) {
+                ++intake_skipped_;
                 continue;
             }
             PendingIntakeItem item;
@@ -1264,7 +1274,7 @@ void EngineFacade::runPhaseAItem(PendingIntakeItem item) {
     }
 
     if (item.kind == PendingIntakeItem::Kind::MboxFile) {
-        (void)parser::streamMboxFile(
+        const auto stats = parser::streamMboxFile(
             item.file_path,
             [this, src = item.source, tr = item.trust](parser::SplitMessage&& sm) -> bool {
                 if (shutting_down_.load(std::memory_order_acquire)) {
@@ -1290,6 +1300,8 @@ void EngineFacade::runPhaseAItem(PendingIntakeItem item) {
                 }
                 return true;
             });
+        intake_skipped_ += stats.oversized_skipped;
+        if (!stats.error.empty() || (!stats.messages_emitted && !stats.oversized_skipped)) ++intake_skipped_;
         completeMessageWork({});
         return;
     }
@@ -1297,12 +1309,14 @@ void EngineFacade::runPhaseAItem(PendingIntakeItem item) {
     std::string raw_bytes;
     if (item.kind == PendingIntakeItem::Kind::EmlFile) {
         if (!readFileBytes(item.file_path, raw_bytes, parser::kMaxRawMessageBytes) || raw_bytes.empty()) {
+            ++intake_skipped_;
             completeMessageWork({});
             return;
         }
     } else {
         raw_bytes = std::move(item.raw_bytes);
         if (raw_bytes.empty() || raw_bytes.size() > parser::kMaxRawMessageBytes) {
+            ++intake_skipped_;
             completeMessageWork({});
             return;
         }
@@ -1318,16 +1332,19 @@ void EngineFacade::runPhaseARawMessage(
     const std::string sha256 = core::sha256Hex(raw_bytes);
 
     // Deduplicate by SHA-256 across both persisted state.db and active in-flight messages.
+    bool duplicate;
     {
         std::lock_guard<std::mutex> lock(dedup_mu_);
-        if (known_sha256s_.count(sha256) > 0U || active_sha256s_.count(sha256) > 0U) {
-            completeMessageWork({});
-            return;
-        }
-        active_sha256s_.insert(sha256);
+        duplicate = known_sha256s_.contains(sha256) || !active_sha256s_.insert(sha256).second;
+    }
+    if (duplicate) {
+        ++intake_duplicates_;
+        completeMessageWork({});
+        return;
     }
 
     if (store_.getMessageBySha256(sha256).has_value()) {
+        ++intake_duplicates_;
         {
             std::lock_guard<std::mutex> lock(dedup_mu_);
             known_sha256s_.insert(sha256);
@@ -1339,6 +1356,7 @@ void EngineFacade::runPhaseARawMessage(
     // Store raw immutable bytes in atomic zlib BlobStore.
     const auto blob_sha = blob_store_ ? blob_store_->put(raw_bytes) : std::nullopt;
     if (!blob_sha.has_value()) {
+        ++intake_skipped_;
         completeMessageWork(sha256);
         return;
     }
@@ -2087,7 +2105,7 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
     // Collect unique email domains of all candidate abuse contacts for Gate 5 MX validation.
     std::unordered_set<std::string> mx_domains;
     auto collectEmail = [&](std::string_view email) {
-        const std::string dom = extractEmailDomain(email);
+        const std::string dom = extractEmailDomain(policy_engine_.canonicalAbuseEmail(email));
         if (!dom.empty()) {
             mx_domains.insert(dom);
         }
@@ -2870,6 +2888,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         std::vector<std::string> ips;
         std::vector<std::string> domains;
         std::vector<std::string> resources;
+        std::string portal;
     };
     std::vector<forensics::CandidateTargetInput> candidates;
     std::vector<CandidateScope> candidate_scopes;
@@ -2931,8 +2950,9 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                 // promotes the verified ESP tenant to Class B even if spammer SPF/DKIM fails —
                 // without ever promoting spoofed X-headers from an unrelated IP!
                 const forensics::VerifiedOperatorEntry* esp_op =
-                    policy_engine_.findVerifiedOperator(em.abuse_email, em.provider_id, 0U);
+                    policy_engine_.findVerifiedOperator(em.abuse_email.empty() ? em.webform_url : em.abuse_email, em.provider_id, 0U);
                 if (esp_op != nullptr && ip_verified_op != nullptr && esp_op == ip_verified_op) {
+                    cand.provider_network_verified = true;
                     cand.resource_asn = !ip_verified_op->asns.empty()
                         ? ip_verified_op->asns.front()
                         : ctx->ip_whodis->asn;
@@ -3144,11 +3164,11 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     // 3d. SaasBackend candidates
     for (const auto& sm : ctx->parsed.saas_matches) {
         forensics::CandidateTargetInput cand;
-        cand.role = core::TargetRole::SaasBackend;
+        cand.role = sm.kind == "shortener" ? core::TargetRole::UrlShortener : core::TargetRole::SaasBackend;
         cand.attribution_source = forensics::AttributionSource::SaasResource;
         cand.resource_value = sm.url;
         std::string display_name = sm.provider_id;
-        if (const auto* op = policy_engine_.findVerifiedOperator(sm.abuse_email, sm.provider_id, 0U);
+        if (const auto* op = policy_engine_.findVerifiedOperator(sm.abuse_email.empty() ? sm.webform_url : sm.abuse_email, sm.provider_id, 0U);
             op != nullptr && !op->name.empty()) {
             display_name = op->name;
         } else if (!display_name.empty() && display_name[0] >= 'a' && display_name[0] <= 'z') {
@@ -3166,6 +3186,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         cand.contact_mx = lookupMxForEmail(probe_email);
         cand.cooldown.suppressed_contacts_or_domains = suppressions;
         CandidateScope scope;
+        scope.portal = sm.webform_url;
         if (!sm.url.empty()) {
             scope.resources.push_back(sm.url);
             const std::string url_host = extractHostFromUrl(sm.url);
@@ -3235,7 +3256,8 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
     policy_in.auth = auth;
     policy_in.ingest_origin_trust = ctx->trust;
     policy_in.evaluation_time_utc = effectiveNowUtc();
-    policy_in.is_phishing_or_malware = detectPhishingIndicators(ctx->parsed);
+    // Mixed-script URLs and parser warnings are useful for review but cannot
+    // authorize registrar complaints for this message's other domains.
     policy_in.mailhosts = ctx->mailhosts;
     policy_in.user_identities = ctx->identities;
     if (!ctx->recipient_reg.empty()) {
@@ -3295,26 +3317,16 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             CandidateScope scope;
         };
 
-        auto appendUniqueStr = [](std::vector<std::string>& dst, std::string_view val) {
-            const std::string s(trimAscii(val));
-            if (s.empty()) {
-                return;
-            }
-            const std::string low = core::toLowerAscii(s);
-            for (const auto& existing : dst) {
-                if (core::toLowerAscii(existing) == low) {
-                    return;
-                }
-            }
-            dst.push_back(s);
-        };
         auto mergeScope = [&](CandidateScope& dst, const CandidateScope& src) {
-            for (const auto& ip : src.ips) appendUniqueStr(dst.ips, ip);
-            for (const auto& dom : src.domains) appendUniqueStr(dst.domains, dom);
-            for (const auto& res : src.resources) appendUniqueStr(dst.resources, res);
+            for (const auto& ip : src.ips) appendScopeUnique(dst.ips, ip);
+            for (const auto& dom : src.domains) appendScopeUnique(dst.domains, dom);
+            for (const auto& res : src.resources) appendScopeUnique(dst.resources, res);
+            if (dst.portal != src.portal) dst.portal.clear();
         };
-        auto writeScopeToReasonsJson = [](forensics::EvaluatedTarget& et, const CandidateScope& scope) {
+        auto writeScopeToReasonsJson = [&](forensics::EvaluatedTarget& et, const CandidateScope& scope) {
             JsonValue::Object root = targetReasons(et.record.reasons_json);
+            if (ctx->is_bounce_ndr) root["delivery_notice"] = JsonValue(true);
+            if (!scope.portal.empty()) root["service_portal"] = JsonValue(scope.portal);
             if (!scope.ips.empty()) {
                 JsonValue::Array arr;
                 arr.reserve(scope.ips.size());
@@ -3452,6 +3464,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         constexpr uint64_t kPreserveInfoFlagsMask =
             forensics::EligibilityFlags::kFlagCompromisedRemediationOnly |
             forensics::EligibilityFlags::kFlagCdnCloaked |
+            forensics::EligibilityFlags::kFlagProviderReview |
             forensics::EligibilityFlags::kFlagStrictPrivacyMungeRequired |
             forensics::EligibilityFlags::kFlagDigestMode |
             forensics::EligibilityFlags::kFlagVerifiedOperatorExempt;
@@ -3697,7 +3710,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             if (const auto oit = origin_or_esp_ops.find(deduped[i].verified_op);
                 oit != origin_or_esp_ops.end()) {
                 for (const auto& dom : deduped[i].scope.domains) {
-                    appendUniqueStr(deduped[oit->second].scope.domains, dom);
+                    appendScopeUnique(deduped[oit->second].scope.domains, dom);
                 }
                 drop_idx[i] = true;
                 continue;
@@ -3754,7 +3767,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             }
             if (et.record.role == core::TargetRole::OriginNetwork && !origin_hosted_domains.empty()) {
                 for (const auto& dom : origin_hosted_domains) {
-                    appendUniqueStr(scope.domains, dom);
+                    appendScopeUnique(scope.domains, dom);
                 }
                 std::string hosts_label = "hosts " + origin_hosted_domains.front();
                 if (origin_hosted_domains.size() > 1U) {
@@ -3776,14 +3789,9 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         // 4b.4 Pre-approve clean, non-spoofed email targets for 1-click user-initiated reporting,
         //      including UserConfirmed spam aged <= 14 days (Gate 2 and Auto-Send remain strictly <= 48h).
         //      WebformDossier targets never auto-approve for SMTP (stay Draft / Portal).
-        constexpr uint64_t kAllExceptGate9 =
-            forensics::EligibilityFlags::kAllTenGatesMask &
-            ~forensics::EligibilityFlags::kGate9_IcannAndPrivacy;
         constexpr uint64_t kAllExceptGate2 =
             forensics::EligibilityFlags::kAllTenGatesMask &
             ~forensics::EligibilityFlags::kGate2_FreshEvidence;
-        constexpr uint64_t kAllExceptGate2And9 =
-            kAllExceptGate2 & ~forensics::EligibilityFlags::kGate9_IcannAndPrivacy;
         constexpr int64_t kInteractiveFreshnessMaxSeconds = 14LL * 86400LL;
         const int64_t arrival_utc = policy_in.received_chain.arrival_date_utc;
         const bool within_14_days =
@@ -3811,34 +3819,16 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                     }
                 } else if (ctx->trust == core::IngestOriginTrust::UserConfirmed &&
                            et.record.evidence_class != core::EvidenceClass::ClassC_Unauthenticated) {
-                    const bool is_registrar = (et.record.role == core::TargetRole::Registrar);
-                    const bool only_icann_hold =
-                        is_registrar &&
-                        (et.record.eligibility_flags & kAllExceptGate9) == kAllExceptGate9 &&
-                        et.why_held.size() == 1U &&
-                        et.why_held[0] == "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD";
-
-                    bool only_allowed_stale_holds = false;
-                    if (within_14_days && !et.why_held.empty()) {
-                        const uint64_t req_mask = is_registrar ? kAllExceptGate2And9 : kAllExceptGate2;
-                        if ((et.record.eligibility_flags & req_mask) == req_mask) {
-                            bool saw_stale = false;
-                            bool all_allowed = true;
-                            for (const auto& reason : et.why_held) {
-                                if (reason == "STALE_EVIDENCE_HOLD") {
-                                    saw_stale = true;
-                                } else if (is_registrar && reason == "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD") {
-                                    // Allowed alongside STALE_EVIDENCE_HOLD for non-Class-C Registrar
-                                } else {
-                                    all_allowed = false;
-                                    break;
-                                }
-                            }
-                            only_allowed_stale_holds = saw_stale && all_allowed;
-                        }
+                    // Confirming unwanted mail is not evidence of DNS abuse. A registrar
+                    // stays unchecked until the operator reviews that specific recipient.
+                    const bool registrar_only = et.record.role == core::TargetRole::Registrar &&
+                        et.why_held.size() == 1U && et.why_held.front() == "ICANN_DNS_ABUSE_PHISHING_ONLY_HOLD";
+                    if (is_portal && registrar_only) {
+                        et.record.decision_state = core::DecisionState::Draft;
                     }
-
-                    if (only_icann_hold || only_allowed_stale_holds) {
+                    if (within_14_days && et.why_held.size() == 1U &&
+                        et.why_held.front() == "STALE_EVIDENCE_HOLD" &&
+                        (et.record.eligibility_flags & kAllExceptGate2) == kAllExceptGate2) {
                         et.record.decision_state = is_portal
                             ? core::DecisionState::Draft
                             : core::DecisionState::Approved;
@@ -4071,7 +4061,10 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             known_sha256s_.insert(ctx->sha256);
         }
 
+        ++intake_added_;
         notifyRowsChanged();
+    } else {
+        ++intake_skipped_;
     }
 
     if (!ctx->completed.exchange(true, std::memory_order_acq_rel)) {
@@ -4088,6 +4081,15 @@ void EngineFacade::completeMessageWork(const std::string& sha256) {
     while (cur > 0U &&
            !in_flight_messages_.compare_exchange_weak(
                cur, cur - 1U, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    // Duplicates and unreadable inputs produce no new row snapshot.
+    if (cur == 1 && !shutting_down_.load()) {
+        decltype(EngineObservers::on_intake_idle) cb;
+        {
+            std::lock_guard<std::mutex> guard(observers_mu_);
+            cb = observers_.on_intake_idle;
+        }
+        if (cb) cb();
     }
     {
         std::lock_guard<std::mutex> lock(idle_mu_);
@@ -4280,6 +4282,7 @@ bool EngineFacade::deleteMessage(int64_t msg_id, std::string* error) {
         std::scoped_lock lock(rows_mu_, dedup_mu_, cooldown_mu_, config_mu_);
         row_summaries_.erase(msg_id);
         auth_meta_cache_.erase(msg_id);
+        chain_messages_.erase(msg_id);
         if (msg) known_sha256s_.erase(msg->sha256);
         for (const auto& t : targets) {
             retry_targets_.erase(t.id);
@@ -4287,6 +4290,63 @@ bool EngineFacade::deleteMessage(int64_t msg_id, std::string* error) {
         }
     }
     notifyRowsChanged();
+    return true;
+}
+
+bool EngineFacade::requestStatistics(std::stop_token stop, std::function<void(stats::Snapshot)> done) {
+    if (!initialized_ || shutting_down_ || !thread_pool_ || !done) return false;
+    try {
+        (void)thread_pool_->submit([this, stop, done = std::move(done)] {
+            stats::Snapshot snapshot;
+            snapshot.now = effectiveNowUtc();
+            try {
+                const auto sources = store_.statisticsSources();
+                if (!sources) {
+                    snapshot.failed = true;
+                } else {
+                    const auto identities = snapshotUserIdentityStrings();
+                    parser::ParseOptions opts;
+                    opts.compute_hashes = opts.extract_urls = opts.extract_pdf_links = opts.run_esp_saas_rules = false;
+                    snapshot.messages.reserve(sources->size());
+                    for (const auto& row : *sources) {
+                        if (stop.stop_requested() || shutting_down_) return;
+                        if (row.ignored) { ++snapshot.ignored; continue; }
+                        const auto raw = blob_store_->get(row.blob);
+                        if (!raw) { ++snapshot.unreadable; continue; }
+                        auto header = std::string_view(*raw).substr(0, opts.limits.max_header_block_bytes);
+                        header = header.substr(0, std::min(header.find("\r\n\r\n"), header.find("\n\n")));
+                        auto parsed = mime_parser_.parse(header, opts);
+                        // Some bounces use a null reverse path and an embedded
+                        // message without the usual multipart/report wrapper.
+                        if (parsed.return_path_address.empty() && !parsed.is_bounce_ndr &&
+                            std::ranges::any_of(parsed.headers, [](const auto& h) {
+                                return h.name_lower == "return-path" && trimAscii(h.value_utf8) == "<>";
+                            })) parsed = mime_parser_.parse(*raw, opts);
+                        if (isBounceNdrMessage(parsed)) { ++snapshot.bounces; continue; }
+                        auto addresses = parser::statisticsMailboxes(parsed, identities);
+                        auto& mail = snapshot.messages.emplace_back();
+                        mail.timestamp = row.timestamp;
+                        mail.recipient = std::move(addresses.recipient);
+                        mail.delivered_to = std::move(addresses.delivered_to);
+                        mail.inferred_recipient = addresses.inferred_recipient;
+                        mail.sender = std::move(addresses.sender);
+                        mail.sending_ip = row.sending_ip;
+                        mail.reported = row.reported;
+                        for (const auto& art : store_.listArtifacts(row.id)) {
+                            if (art.kind != core::ArtifactKind::Url) continue;
+                            auto host = extractHostFromUrl(art.canonical_value);
+                            if (!host.empty()) mail.linked_hosts.push_back(std::move(host));
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                snapshot.failed = true;
+            }
+            if (!stop.stop_requested() && !shutting_down_) done(std::move(snapshot));
+        });
+    } catch (const std::exception&) {
+        return false;
+    }
     return true;
 }
 
@@ -4521,11 +4581,24 @@ void EngineFacade::resumeFailedForMessage(
 
 void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
                                  bool resume, bool include_rejected) {
-    if (!initialized_.load() || shutting_down_.load() || !dispatch_lane_) return;
+    auto failed = [this, profile_id] {
+        BatchDispatchSummary summary;
+        summary.profile_id = profile_id;
+        summary.failure = BatchDispatchSummary::Failure::Internal;
+        notifyBatchComplete(summary);
+    };
+    if (!initialized_.load() || shutting_down_.load() || !dispatch_lane_) {
+        failed();
+        return;
+    }
     try {
         (void)dispatch_lane_->submit([=, this] {
-            if (!shutting_down_.load()) {
+            if (shutting_down_.load()) return;
+            try {
                 (void)dispatchBatchSync(profile_id, dry_run, nullptr, nullptr, filter_msg_id, resume, include_rejected);
+            } catch (const std::exception&) {
+                // Do not forward exceptions (which may include private data) to the UI.
+                failed();
             }
         });
     } catch (const std::length_error&) {
@@ -4536,7 +4609,17 @@ void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional
             }
         });
     } catch (...) {
+        failed();
     }
+}
+
+void EngineFacade::notifyBatchComplete(const BatchDispatchSummary& summary) {
+    decltype(EngineObservers::on_batch_complete) cb;
+    {
+        std::lock_guard<std::mutex> guard(observers_mu_);
+        cb = observers_.on_batch_complete;
+    }
+    if (cb) cb(summary);
 }
 
 std::vector<core::RowSummary> EngineFacade::listRowSummaries() const {
@@ -4698,34 +4781,19 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
 
     const auto artifacts = store_.listArtifacts(msg->id);
     std::vector<std::string> all_urls;
-    std::string esp_account_ref;
     for (const auto& a : artifacts) {
         if (a.kind == core::ArtifactKind::Url && !a.canonical_value.empty()) {
             all_urls.push_back(a.canonical_value);
-        } else if (a.kind == core::ArtifactKind::EspTenant && esp_account_ref.empty()) {
-            const std::size_t colon = a.canonical_value.find(':');
-            if (colon != std::string::npos && colon + 1U < a.canonical_value.size()) {
-                esp_account_ref = a.canonical_value.substr(colon + 1U);
-            }
         }
     }
 
+    const auto reasons = targetReasons(target->reasons_json);
     // Extract per-target IP/domain/resource scope persisted in reasons_json (with safe
     // fallback from operator_name for targets created by older versions of SpamSheriff).
     std::vector<std::string> target_ips;
     std::vector<std::string> target_domains;
     std::vector<std::string> target_resources;
     {
-        auto appendScopeUnique = [](std::vector<std::string>& dst, std::string_view val) {
-            const std::string s(trimAscii(val));
-            if (s.empty()) return;
-            const std::string low = core::toLowerAscii(s);
-            for (const auto& ex : dst) {
-                if (core::toLowerAscii(ex) == low) return;
-            }
-            dst.push_back(s);
-        };
-        const auto reasons = targetReasons(target->reasons_json);
         auto readArr = [&](const char* key, std::vector<std::string>& out) {
             const auto it = reasons.find(key);
             if (it == reasons.end()) return;
@@ -4833,28 +4901,17 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
             }
         }
         if (!matched_explicit_http_resource && !target_domains.empty()) {
-            std::vector<std::pair<std::string, std::string>> scope_dom_regs;
-            scope_dom_regs.reserve(target_domains.size());
-            for (const auto& dom : target_domains) {
-                const std::string low = core::toLowerAscii(dom);
-                const std::string reg_raw = psl_.registrableDomain(low, true);
-                const std::string reg = !reg_raw.empty() ? reg_raw : low;
-                scope_dom_regs.emplace_back(low, reg);
-            }
+            // Sibling hosts can use entirely different providers. Only the DNS
+            // operator/registrar is responsible for the registered domain as a whole.
+            const bool domain_scope = target->role == core::TargetRole::Registrar ||
+                                      target->role == core::TargetRole::AuthoritativeDns;
             for (const auto& u : all_urls) {
                 const std::string u_host = extractHostFromUrl(u);
                 if (u_host.empty()) continue;
-                const std::string u_reg_raw = psl_.registrableDomain(u_host, true);
-                const std::string u_reg = !u_reg_raw.empty() ? u_reg_raw : u_host;
-                bool matches = false;
-                for (const auto& [sd_low, sd_reg] : scope_dom_regs) {
-                    if (isExactOrSubdomainOf(u_host, sd_low) ||
-                        (!sd_reg.empty() && u_reg == sd_reg)) {
-                        matches = true;
-                        break;
-                    }
-                }
-                if (matches) {
+                if (std::ranges::any_of(target_domains, [&](const auto& domain) {
+                        const auto lower = core::toLowerAscii(domain);
+                        return domain_scope ? isExactOrSubdomainOf(u_host, lower) : u_host == lower;
+                    })) {
                     pushUriUnique(u);
                 }
             }
@@ -4873,9 +4930,44 @@ std::optional<dispatch::ArfRequest> EngineFacade::buildArfRequestForTarget(
          target->role == core::TargetRole::CdnOperator) &&
         !target_ips.empty()) {
         req.target_host_ip = target_ips.front();
+        req.target_host_ips = std::move(target_ips);
     }
     req.queue_id = queue_id;
-    req.esp_account_ref = std::move(esp_account_ref);
+    // Each matched ESP has its own account reference. Never take the first
+    // tenant found in the whole message, which may belong to another service.
+    if (is_origin_role) {
+        for (const auto& value : target_resources) {
+            const auto colon = value.find(':');
+            if (colon == std::string::npos || colon + 1 == value.size()) continue;
+            const bool tenant = std::ranges::any_of(artifacts, [&](const auto& a) {
+                return a.kind == core::ArtifactKind::EspTenant && a.canonical_value == value;
+            });
+            if (tenant) {
+                req.esp_account_ref = value.substr(colon + 1);
+                break;
+            }
+        }
+    }
+    req.chain.enabled = messageChainEnabled(msg->id);
+    if (auto i = reasons.find("delivery_notice"); i != reasons.end() && i->second.getIf<bool>()) {
+        req.chain.delivery_notice = *i->second.getIf<bool>();
+    }
+    req.chain.trusted_ingress = !msg->injection_ip.empty() && std::ranges::any_of(hops, [&](const auto& hop) {
+        return hop.trust_class == core::TrustClass::InjectionBoundary && hop.from_ip == msg->injection_ip;
+    });
+    if (req.chain.enabled) {
+        std::unordered_set<std::string> hosts;
+        for (const auto& url : all_urls) {
+            if (auto host = extractHostFromUrl(url); !host.empty()) hosts.insert(std::move(host));
+        }
+        req.chain.link_hosts = hosts.size();
+        for (const auto& other : store_.listTargetsForMessage(msg->id)) {
+            if (other.abuse_contact.empty() || other.evidence_class == core::EvidenceClass::ClassC_Unauthenticated ||
+                other.decision_state == core::DecisionState::Suppressed ||
+                other.decision_state == core::DecisionState::Skipped) continue;
+            req.chain.roles.push_back(other.role);
+        }
+    }
     if (!target_domains.empty()) {
         req.reported_domain = target_domains.front();
         req.reported_domains = std::move(target_domains);
@@ -4942,6 +5034,29 @@ std::string EngineFacade::buildDossierForTarget(
         return {};
     }
     return dispatch::WebformDossierExporter::buildDossierText(*req);
+}
+
+dispatch::AbuseForm EngineFacade::buildFormForTarget(int64_t target_id) const {
+    auto req = buildArfRequestForTarget(target_id, core::MungeMode::StrictPrivacy, true, false, 0, nullptr);
+    return req ? dispatch::WebformDossierExporter::buildForm(*req) : dispatch::AbuseForm{};
+}
+
+std::string EngineFacade::reportPortal(const core::TargetRecord& target) const {
+    if (target.contact_kind == core::ContactKind::WebformDossier) return target.abuse_contact;
+    const auto reasons = targetReasons(target.reasons_json);
+    if (auto it = reasons.find("service_portal"); it != reasons.end()) {
+        if (const auto* url = it->second.getIf<std::string>()) return *url;
+    }
+    const auto* op = reportOperator(target);
+    // The Gmail sender form cannot handle Google-hosted websites or storage.
+    if (op && op->abuse_email == "abuse@google.com" &&
+        target.role != core::TargetRole::OriginNetwork && target.role != core::TargetRole::EspOperator &&
+        target.role != core::TargetRole::OriginAsn) return {};
+    return op ? op->webform_url : std::string{};
+}
+
+const forensics::VerifiedOperatorEntry* EngineFacade::reportOperator(const core::TargetRecord& target) const {
+    return policy_engine_.findVerifiedOperator(target.abuse_contact, {}, 0U);
 }
 
 std::size_t EngineFacade::writeArfDraftsToDir(
@@ -5017,23 +5132,27 @@ bool EngineFacade::resumeFailedBatchSync(
 bool EngineFacade::dispatchBatchSync(
     int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
     std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected) {
+    BatchDispatchSummary summary;
+    summary.profile_id = profile_id;
+    const bool ok = runBatch(summary, dry_run, results_out, error, filter_msg_id, resume, include_rejected);
+    if (!ok && summary.failure == BatchDispatchSummary::Failure::None) {
+        summary.failure = BatchDispatchSummary::Failure::Internal;
+    }
+    // Notify once, after any dispatch lock is released, including on early failure.
+    notifyBatchComplete(summary);
+    return ok;
+}
+
+bool EngineFacade::runBatch(
+    BatchDispatchSummary& summary, bool dry_run, std::vector<DispatchItemResult>* results_out,
+    std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected) {
+    const auto profile_id = summary.profile_id;
     if (!initialized_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
             *error = "engine is not initialized";
         }
         return false;
     }
-
-    BatchDispatchSummary summary;
-    summary.profile_id = profile_id;
-    auto complete = [&] {
-        decltype(EngineObservers::on_batch_complete) cb;
-        {
-            std::lock_guard<std::mutex> guard(observers_mu_);
-            cb = observers_.on_batch_complete;
-        }
-        if (cb) cb(summary);
-    };
 
     auto collectApprovedTargets = [&]() {
         auto list = store_.listTargetsByState(core::DecisionState::Approved);
@@ -5096,7 +5215,6 @@ bool EngineFacade::dispatchBatchSync(
                 results_out->push_back(std::move(item));
             }
         }
-        complete();
         return true;
     }
 
@@ -5111,6 +5229,7 @@ bool EngineFacade::dispatchBatchSync(
         }
     }
     if (!profile.has_value() || profile->kind != core::ProfileKind::Smtp) {
+        summary.failure = BatchDispatchSummary::Failure::MissingProfile;
         if (error != nullptr) {
             *error = "no configured SMTP profile found";
         }
@@ -5122,6 +5241,7 @@ bool EngineFacade::dispatchBatchSync(
         std::string dec_err;
         auto dec = vault_.decrypt(profile->id, kVaultPasswordField, profile->secret_ref, &dec_err);
         if (!dec.has_value()) {
+            summary.failure = BatchDispatchSummary::Failure::Credentials;
             if (error != nullptr) {
                 *error = "failed to decrypt SMTP profile secret: " + dec_err;
             }
@@ -5133,6 +5253,7 @@ bool EngineFacade::dispatchBatchSync(
     // Acquire exclusive multi-process dispatch.lock before claiming/sending.
     store::DispatchLock lock(store_.dispatchLockPath());
     if (!lock.acquire(error)) {
+        summary.failure = BatchDispatchSummary::Failure::DispatchLock;
         return false;
     }
 
@@ -5193,10 +5314,35 @@ bool EngineFacade::dispatchBatchSync(
         }
 
         // Validate the real ARF and immutable original blob BEFORE consuming any cooldown state.
-        const auto arf = buildArfForTarget(t.id, std::nullopt, true, false, profile->id);
+        std::string build_error;
+        auto req = buildArfRequestForTarget(t.id, std::nullopt, true, false, profile->id, &build_error);
+        if (!req) {
+            appendSkippedResult(t, "ARF build failed: " + build_error);
+            continue;
+        }
+        const auto arf = dispatch::ArfBuilder::build(*req);
         if (!arf.ok) {
             appendSkippedResult(t, "ARF build failed: " + arf.error);
             continue;
+        }
+
+        // Some providers open one case per URL. Use the exact scoped URLs
+        // across messages and restarts, without retaining them in the outbox.
+        std::string url_hash;
+        const auto* op = reportOperator(t);
+        if (op && op->deduplicate_urls && !req->reported_uris.empty() &&
+            (t.role == core::TargetRole::SaasBackend || t.role == core::TargetRole::HostingProvider ||
+             t.role == core::TargetRole::CdnOperator || t.role == core::TargetRole::UrlShortener)) {
+            std::ranges::sort(req->reported_uris);
+            auto key = core::toLowerAscii(t.abuse_contact);
+            for (const auto& url : req->reported_uris) key.append("\n").append(url);
+            url_hash = core::sha256Hex(key);
+            if (store_.hasRecentUrlReport(url_hash, now_utc - dispatch::CooldownCoalescer::kResourceDedupWindowSec)) {
+                const std::string reason = "Repeat URL. Check the existing report before following up.";
+                holdTarget(t.id, reason);
+                appendSkippedResult(t, reason);
+                continue;
+            }
         }
 
         const auto msg = store_.getMessageById(t.msg_id);
@@ -5256,6 +5402,7 @@ bool EngineFacade::dispatchBatchSync(
         out_rec.profile_id = profile->id;
         out_rec.arf_message_id = arf.arf_message_id;
         out_rec.dedup_key = "target:" + std::to_string(t.id);
+        if (!url_hash.empty()) out_rec.dedup_key = "urls:" + url_hash + ":" + out_rec.dedup_key;
         out_rec.state = core::DecisionState::Queued;
         out_rec.created_at = now_utc;
 
@@ -5547,7 +5694,6 @@ bool EngineFacade::dispatchBatchSync(
     }
     notifyRowsChanged();
     lock.release();
-    complete();
     return true;
 }
 
@@ -6091,6 +6237,17 @@ void EngineFacade::setActiveSmtpProfileId(int64_t profile_id) {
     }
 }
 
+void EngineFacade::setMessageChainEnabled(int64_t msg_id, bool enabled) {
+    std::lock_guard lock(config_mu_);
+    if (enabled) chain_messages_.insert(msg_id);
+    else chain_messages_.erase(msg_id);
+}
+
+bool EngineFacade::messageChainEnabled(int64_t msg_id) const {
+    std::lock_guard lock(config_mu_);
+    return options_.include_chain || chain_messages_.contains(msg_id);
+}
+
 void EngineFacade::setTargetMungeMode(int64_t target_id, core::MungeMode mode) {
     if (target_id <= 0) {
         return;
@@ -6241,7 +6398,8 @@ void EngineFacade::refreshConfigCachesFromStore() {
 }
 
 void EngineFacade::hydrateStateFromStore() {
-    (void)store_.migrateLegacyTargetContacts();
+    (void)store_.migrateLegacyTargetContacts(
+        policy_engine_.webformReplacements(), forensics::EligibilityFlags::kFlagAutoSendAllowed);
 
     const auto campaigns = store_.listCampaigns();
     {

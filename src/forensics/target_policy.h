@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace spamsheriff::forensics {
@@ -38,6 +39,7 @@ inline constexpr uint64_t kFlagStrictPrivacyMungeRequired = 1ULL << 18;
 inline constexpr uint64_t kFlagAutoSendAllowed = 1ULL << 19;
 inline constexpr uint64_t kFlagDigestMode = 1ULL << 20;
 inline constexpr uint64_t kFlagVerifiedOperatorExempt = 1ULL << 21;
+inline constexpr uint64_t kFlagProviderReview = 1ULL << 22;
 } // namespace EligibilityFlags
 
 enum class AttributionSource {
@@ -82,6 +84,7 @@ struct CandidateTargetInput {
     std::string webform_url;
     MxValidationInfo contact_mx;
     bool is_compromised_host = false;
+    bool provider_network_verified = false;
     bool is_cdn_cloaked = false;
     CooldownSnapshot cooldown;
     std::string expected_frozen_evidence_sha256;
@@ -94,6 +97,7 @@ struct PolicyEvaluationInput {
     core::IngestOriginTrust ingest_origin_trust = core::IngestOriginTrust::UserConfirmed;
     int64_t evaluation_time_utc = 0;
     bool manual_stale_override = false;
+    // Explicit reviewer assessment. Parser warnings are not an assessment of all linked domains.
     bool is_phishing_or_malware = false;
     std::vector<core::MailhostRecord> mailhosts;
     std::vector<core::UserIdentityRecord> user_identities;
@@ -137,6 +141,11 @@ struct VerifiedOperatorEntry {
     std::string webform_url;
     bool prefers_arf = true;
     bool webform_only = false;
+    std::vector<std::string> legacy_contacts;
+    std::string report_guidance;
+    bool deduplicate_urls = false;
+    bool review_required = false;
+    std::string source_url;
 };
 
 // 10-Point Hard Eligibility Gate & 3-Class Evidence Provenance Policy Engine.
@@ -156,6 +165,8 @@ public:
         std::string* error = nullptr);
     void loadBenignDomainsString(std::string_view content);
 
+    [[nodiscard]] const auto& operators() const noexcept { return verified_operators_; }
+    [[nodiscard]] const auto& manualChannels() const noexcept { return manual_channels_; }
     [[nodiscard]] std::size_t verifiedOperatorCount() const noexcept { return verified_operators_.size(); }
     [[nodiscard]] std::size_t benignDomainCount() const noexcept { return benign_domains_.size(); }
 
@@ -170,6 +181,10 @@ public:
     [[nodiscard]] bool isBenignDomain(std::string_view domain) const;
     [[nodiscard]] bool isPrivacyProxyContact(std::string_view contact_or_domain) const;
     [[nodiscard]] bool isDisallowedAbuseLocal(std::string_view email) const;
+    [[nodiscard]] std::string canonicalAbuseEmail(std::string_view email) const;
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> webformReplacements() const;
+    // Resource suffixes can identify a platform, but do not authenticate a customer mailbox.
+    [[nodiscard]] const VerifiedOperatorEntry* findVerifiedContact(std::string_view contact) const;
     [[nodiscard]] const VerifiedOperatorEntry* findVerifiedOperator(
         std::string_view contact_email,
         std::string_view domain,
@@ -201,6 +216,8 @@ public:
 
 private:
     std::vector<VerifiedOperatorEntry> verified_operators_;
+    // Reference information only. Excluded from contact resolution and the auto-send policy.
+    std::vector<VerifiedOperatorEntry> manual_channels_;
     std::unordered_set<uint32_t> cdn_asns_;
     std::vector<std::string> registrar_parking_cidrs_;
     std::unordered_set<std::string> freemail_domains_;

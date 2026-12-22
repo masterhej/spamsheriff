@@ -1,5 +1,6 @@
 #include "test_platform.h"
 #include "core/psl.h"
+#include "core/mail_statistics.h"
 #include "core/sanitize.h"
 #include "core/types.h"
 #include "parser/cluster.h"
@@ -980,7 +981,7 @@ void testEspAndSaasRules(
     using namespace spamsheriff::parser;
 
     CHECK(eng.espProviderCount() >= 12U);
-    CHECK(eng.compromisedMarkerCount() >= 7U);
+    CHECK(eng.compromisedMarkerCount() >= 4U);
     CHECK(eng.saasPatternCount() >= 23U);
 
     MimeParser mp;
@@ -988,6 +989,31 @@ void testEspAndSaasRules(
     opts.psl = &psl;
     opts.url_extractor = &ext;
     opts.esp_engine = &eng;
+
+    {
+        const auto normal = mp.parse(
+            "Received: from test by mail.example with ESMTPSA id abc\r\n"
+            "X-AntiAbuse: sender tracing\r\nX-Authenticated-Sender: sender@sample.example\r\n"
+            "Return-Path: <bounce@b.email-od.com>\r\nFrom: sender@sample.example\r\n\r\n"
+            "https://myshop.myshopify.com/offer https://project.webflow.io/Form "
+            "https://www.wordpress.com/help https://docs.webflow.io/manual "
+            "https://webflow.io/ https://webflow.io.unrelated.example/ "
+            "https://first.wixsite.com/second/offers\r\n", opts);
+        CHECK(normal.esp_matches.size() == 1);
+        CHECK(!normal.esp_matches.empty() && normal.esp_matches[0].provider_id == "socketlabs");
+        CHECK(normal.saas_matches.size() == 3);
+        CHECK(std::ranges::any_of(normal.saas_matches, [](const auto& m) {
+            return m.provider_id == "webflow" && m.abuse_email == "abuse@webflow.com";
+        }));
+        CHECK(std::ranges::any_of(normal.saas_matches, [](const auto& m) {
+            return m.provider_id == "shopify" && m.abuse_email.empty() && m.webform_url.starts_with("https://www.shopify.com/");
+        }));
+        CHECK(std::ranges::any_of(normal.saas_matches, [](const auto& m) {
+            return m.provider_id == "wix" && m.url.ends_with("/second/offers");
+        }));
+        const auto poet = mp.parse("Return-Path: <returns@sendingservice.net>\r\nSubject: Hi\r\n\r\nMail", opts);
+        CHECK(poet.esp_matches.size() == 1 && poet.esp_matches[0].provider_id == "mailpoet");
+    }
 
     // 1. Fixture esp_compromised.eml (SendGrid + PHP + Exim + ESMTPSA + S3 + Google Forms + Bitly)
     {
@@ -1014,7 +1040,7 @@ void testEspAndSaasRules(
         CHECK(saw_sg);
         CHECK(saw_php);
         CHECK(saw_exim);
-        CHECK(saw_esmtpsa);
+        CHECK(!saw_esmtpsa); // RFC 3848 describes authenticated, encrypted transport.
 
         auto hasSaas = [&](std::string_view pid, std::string_view expected_res) {
             for (const auto& s : parsed.saas_matches) {
@@ -1554,6 +1580,88 @@ void testCampaignClusterer() {
     }
 }
 
+void testStatistics() {
+    using namespace spamsheriff;
+    auto parse = [](std::string headers) { return parser::MimeParser{}.parse(headers + "\r\n\r\n"); };
+    auto addresses = parser::statisticsMailboxes(parse(
+        "Delivered-To: Inbox@Example.test\r\nDelivered-To: forwarder@example.test\r\n"
+        "Envelope-To: alias+shop@example.test\r\nTo: Somebody <decoy@example.test>\r\n"
+        "From: \"Offers, Daily\" <MAIL@EXAMPLE.TEST>"));
+    CHECK(addresses.recipient == "alias+shop@example.test");
+    CHECK(addresses.delivered_to == "inbox@example.test");
+    CHECK(!addresses.inferred_recipient);
+    CHECK(addresses.sender == "mail@example.test");
+
+    const auto many = parse("To: A <a@example.test>, B <b@example.test>\r\n"
+                            "From: a@example.test\r\nFrom: b@example.test");
+    CHECK(parser::statisticsMailboxes(many).recipient.empty());
+    CHECK(parser::statisticsMailboxes(many).sender.empty());
+    CHECK(parser::statisticsMailboxes(many, {"B@example.test"}).recipient == "b@example.test");
+    CHECK(parser::statisticsMailboxes(many, {"a@example.test", "b@example.test"}).recipient.empty());
+    CHECK(parser::statisticsMailboxes(parse("To: undisclosed-recipients:;")).recipient.empty());
+    CHECK(parser::statisticsMailboxes(parse("To: a@example.test")).inferred_recipient);
+    CHECK(parser::statisticsMailboxes(parse("To: wrong@example.test\r\nDelivered-To: right@example.test"))
+            .recipient == "right@example.test");
+    CHECK(parser::statisticsMailboxes(parse("X-Original-To: original@example.test\r\nEnvelope-To: alias@example.test"))
+            .recipient == "original@example.test");
+
+    using namespace stats;
+    constexpr int64_t day = 86400;
+    constexpr int64_t today = 20000 * day;
+    Snapshot snapshot;
+    snapshot.now = today + 12 * 3600;
+    Mail a;
+    a.timestamp = today + 60;
+    a.recipient = "alias@example.test";
+    a.delivered_to = "inbox@example.test";
+    a.sender = "z@sender.test";
+    a.reported = true;
+    a.sending_ip = "192.0.2.4";
+    a.linked_hosts = {"link.test", "link.test", "second.test"};
+    snapshot.messages.push_back(a);
+    a.timestamp = today - 6 * day;
+    a.sender = "a@sender.test";
+    a.reported = false;
+    snapshot.messages.push_back(a);
+    a.timestamp -= 1;
+    snapshot.messages.push_back(a);
+    snapshot.messages.emplace_back();
+    snapshot.messages.emplace_back().timestamp = today + 200 * day;
+
+    const auto week = summarize(snapshot, 7);
+    CHECK(week.total == 2 && week.reported == 1 && week.different_mailbox == 2);
+    CHECK(week.rows(Group::Recipients).size() == 1);
+    CHECK(week.rows(Group::Mailboxes).front().label == "inbox@example.test");
+    CHECK(week.rows(Group::Senders).front().label == "a@sender.test"); // stable tie
+    CHECK(week.rows(Group::Domains).front().count == 2);
+    CHECK(week.rows(Group::Sites).size() == 2 && week.rows(Group::Sites).front().count == 2);
+    CHECK(week.rows(Group::SendingIps).front().last_seen == today + 60);
+    CHECK(week.hourly[0] == 2);
+    const auto sender = summarize(snapshot, 7, {Group::Senders, "a@sender.test"});
+    CHECK(sender.total == 1 && sender.reported == 0);
+    CHECK(summarize(snapshot, 0, {Group::Mailboxes, "inbox@example.test"}).total == 3);
+    CHECK(summarize(snapshot, 0, {Group::Domains, "sender.test"}).total == 3);
+    CHECK(summarize(snapshot, 0, {Group::Domains, "test"}).total == 0);
+    CHECK(summarize(snapshot, 0, {Group::Sites, "link.test"}).total == 3);
+    CHECK(summarize(snapshot, 0, {Group::SendingIps, "192.0.2.4"}).total == 3);
+    CHECK(week.timeline.size() == 7 && week.timeline.front().count == 1 &&
+          week.timeline[3].count == 0 && week.timeline.back().count == 1);
+    const auto all = summarize(snapshot, 0);
+    CHECK(all.total == 5 && all.undated == 2 && all.no_recipient == 2);
+    CHECK(all.timeline.size() == 8);
+    CHECK(percentage(29, 40) == "72.5%");
+    CHECK(percentage(0, 0) == "0%");
+    CHECK(summarize({}, 0).timeline.empty());
+
+    snapshot.messages.assign(5051, a);
+    snapshot.messages[0].timestamp = today - 5000 * day;
+    const auto long_history = summarize(snapshot, 0);
+    CHECK(long_history.total == 5051 && long_history.timeline.size() <= 31);
+    CHECK(long_history.rows(Group::Sites).front().count == 5051);
+    CHECK(long_history.timeline.back().count == 5050);
+    CHECK(summarize(snapshot, 90).total == 5050);
+}
+
 } // namespace
 
 int main() {
@@ -1572,6 +1680,7 @@ int main() {
     spamsheriff::parser::EspRuleEngine esp_eng;
     CHECK(esp_eng.loadDefaults(&err));
 
+    testStatistics();
     testIngestSplitter();
     testMimeParserAndHardCaps(psl, url_ext, esp_eng);
     testUrlDeobfuscator(psl, url_ext);

@@ -126,6 +126,16 @@ public:
     [[nodiscard]] std::optional<core::MessageRecord> getMessageBySha256(std::string_view sha256);
     [[nodiscard]] std::vector<core::MessageRecord> listMessages(int64_t limit = 2000);
 
+    struct StatisticsSource {
+        int64_t id;
+        std::string blob;
+        int64_t timestamp;
+        std::string sending_ip;
+        bool ignored;
+        bool reported;
+    };
+    [[nodiscard]] std::optional<std::vector<StatisticsSource>> statisticsSources();
+
     [[nodiscard]] bool replaceReceivedHops(
         int64_t msg_id,
         const std::vector<core::ReceivedHop>& hops,
@@ -154,7 +164,9 @@ public:
         core::DecisionState new_state,
         std::optional<std::string_view> reasons_json_override = std::nullopt,
         std::string* error = nullptr);
-    [[nodiscard]] std::size_t migrateLegacyTargetContacts(std::string* error = nullptr);
+    [[nodiscard]] std::size_t migrateLegacyTargetContacts(
+        const std::vector<std::pair<std::string, std::string>>& webforms,
+        uint64_t auto_send_flag, std::string* error = nullptr);
 
     [[nodiscard]] std::optional<int64_t> insertProfile(
         const core::ProfileRecord& profile,
@@ -229,6 +241,7 @@ public:
     [[nodiscard]] std::vector<SuppressionRecord> listSuppressions();
 
     [[nodiscard]] std::vector<core::OutboxDispatchRecord> listOutboxForTarget(int64_t target_id);
+    [[nodiscard]] bool hasRecentUrlReport(std::string_view url_set_sha256, int64_t since);
     [[nodiscard]] std::vector<core::OutboxDispatchRecord> listRecentOutbox(int64_t limit = 200);
 
     [[nodiscard]] bool incrementSmtpQuota(

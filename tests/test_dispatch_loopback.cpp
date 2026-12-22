@@ -518,7 +518,7 @@ void testDualModePrivacyMunger() {
         // Zero user identity leaks across all 3 parts (including ARF Original-Rcpt-To)!
         CHECK(arf.rfc5322_message.find("alice.victim") == std::string::npos);
         CHECK(arf.rfc5322_message.find("alice.alias") == std::string::npos);
-        CHECK(arf.part2_feedback_report.find("Original-Rcpt-To: redacted@redacted.invalid\r\n") != std::string::npos);
+        CHECK(arf.part2_feedback_report.find("Original-Rcpt-To:") == std::string::npos);
     }
 
     // 2B: Strict Privacy Munge (auto-selected when no valid DKIM exists):
@@ -714,10 +714,8 @@ void testCooldownAndWebformExporter() {
         "https://uncurated.evil.example/form", curated, &err);
     CHECK(!rejected);
 
-    // Role-aware RFC 5965 ARF generation:
-    //   - HostingProvider uses target_host_ip in Subject & Source-IP, populates Reported-Domain,
-    //     moves email sender IP to X-Email-Source-IP, and avoids <...> on Part 1 Case-ID.
-    //   - Registrar & SaasBackend omit unrelated email Source-IP and scope Subject/Part 2 accurately.
+    // Keep the original subject and reserve Source-IP for the SMTP peer.
+    // Website evidence belongs in the host's brief and scoped URI fields.
     {
         dispatch::ArfRequest hreq;
         hreq.reporter_from = "reporter@test.local";
@@ -735,16 +733,40 @@ void testCooldownAndWebformExporter() {
 
         const auto harf = dispatch::ArfBuilder::build(hreq);
         CHECK(harf.ok);
-        CHECK(harf.rfc5322_message.find("Subject: Abuse Report [spam-landing.example @ 203.0.113.55]\r\n") != std::string::npos);
+        CHECK(harf.rfc5322_message.find("Subject: FW: Spam\r\n") != std::string::npos);
         CHECK(harf.part1_brief.find("Reported-Host-IP: 203.0.113.55\r\n") != std::string::npos);
         CHECK(harf.part1_brief.find("Reported-Domain: spam-landing.example\r\n") != std::string::npos);
-        CHECK(harf.part1_brief.find("Email-Injection-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(harf.part1_brief.find("198.51.100.10") == std::string::npos);
+        CHECK(harf.part1_brief.find("web resource") != std::string::npos);
         CHECK(harf.part1_brief.find("Case-ID: <") == std::string::npos);
-        CHECK(harf.part2_feedback_report.find("Source-IP: 203.0.113.55\r\n") != std::string::npos);
+        CHECK(harf.part2_feedback_report.find("Source-IP: 203.0.113.55\r\n") == std::string::npos);
         CHECK(harf.part2_feedback_report.find("Source-IP: 198.51.100.10\r\n") == std::string::npos);
-        CHECK(harf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(harf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") == std::string::npos);
         CHECK(harf.part2_feedback_report.find("Reported-Domain: spam-landing.example\r\n") != std::string::npos);
         CHECK(harf.part2_feedback_report.find("Reported-Uri: https://spam-landing.example/go\r\n") != std::string::npos);
+
+        CHECK(harf.part1_brief.find("Report chain") == std::string::npos);
+        auto contextual = hreq;
+        contextual.chain.enabled = true;
+        contextual.chain.link_hosts = 2;
+        contextual.chain.roles = {core::TargetRole::OriginNetwork, core::TargetRole::Registrar};
+        const auto chained = dispatch::ArfBuilder::build(contextual);
+        CHECK(chained.part1_brief.find("[your role: Website host] - spam-landing.example at 203.0.113.55") != std::string::npos);
+        CHECK(chained.part1_brief.find("2 distinct hosts") != std::string::npos);
+        CHECK(chained.part1_brief.find("Registration - ") != std::string::npos);
+        CHECK(chained.part1_brief.find("198.51.100.10") == std::string::npos);
+        CHECK(chained.part2_feedback_report == harf.part2_feedback_report);
+        CHECK(chained.part3_payload == harf.part3_payload);
+        auto digest = hreq;
+        digest.digest_samples.resize(2);
+        digest.digest_samples.front().source_ip = hreq.source_ip;
+        digest.digest_samples.front().queue_id = "mail-queue-id";
+        digest.esp_account_ref = "unrelated-sender-account";
+        const auto web_digest = dispatch::ArfBuilder::build(digest);
+        CHECK(web_digest.ok);
+        CHECK(web_digest.part1_brief.find(hreq.source_ip) == std::string::npos);
+        CHECK(web_digest.part1_brief.find("mail-queue-id") == std::string::npos);
+        CHECK(web_digest.part2_feedback_report.find("unrelated-sender-account") == std::string::npos);
 
         dispatch::ArfRequest rreq = hreq;
         rreq.abuse_to = "abuse@registrar.example";
@@ -755,9 +777,9 @@ void testCooldownAndWebformExporter() {
         rreq.reported_uris.clear();
         const auto rarf = dispatch::ArfBuilder::build(rreq);
         CHECK(rarf.ok);
-        CHECK(rarf.rfc5322_message.find("Subject: Abuse Report [burner-from.example]\r\n") != std::string::npos);
+        CHECK(rarf.rfc5322_message.find("Subject: FW: Spam\r\n") != std::string::npos);
         CHECK(rarf.part2_feedback_report.find("Source-IP:") == std::string::npos);
-        CHECK(rarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(rarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") == std::string::npos);
         CHECK(rarf.part2_feedback_report.find("Reported-Domain: burner-from.example\r\n") != std::string::npos);
 
         dispatch::ArfRequest sreq = hreq;
@@ -770,10 +792,93 @@ void testCooldownAndWebformExporter() {
         sreq.reported_uris = {"https://saas.example/spammer/30min"};
         const auto sarf = dispatch::ArfBuilder::build(sreq);
         CHECK(sarf.ok);
-        CHECK(sarf.rfc5322_message.find("Subject: Abuse Report [saas.example/spammer/30min]\r\n") != std::string::npos);
+        CHECK(sarf.rfc5322_message.find("Subject: FW: Spam\r\n") != std::string::npos);
         CHECK(sarf.part2_feedback_report.find("Source-IP:") == std::string::npos);
-        CHECK(sarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") != std::string::npos);
+        CHECK(sarf.part2_feedback_report.find("X-Originating-Mail-IP: 198.51.100.10\r\n") == std::string::npos);
         CHECK(sarf.part2_feedback_report.find("Reported-Uri: https://saas.example/spammer/30min\r\n") != std::string::npos);
+
+        // A missing web host must never turn the email relay into an accused web server.
+        auto missing_host = hreq;
+        missing_host.target_host_ip.clear();
+        missing_host.reported_domains.clear();
+        missing_host.reported_domain.clear();
+        const auto no_host = dispatch::ArfBuilder::build(missing_host);
+        CHECK(no_host.ok);
+        CHECK(no_host.part2_feedback_report.find("Source-IP:") == std::string::npos);
+        CHECK(no_host.rfc5322_message.find("Subject: Abuse Report [198.51.100.10]") == std::string::npos);
+
+        hreq.target_host_ips = {"203.0.113.55", "203.0.113.56"};
+        hreq.raw_original_email =
+            "From: sender@spam-landing.example\r\nTo: person@recipient.example\r\n"
+            "Delivered-To: person@recipient.example\r\nSubject: A test\r\nMessage-ID: <abc@spam-landing.example>\r\n"
+            "X-SG-ID: customer-42\r\nFeedback-ID: person@recipient.example\r\nCc: info@recipient.example\r\n\r\nUnwanted message for person@recipient.example\r\n";
+        hreq.reported_uris.push_back("https://spam-landing.example/go?email=person%40recipient.example&trk=secret");
+        hreq.reported_uris.push_back("https://spam-landing.example/info");
+        const auto form = dispatch::WebformDossierExporter::buildForm(hreq);
+        CHECK(form.description.find("URL 2 (redacted)") != std::string::npos);
+        CHECK(form.description.find("URL 3: https://spam-landing.example/info") != std::string::npos);
+        CHECK(form.description.find("198.51.100.10") == std::string::npos);
+        CHECK(form.description.find("203.0.113.56") != std::string::npos);
+        CHECK(form.description.find("secret") == std::string::npos);
+        CHECK(form.redacted_email.find("person@recipient.example") == std::string::npos);
+        CHECK(form.redacted_email.find("X-SG-ID: customer-42") != std::string::npos);
+        auto value = [&](std::string_view key) {
+            for (const auto& field : form.fields) if (field.key == key) return field.value;
+            return std::string{};
+        };
+        CHECK(value("domain_0") == "spam-landing.example");
+        CHECK(value("host_ip_0") == "203.0.113.55");
+        CHECK(value("host_ip_1") == "203.0.113.56");
+        CHECK(value("mail_ip").empty());
+        CHECK(value("url_0") == "https://spam-landing.example/go");
+        CHECK(value("url_1").find("person") == std::string::npos);
+        CHECK(value("time").ends_with("Z"));
+        CHECK(value("message_id") == "<abc@spam-landing.example>");
+        CHECK(value("headers").find("Unwanted message") == std::string::npos);
+
+        auto office = hreq;
+        office.target_role = core::TargetRole::EspOperator;
+        office.abuse_to = "abuse@microsoft.com";
+        office.chain.enabled = true;
+        office.queue_id = "Q31337";
+        office.chain.trusted_ingress = true;
+        office.raw_original_email = "X-MS-Exchange-CrossTenant-Network-Message-Id: 00000000-1234-4abc-8123-000000000000\r\n"
+            "X-AliDM-RcptTo: test-recipient-token\r\n" + office.raw_original_email;
+        const auto office_arf = dispatch::ArfBuilder::build(office);
+        CHECK(office_arf.part1_brief.find("Network Message ID: 00000000-1234") != std::string::npos);
+        CHECK(office_arf.part3_payload.find("test-recipient-token") == std::string::npos);
+        CHECK(office_arf.part1_brief.find("[your role: Email service] - SMTP peer 198.51.100.10, receiving queue Q31337") != std::string::npos);
+        auto private_copy = office;
+        private_copy.queue_id = "person@recipient.example";
+        const auto privacy_form = dispatch::WebformDossierExporter::buildForm(private_copy);
+        CHECK(privacy_form.description.find("person@recipient.example") == std::string::npos);
+        CHECK(privacy_form.description.find("203.0.113.55") == std::string::npos);
+        CHECK(dispatch::WebformDossierExporter::buildForm(office).description.find("Network Message ID") != std::string::npos);
+        office.abuse_to = "abuse@unrelated.example";
+        CHECK(dispatch::ArfBuilder::build(office).part1_brief.find("Network Message ID:") == std::string::npos);
+        office.abuse_to = "abuse@microsoft.com";
+        office.chain.trusted_ingress = false;
+        CHECK(dispatch::ArfBuilder::build(office).part1_brief.find("Network Message ID:") == std::string::npos);
+
+        auto ticket = hreq;
+        ticket.target_role = core::TargetRole::EspOperator;
+        ticket.abuse_to = "abuse@sendgrid.com";
+        const auto sg = dispatch::ArfBuilder::build(ticket);
+        CHECK(sg.ok);
+        CHECK(sg.part1_brief.find("X-SG-ID: customer-42") != std::string::npos);
+        CHECK(sg.part1_brief.find("Unwanted message") != std::string::npos);
+        CHECK(sg.part1_brief.find("person@recipient.example") == std::string::npos);
+        CHECK(sg.part3_payload.find("person@recipient.example") == std::string::npos);
+        CHECK(sg.part3_payload.find("info@recipient.example") == std::string::npos);
+        ticket.force_headers_only = true;
+        CHECK(dispatch::ArfBuilder::build(ticket).part1_brief.find("Unwanted message") == std::string::npos);
+        ticket.force_headers_only = false;
+        ticket.abuse_to = "email-abuse@amazon.com";
+        const auto ses = dispatch::ArfBuilder::build(ticket);
+        CHECK(ses.ok);
+        CHECK(ses.part1_brief.find("Message-ID: <abc@spam-landing.example>") != std::string::npos);
+        CHECK(ses.part1_brief.find("Unwanted message") == std::string::npos);
+        CHECK(ses.part1_brief.find("person@recipient.example") == std::string::npos);
     }
 }
 
