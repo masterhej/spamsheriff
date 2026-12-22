@@ -152,19 +152,19 @@ Native desktop interface built with C++20 and [Nuski](https://github.com/cyberfr
 
 ## Prebuilt Releases
 
-### Linux x86-64
+Download packages and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/masterhej/spamsheriff/releases/latest):
 
-Download the archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/masterhej/spamsheriff/releases/latest) and run these commands in the download directory:
+| Platform | Package | Notes |
+| --- | --- | --- |
+| **Windows (x64)** | [spamsheriff-0.2.0-windows-amd64-setup.exe](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-windows-amd64-setup.exe) | Per-user NSIS installer (`%LOCALAPPDATA%\Programs\SpamSheriff`) |
+| **Windows (x64 Portable)** | [spamsheriff-0.2.0-windows-amd64-portable.zip](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-windows-amd64-portable.zip) | Self-contained folder (`spamsheriff.exe`, `spamsheriff-cli.exe`, `whodis-gui-engine.exe`, `data/`, DLLs) |
+| **macOS (Apple Silicon)** | [spamsheriff-0.2.0-macos-arm64.dmg](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-macos-arm64.dmg) | Universal-ready `SpamSheriff.app` bundle (arm64, bundled Frameworks, ad-hoc signed) |
+| **Linux (x86-64 AppImage)** | [spamsheriff-0.2.0-x86_64.AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-x86_64.AppImage) (+ `.zsync`) | Portable AppImage built on Ubuntu 24.04 (`glibc 2.39`), X11 & Wayland |
+| **Arch / Artix Linux (x86-64)** | [spamsheriff-0.2.0-1-x86_64.pkg.tar.zst](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-1-x86_64.pkg.tar.zst) | Install with `sudo pacman -U spamsheriff-0.2.0-1-x86_64.pkg.tar.zst` |
+| **Linux (x86-64 Tarball)** | [spamsheriff-0.2.0-linux-x86_64.tar.gz](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/spamsheriff-0.2.0-linux-x86_64.tar.gz) | Portable archive (`spamsheriff`, `spamsheriff-cli`, `whodis-gui-engine`, `data/`) |
+| **Checksums** | [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.2.0/SHA256SUMS.txt) | Verify downloads before running (`sha256sum --check --ignore-missing SHA256SUMS.txt`) |
 
-```bash
-sha256sum --check SHA256SUMS.txt
-tar -xzf spamsheriff-0.1.1-linux-x86_64.tar.gz
-cd spamsheriff-0.1.1-linux-x86_64
-./bin/spamsheriff-cli --version
-./bin/spamsheriff
-```
-
-Keep `bin/` and `share/` together. The relocatable bundle includes the `whodis-gui-engine` helper and lookup tables. It links against system libraries, including OpenSSL 4 — if your distribution ships different library versions, build from source below.
+> **Unsigned desktop builds:** Desktop binaries are intentionally unsigned (macOS `.app` uses ad-hoc signing). On macOS, open via Right-Click → **Open** (or remove quarantine with `xattr -dr com.apple.quarantine /Applications/SpamSheriff.app`); on Windows, click **More info → Run anyway** if SmartScreen prompts.
 
 ---
 
@@ -197,45 +197,47 @@ You can pass a single `.eml`, an `.mbox`, or a directory to `--analyze`. A dry r
 
 ## Build and Test
 
-SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski](https://github.com/cyberfracture/nuski) UI framework, targeting Windows, Linux, and macOS. The commands below show a Linux build and test flow; Windows and macOS can build from source with the same CMake presets and libraries.
+SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski](https://github.com/cyberfracture/nuski) UI framework, with native presets and packaging scripts for **Windows, Linux, and macOS**.
 
 ### Prerequisites
 
-- C++20 compiler (**GCC 13+** or **Clang 17+**)
-- **CMake 3.24+**, **Ninja**, and `pkg-config`
-- Development packages: `sqlite3`, `libcares`, `libcurl`, `openssl`, `libidn2`, and `zlib`
-- **Python 3** (used by the test suite's mock Whodis engine)
-- **[Nuski](https://github.com/cyberfracture/nuski)** checkout (`NUSKI_DIR`)
-- Optional: **[Whodis](https://github.com/masterhej/whodis)** checkout (`WHODIS_DIR`, containing `v2/go.mod`) and matching Go toolchain to build `whodis-gui-engine` alongside SpamSheriff
+- **C++20 compiler:** GCC 13+ / Clang 17+ (Linux), Apple Clang / Xcode 15+ (macOS 14+), or MSVC 2022 17.10+ (Windows)
+- **CMake 3.24+** and **Ninja**
+- **Libraries:** `sqlite3`, `c-ares` (>= 1.34, or automatic `SPAMSHERIFF_FETCH_CARES=ON` static fallback), `libcurl`, `openssl` 3+, `libidn2`, `zlib`, and `iconv` (auto-managed via `vcpkg.json` on Windows, Homebrew on macOS, or system packages on Linux)
+- **Python 3.9+** (test mocks and NSIS manifest generation)
+- **[Nuski](https://github.com/cyberfracture/nuski)** (`v0.2.2` fetched automatically via CMake `FetchContent`, or point `NUSKI_DIR` to a local checkout)
+- **Optional:** **[Whodis](https://github.com/masterhej/whodis)** checkout (`WHODIS_DIR`, containing `v2/go.mod`) + Go toolchain (or `-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=...`) to bundle `whodis-gui-engine`
 
-The `v0.1.1` Linux package builds against [Nuski `64dff75`](https://github.com/cyberfracture/nuski/tree/64dff750aa1cbb823f0f6cfb69da914afec91b78) and [Whodis `d9363da`](https://github.com/masterhej/whodis/tree/d9363da3190a6fc4bec437f89bb0eb677b774377).
+The `v0.2.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
 
 ### Compile & Run Tests
 
 ```bash
-export NUSKI_DIR=/path/to/nuski
-export WHODIS_DIR=/path/to/whodis  # optional
-
+# Linux / macOS (uses FetchContent for Nuski v0.2.2 automatically if NUSKI_DIR is unset)
 cmake --preset release
 cmake --build --preset release --parallel
 ctest --preset release --output-on-failure
 ```
 
-This builds `build/release/bin/spamsheriff` (desktop + CLI) and `build/release/bin/spamsheriff-cli` (headless CLI without GUI dependencies). Both share the same command-line options. `debug` and `sanitize` CMake presets are also provided.
+On Windows (x64 MSVC developer shell with `VCPKG_ROOT` set):
 
-### Stage a Relocatable Installation
-
-```bash
-cmake --preset release -B build/package -DSPAMSHERIFF_DEV_PATHS=OFF -DBUILD_TESTING=OFF
-cmake --build build/package --parallel
-cmake --install build/package --prefix "$PWD/dist/spamsheriff"
+```powershell
+.\scripts\package-windows.ps1 -Version 0.2.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
 ```
+
+This builds `spamsheriff` (desktop + CLI) and `spamsheriff-cli` (headless CLI without GUI dependencies). Packaging scripts are provided under `scripts/`: `package-linux.sh` (AppImage + `.zsync` + portable `.tar.gz`), `package-arch.sh` (`.pkg.tar.zst`), `package-macos.sh` (`.app` + `.dmg`), and `package-windows.ps1` (`_setup.exe` + `_portable.zip`).
 
 ---
 
 ## Configuration and Upgrades
 
-SpamSheriff stores its SQLite databases, compressed message blobs, and encrypted credential key in `$XDG_DATA_HOME/spamsheriff` (defaulting to `~/.local/share/spamsheriff`). Passing `--data-dir` overrides the environment variable.
+Default per-user state directories (storing SQLite databases, compressed message blobs, and encrypted vault keys):
+
+- **Linux:** `$XDG_DATA_HOME/spamsheriff` (defaults to `~/.local/share/spamsheriff`)
+- **macOS:** `~/Library/Application Support/SpamSheriff`
+- **Windows:** `%LOCALAPPDATA%\SpamSheriff`
+
+Passing `--data-dir` overrides both `SPAMSHERIFF_STATE_DIR` and the platform default.
 
 | Environment Variable | Purpose |
 | --- | --- |
