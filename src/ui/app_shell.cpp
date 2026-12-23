@@ -3,6 +3,7 @@
 #include "core/paths.h"
 #include "core/platform_file.h"
 #include "core/sanitize.h"
+#include "parser/ingest_splitter.h"
 
 #include <nuski/a11y/platform_a11y.h>
 #include <nuski/gfx/draw_list.h>
@@ -143,7 +144,7 @@ AppShell::~AppShell() {
 void AppShell::registerActions() {
     actions_.registerAction({
         "file.open",
-        "Open Email Files...",
+        "Open Email Files",
         "Ctrl+O",
         {},
         nuski::window::Key::O,
@@ -156,7 +157,7 @@ void AppShell::registerActions() {
 
     actions_.registerAction({
         "file.paste_clipboard",
-        "Analyze Email from Clipboard",
+        "Paste Clipboard",
         {},
         {},
         nuski::window::Key::Unknown,
@@ -169,7 +170,7 @@ void AppShell::registerActions() {
 
     actions_.registerAction({
         "file.paste",
-        "Paste Raw Email Source...",
+        "Edit Source",
         "Ctrl+Shift+V",
         {},
         nuski::window::Key::V,
@@ -182,7 +183,7 @@ void AppShell::registerActions() {
 
     actions_.registerAction({
         "file.settings",
-        "Settings...",
+        "Settings",
         {},
         {},
         nuski::window::Key::Unknown,
@@ -278,6 +279,11 @@ void AppShell::registerActions() {
             },
         });
     };
+    actions_.registerAction({
+        "triage.archive", "Archive or Restore Messages", {}, {},
+        nuski::window::Key::Unknown, nuski::window::ModNone, true, false, false,
+        [this] { openArchiveDialog(); },
+    });
     registerQueueAction("triage.ignore", "Ignore / Mark OK", "I (Queue)", &AppShell::toggleIgnoreMessage);
     registerQueueAction("triage.whitelist", "Whitelist Sender", "W (Queue)", &AppShell::whitelistMessage);
     registerQueueAction("triage.delete", "Delete Message", "Del (Queue)", &AppShell::deleteMessage);
@@ -323,7 +329,7 @@ void AppShell::registerActions() {
 
     actions_.registerAction({
         "view.command_palette",
-        "Command Palette...",
+        "Command Palette",
         "Ctrl+K",
         {},
         nuski::window::Key::K,
@@ -355,12 +361,12 @@ void AppShell::registerActions() {
         });
     }
     actions_.registerAction({
-        "tools.statistics", "Spam Statistics...", {}, {},
+        "tools.statistics", "Spam Statistics", {}, {},
         nuski::window::Key::Unknown, nuski::window::ModNone,
         true, false, false, [this] { openStatistics(); },
     });
     actions_.registerAction({
-        "tools.guide", "Reporting Guide...", {}, {},
+        "tools.guide", "Reporting Guide", {}, {},
         nuski::window::Key::Unknown, nuski::window::ModNone,
         true, false, false, [this] { openReportingGuide(); },
     });
@@ -385,7 +391,7 @@ void AppShell::registerActions() {
 
     actions_.registerAction({
         "tools.settings",
-        "Configure Profiles & Mailhosts...",
+        "Configure Profiles & Mailhosts",
         {},
         {},
         nuski::window::Key::Unknown,
@@ -395,6 +401,15 @@ void AppShell::registerActions() {
         false,
         [this]() { (void)openSettingsDialog(); },
     });
+}
+
+void AppShell::arrange(nuski::gfx::RectF area) {
+    // Leave room for both dispatch actions on compact windows. Edit Source
+    // remains available through File and Ctrl+Shift+V at every width.
+    const bool crowded = progress_btn_->visible && resume_failed_btn_->visible;
+    edit_source_btn_->visible = !crowded || area.width >= 1150;
+    smtp_label_->visible = area.width >= 1150 || (!progress_btn_->visible && !resume_failed_btn_->visible);
+    OverlayStack::arrange(area);
 }
 
 void AppShell::buildChrome() {
@@ -409,7 +424,7 @@ void AppShell::buildChrome() {
                     {"file.paste_clipboard", "file.paste", "file.open", "file.settings", "", "file.quit"});
     menubar.addMenu("triage", "Triage",
                     {"triage.approve", "triage.hold", "triage.suppress", "triage.ignore", "triage.whitelist",
-                     "triage.delete", "triage.undo_suppress", "", "dispatch.send_batch", "dispatch.resume_failed"});
+                     "triage.archive", "triage.delete", "triage.undo_suppress", "", "dispatch.send_batch", "dispatch.resume_failed"});
     std::vector<std::string> view_actions{"view.command_palette", "view.refresh", "", "view.toggle_theme", ""};
     for (const auto& choice : kThemes) view_actions.emplace_back(choice.action);
     menubar.addMenu("view", "View", std::move(view_actions));
@@ -426,19 +441,20 @@ void AppShell::buildChrome() {
     tool_bar_ = &toolbar;
 
     auto& clip_btn = toolbar.emplace<nuski::ui::Button>(
-        "Analyze Clipboard", nuski::ui::ButtonVariant::Tonal);
+        "Paste Clipboard", nuski::ui::ButtonVariant::Tonal);
     clip_btn.semanticId = "toolbar/paste_clipboard";
-    clip_btn.tooltip = "Analyze the raw email on your clipboard immediately";
+    clip_btn.tooltip = "Paste and analyze original email source from the clipboard";
     clip_btn.minSize = {124.f, 30.f};
     clip_btn.flexShrink = 0.f;
 
-    auto& paste_btn = toolbar.emplace<nuski::ui::Button>("Paste...", nuski::ui::ButtonVariant::Tonal);
+    auto& paste_btn = toolbar.emplace<nuski::ui::Button>("Edit Source", nuski::ui::ButtonVariant::Tonal);
+    edit_source_btn_ = &paste_btn;
     paste_btn.semanticId = "toolbar/paste";
     paste_btn.tooltip = "Paste and review raw email before analysis";
     paste_btn.minSize = {60.f, 30.f};
     paste_btn.flexShrink = 0.f;
 
-    auto& open_btn = toolbar.emplace<nuski::ui::Button>("Open...", nuski::ui::ButtonVariant::Tonal);
+    auto& open_btn = toolbar.emplace<nuski::ui::Button>("Open", nuski::ui::ButtonVariant::Tonal);
     open_btn.semanticId = "toolbar/open";
     open_btn.tooltip = "Open .eml or .mbox files";
     open_btn.minSize = {58.f, 30.f};
@@ -464,6 +480,7 @@ void AppShell::buildChrome() {
     auto_send_toggle_ = &auto_send;
 
     auto& smtp_lbl = toolbar.emplace<nuski::ui::Label>("SMTP:", 13.f, true);
+    smtp_label_ = &smtp_lbl;
     smtp_lbl.semanticId = "toolbar/smtp_label";
     smtp_lbl.flexShrink = 0.f;
 
@@ -479,9 +496,11 @@ void AppShell::buildChrome() {
     spacer.flexGrow = 1.f;
     spacer.minSize = {8.f, 1.f};
 
+    buildProgressButton(toolbar);
+
     auto& send_btn = toolbar.emplace<nuski::ui::Button>("Report All", nuski::ui::ButtonVariant::Primary);
     send_btn.semanticId = "toolbar/send_batch";
-    send_btn.tooltip = "Send approved reports across all messages, including those outside the current view";
+    send_btn.tooltip = "Send all approved reports in the active queue, including those outside the current view";
     send_btn.minSize = {100.f, 30.f};
     send_btn.flexShrink = 0.f;
     send_batch_btn_ = &send_btn;
@@ -560,6 +579,7 @@ void AppShell::buildChrome() {
     keep(dismiss_btn.clicked.connect(nuski::WeakRef<AppShell>(*this),
                                      [](AppShell& self) { self.dismissUndoBanner(); }));
 
+    buildDeliveryView(main_col);
     buildWelcome(main_col);
 
     // 4. Main 3-Pane Nested Splitter
@@ -572,6 +592,7 @@ void AppShell::buildChrome() {
 
     auto& triage = split.emplace<TriageView>();
     triage_ = &triage;
+    keep(triage.archiveRequested.connect(nuski::WeakRef<AppShell>(*this), &AppShell::openArchiveDialog));
 
     auto& inspector = split.emplace<InspectorTabs>();
     inspector_ = &inspector;
@@ -598,7 +619,10 @@ void AppShell::buildChrome() {
         }));
     inspector.setPortalProvider([this](const core::TargetRecord& target) {
         return engine_.reportPortal(target);
-    });
+    }, [this](const core::TargetRecord& target) { return engine_.needsReportForm(target); });
+    keep(inspector.targetSelected.connect(nuski::WeakRef<AppShell>(*this), [](AppShell& self, int64_t id) {
+        if (!self.progress_expanded_) self.selectReportForm(id);
+    }));
     keep(inspector.formRequested.connect(nuski::WeakRef<AppShell>(*this), &AppShell::openAbuseForm));
     inspector.setMungeModeProvider([this](int64_t target_id) {
         return engine_.targetMungeMode(target_id);
@@ -651,6 +675,7 @@ void AppShell::buildChrome() {
     keep(triage.filterChanged.connect(nuski::WeakRef<AppShell>(*this),
                                       [](AppShell& self, std::string) {
                                           self.updateStatusBar();
+                                          self.focusSuggestedForm();
                                       }));
 
     keep(inspector.approveTargetRequested.connect(nuski::WeakRef<AppShell>(*this),
@@ -720,13 +745,11 @@ void AppShell::wireEngineObservers() {
     obs.on_intake_idle = [this, alive] {
         if (alive->load(std::memory_order_acquire)) scheduleCoalescedFlush();
     };
+    obs.on_report_progress = [this, alive](cli::ReportProgress progress) {
+        if (alive->load(std::memory_order_acquire)) enqueueDelivery(std::move(progress));
+    };
     obs.on_batch_complete = [this, alive](const cli::BatchDispatchSummary& summary) {
-        if (!alive->load(std::memory_order_acquire)) return;
-        nuski::WeakRef<AppShell> self(*this);
-        poster_.post([self, alive, summary]() mutable {
-            if (!alive->load(std::memory_order_acquire)) return;
-            self.invoke([&summary](AppShell& shell) { shell.handleBatchComplete(summary); });
-        });
+        if (alive->load(std::memory_order_acquire)) enqueueDelivery(summary);
     };
     engine_.setObservers(std::move(obs));
 }
@@ -788,8 +811,10 @@ void AppShell::flushCoalescedUpdates() {
 
     std::optional<std::vector<core::RowSummary>> rows;
     std::vector<std::string> lines;
+    std::vector<DeliveryEvent> events;
     {
         std::lock_guard<std::mutex> lock(pending_mu_);
+        events.swap(pending_delivery_);
         rows = std::move(pending_rows_);
         pending_rows_.reset();
         lines = std::move(pending_transcript_lines_);
@@ -801,6 +826,7 @@ void AppShell::flushCoalescedUpdates() {
     if (rows.has_value()) {
         applyRowSnapshot(std::move(*rows));
     }
+    if (!events.empty()) applyDeliveryEvents(std::move(events));
     updateImport();
     if (inspector_) {
         for (const auto& line : lines) {
@@ -814,7 +840,7 @@ void AppShell::flushCoalescedUpdates() {
     bool has_more = false;
     {
         std::lock_guard<std::mutex> lock(pending_mu_);
-        has_more = pending_rows_.has_value() || !pending_transcript_lines_.empty();
+        has_more = pending_rows_.has_value() || !pending_transcript_lines_.empty() || !pending_delivery_.empty();
     }
     if (has_more) {
         scheduleCoalescedFlush();
@@ -851,8 +877,10 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
         ? summary->get()
         : std::pair<std::vector<core::CampaignSummary>, std::size_t>{};
     if (triage_) {
-        welcome_->visible = rows.empty();
-        main_splitter_->visible = !rows.empty();
+        if (!progress_expanded_) {
+            welcome_->visible = rows.empty();
+            main_splitter_->visible = !rows.empty();
+        }
         triage_->updateData(std::move(rows), std::move(campaigns));
         if (select_newest_on_next_snapshot_ && has_newer_msg && max_id > 0) {
             select_newest_on_next_snapshot_ = false;
@@ -872,9 +900,11 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
         const bool summary_changed =
             !last_inspected_summary_.has_value() ||
             last_inspected_summary_->msg_id != sel->msg_id ||
+            last_inspected_summary_->archived != sel->archived ||
             last_inspected_summary_->state != sel->state ||
             last_inspected_summary_->target_count != sel->target_count ||
             last_inspected_summary_->portal_count != sel->portal_count ||
+            last_inspected_summary_->forms != sel->forms ||
             last_inspected_summary_->approved_count != sel->approved_count ||
             last_inspected_summary_->held_count != sel->held_count ||
             last_inspected_summary_->sent_count != sel->sent_count ||
@@ -897,6 +927,7 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
             inspector_->setMessageDetail(std::nullopt);
         }
     }
+    if (!progress_running_) updateDeliveryForms(triage_->allSummaries());
     resumable_targets_total_ = resumable;
     updateResumeButton(*resume_failed_btn_, resumable, engine_, selectedSmtpProfileId());
     updateStatusBar();
@@ -922,6 +953,7 @@ void AppShell::onMessageSelected(int64_t msg_id) {
         inspector_->setMessageDetail(std::move(detail));
     }
     updateWorkflow();
+    focusSuggestedForm();
 }
 
 void AppShell::onSelectionCleared() {
@@ -935,6 +967,7 @@ void AppShell::onSelectionCleared() {
 }
 
 void AppShell::handleApproveMessage(int64_t msg_id) {
+    if (last_inspected_summary_ && last_inspected_summary_->archived) return;
     // Approving skipped targets directly would bypass Restore and invalidate Undo.
     const auto selected = triage_->queueTable().selectedSummary();
     if (selected && selected->msg_id == msg_id && selected->state == core::MessageState::Ignored) return;
@@ -955,6 +988,7 @@ void AppShell::handleApproveMessage(int64_t msg_id) {
 }
 
 void AppShell::handleHoldMessage(int64_t msg_id) {
+    if (last_inspected_summary_ && last_inspected_summary_->archived) return;
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
         if (t.contact_kind == core::ContactKind::WebformDossier) {
@@ -985,6 +1019,7 @@ void AppShell::handleToggleApproveHoldMessage(int64_t msg_id) {
 }
 
 void AppShell::handleSuppressMessage(int64_t msg_id) {
+    if (last_inspected_summary_ && last_inspected_summary_->archived) return;
     std::string contact;
     const auto targets = engine_.listTargetsForMessage(msg_id);
     for (const auto& t : targets) {
@@ -1006,7 +1041,7 @@ void AppShell::handleSuppressMessage(int64_t msg_id) {
 }
 
 void AppShell::handleSuppressContact(std::string contact) {
-    if (contact.empty()) {
+    if (contact.empty() || (last_inspected_summary_ && last_inspected_summary_->archived)) {
         return;
     }
     // Snapshot any pre-existing suppression so Undo never destroys an earlier entry.
@@ -1028,6 +1063,7 @@ void AppShell::handleSuppressContact(std::string contact) {
 }
 
 void AppShell::toggleIgnoreMessage(int64_t msg_id) {
+    if (last_inspected_summary_ && last_inspected_summary_->archived) return;
     const auto selected = triage_->queueTable().selectedSummary();
     if (!selected || selected->msg_id != msg_id) return;
     if (selected->state == core::MessageState::Ignored) {
@@ -1054,11 +1090,12 @@ void AppShell::unignoreMessage(int64_t msg_id) {
         showToast("Cannot restore message", error, nuski::ui::ToastSeverity::Error);
         return;
     }
-    forgetIgnoredMessage(msg_id);
+    removeMessageFromUndo(msg_id);
     refreshNow();
 }
 
 void AppShell::whitelistMessage(int64_t msg_id) {
+    if (last_inspected_summary_ && last_inspected_summary_->archived) return;
     const auto existing = engine_.listWhitelist();
     auto result = engine_.whitelistMessage(msg_id);
     if (!result.ok) {
@@ -1083,15 +1120,20 @@ void AppShell::deleteMessage(int64_t msg_id) {
         showToast("Cannot delete message", error, nuski::ui::ToastSeverity::Error);
         return;
     }
-    forgetIgnoredMessage(msg_id);
+    removeMessageFromUndo(msg_id);
     refreshNow();
     showToast("Message deleted", "Removed message #" + std::to_string(msg_id));
 }
 
-void AppShell::forgetIgnoredMessage(int64_t msg_id) {
+void AppShell::removeMessageFromUndo(int64_t msg_id) {
     if (auto* undo = std::get_if<UndoMessages>(&last_action_)) {
         std::erase(undo->ids, msg_id);
         if (undo->ids.empty() && undo->whitelist_entry.empty()) dismissUndoBanner();
+    } else if (auto* archive = std::get_if<UndoArchive>(&last_action_)) {
+        if (!std::erase(archive->ids, msg_id)) return;
+        if (archive->ids.empty()) dismissUndoBanner();
+        else showUndoBanner("Undo still applies to " + std::to_string(archive->ids.size()) +
+                            (archive->ids.size() == 1 ? " remaining message." : " remaining messages."));
     }
 }
 
@@ -1107,6 +1149,8 @@ bool AppShell::undoLastAction() {
         ok = prior ? engine_.store().addSuppression(prior->contact_or_domain, prior->kind, prior->reason,
                                                     prior->created_at, &error)
                    : engine_.removeSuppression(suppression->contact, &error);
+    } else if (const auto* undoArchive = std::get_if<UndoArchive>(&last_action_)) {
+        ok = engine_.setMessagesArchived(undoArchive->ids, !undoArchive->archived, &error);
     } else if (auto* undo = std::get_if<UndoMessages>(&last_action_)) {
         if (!undo->whitelist_entry.empty()) {
             const auto& prior = undo->previous;
@@ -1150,12 +1194,21 @@ void AppShell::dismissUndoBanner() {
 
 void AppShell::pasteFromClipboard() {
     std::string clip = ctx_.paste();
-    const bool looks_like_email =
-        !clip.empty() &&
-        clip.find(':') != std::string::npos &&
-        (clip.find('\n') != std::string::npos || clip.find('\r') != std::string::npos);
-    if (!looks_like_email) {
+    if (clip.starts_with("\xef\xbb\xbf")) clip.erase(0, 3);
+    if (clip.find_first_not_of(" \r\n\t") == std::string::npos) {
         openPasteDrawer()->showClipboardHint();
+        return;
+    }
+    if (clip.find('\0') != std::string::npos || !core::isValidUtf8(clip)) {
+        showToast("Clipboard is not plain text", "Open the original .eml file instead.", nuski::ui::ToastSeverity::Warning);
+        return;
+    }
+    if (!parser::looksLikeEmailSource(clip)) {
+        if (clip.size() > parser::kMaxRawMessageBytes) {
+            showToast("Clipboard too large", "Open an .eml or .mbox file instead.", nuski::ui::ToastSeverity::Warning);
+            return;
+        }
+        openPasteDrawer()->editor().setText(std::move(clip));
         return;
     }
     beginImport();
@@ -1451,8 +1504,9 @@ void AppShell::updateStatusBar() {
     std::size_t ignored_messages = 0;
     if (triage_) {
         const auto& rows = triage_->allSummaries();
-        total = rows.size();
         for (const auto& r : rows) {
+            if (r.archived) continue;
+            ++total;
             sent_targets_total += r.sent_count;
             if (r.state == core::MessageState::Ignored) {
                 ++ignored_messages;
@@ -1465,8 +1519,8 @@ void AppShell::updateStatusBar() {
     }
 
     if (send_batch_btn_) {
-        send_batch_btn_->states.enabled = ready_targets_total > 0 && !sending_button_;
-        resume_failed_btn_->states.enabled = !sending_button_;
+        send_batch_btn_->states.enabled = ready_targets_total > 0 && !sending_button_ && !progress_running_;
+        resume_failed_btn_->states.enabled = !sending_button_ && !progress_running_;
         send_batch_btn_->accessibleName =
             ready_targets_total > 0U
                 ? ("Report All (" + std::to_string(ready_targets_total) + ")")

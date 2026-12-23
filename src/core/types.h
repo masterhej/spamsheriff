@@ -42,6 +42,12 @@ enum class MessageState {
     Ignored,
 };
 
+// Milestones, not byte counts. Only a final SMTP result can mark a report accepted.
+enum class ReportStage {
+    Preparing, Queued, Connecting, Envelope, Recipient, Transmitting, AwaitingReply,
+    Accepted, Deferred, Rejected, Unconfirmed, Skipped, Stopped,
+};
+
 enum class TrustClass {
     TrustedIngress,
     TrustedForwarder,
@@ -670,6 +676,18 @@ struct MessageRecord {
     std::string injection_ip;
     std::string auth_json = "{}";
     std::string evidence_hash;
+    bool archived = false;
+};
+
+// A provider shortcut contains no message body or report fields. Resolve the
+// evidence from the target ID only when the operator opens that specific form.
+struct ReportFormLink {
+    int64_t msg_id;
+    int64_t target_id;
+    std::string provider;
+    std::string url;
+    bool rejected;
+    bool operator==(const ReportFormLink&) const = default;
 };
 
 struct RowSummary {
@@ -691,6 +709,8 @@ struct RowSummary {
     bool has_dkim_pass = false;
     bool has_spf_pass = false;
     std::string from_address;
+    bool archived = false;
+    std::vector<ReportFormLink> forms;
 };
 
 struct MessageDetail {

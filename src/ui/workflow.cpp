@@ -2,6 +2,8 @@
 
 #include <nuski/window/window.h>
 
+#include <algorithm>
+
 namespace spamsheriff::ui {
 namespace {
 
@@ -34,12 +36,30 @@ void AppShell::buildWorkflowBar(nuski::ui::FlexBox& parent) {
     workflow_progress_ = &workflow_->emplace<ProgressBar>();
     workflow_progress_->semanticId = "workflow/progress";
     workflow_progress_->preferred = {144.f, 8.f};
+    auto formButton = [&](std::string label, std::string id, int direction) {
+        auto& button = workflow_->emplace<Button>(std::move(label), ButtonVariant::Outline);
+        button.semanticId = std::move(id);
+        button.buttonSize = ButtonSize::Compact;
+        button.flexShrink = 0;
+        button.visible = false;
+        keep(button.clicked.connect(nuski::WeakRef<AppShell>(*this), [direction](AppShell& self) {
+            self.stepForm(direction);
+        }));
+        return &button;
+    };
+    previous_form_ = formButton("Previous", "workflow/previous_form", -1);
+    next_form_ = formButton("Next", "workflow/next_form", 1);
     workflow_action_ = &workflow_->emplace<Button>("", ButtonVariant::Outline);
     workflow_action_->semanticId = "workflow/action";
     workflow_action_->buttonSize = ButtonSize::Compact;
     workflow_action_->flexShrink = 0.f;
     keep(workflow_action_->clicked.connect(nuski::WeakRef<AppShell>(*this), [](AppShell& self) {
-        switch (self.next_step_) {
+        const auto step = self.next_step_;
+        if (step != NextStep::Form && self.progress_expanded_) self.showProgress(false);
+        switch (step) {
+            case NextStep::Form:
+                if (self.suggested_form_) self.openReportForm(*self.suggested_form_);
+                break;
             case NextStep::AllMessages:
                 self.triage_->setActiveFilter(std::string(TriageView::kFilterAll));
                 break;
@@ -50,6 +70,42 @@ void AppShell::buildWorkflowBar(nuski::ui::FlexBox& parent) {
             case NextStep::None: break;
         }
     }));
+}
+
+const std::vector<core::ReportFormLink>* AppShell::workflowForms() const {
+    if (progress_expanded_) return delivery_forms_.empty() ? nullptr : &delivery_forms_;
+    const auto& row = last_inspected_summary_;
+    if (!row || row->archived || row->state == core::MessageState::Ignored ||
+        row->sending_count || row->forms.empty()) return nullptr;
+    return &row->forms;
+}
+
+void AppShell::focusSuggestedForm() {
+    if (!progress_expanded_ && next_step_ == NextStep::Form && suggested_form_ &&
+        triage_->activeFilter() == TriageView::kFilterForms) {
+        inspector_->focusFormTarget(suggested_form_->target_id);
+    }
+}
+
+void AppShell::selectReportForm(int64_t target_id) {
+    const auto* forms = workflowForms();
+    if (!forms) return;
+    auto it = std::ranges::find(*forms, target_id, &core::ReportFormLink::target_id);
+    if (it == forms->end()) return;
+    suggested_form_ = *it;
+    updateWorkflow();
+}
+
+void AppShell::stepForm(int direction) {
+    const auto* forms = workflowForms();
+    if (!forms || !suggested_form_) return;
+    auto it = std::ranges::find(*forms, *suggested_form_);
+    if (it == forms->end()) return;
+    if (direction > 0 && it + 1 != forms->end()) ++it;
+    else if (direction < 0 && it != forms->begin()) --it;
+    suggested_form_ = *it;
+    if (!progress_expanded_) inspector_->focusFormTarget(it->target_id);
+    updateWorkflow();
 }
 
 void AppShell::updateWorkflow() {
@@ -66,28 +122,54 @@ void AppShell::updateWorkflow() {
             action = "Back to Report";
         }
         next_step_ = step;
+        workflow_action_->tooltip.clear();
         workflow_action_->visible = step != NextStep::None;
         workflow_action_->accessibleName = std::move(action);
     };
 
-    const bool busy = sending_button_ || import_start_;
+    previous_form_->visible = next_form_->visible = false;
+    const bool busy = progress_running_ || sending_button_ || import_start_;
     workflow_progress_->setIndeterminate(busy);
     workflow_progress_->visible = busy;
     const auto& row = last_inspected_summary_;
-    if (sending_button_) {
+    if (sending_button_ || progress_running_) {
         workflow_progress_->accessibleName = "Sending reports";
         show("Sending", Tone::Info, dispatch_hint_);
     } else if (import_start_) {
         const auto progress = engine_.intakeProgress();
         const auto added = progress.added - import_start_->added;
         workflow_progress_->accessibleName = "Analyzing email";
-        show("Analyzing", Tone::Info, added ? std::to_string(added) + " added so far. Checking remaining messages..."
-                                           : "Checking email headers, delivery routes and abuse contacts...");
+        show("Analyzing", Tone::Info, added ? std::to_string(added) + " added so far. Checking remaining messages"
+                                           : "Checking email headers, delivery routes and abuse contacts");
     } else if (triage_->allSummaries().empty()) {
         workflow_->visible = false;
+    } else if (const auto* forms = workflowForms()) {
+        auto current = suggested_form_ ? std::ranges::find(*forms, *suggested_form_) : forms->end();
+        if (current == forms->end()) {
+            current = std::ranges::find(*forms, true, &core::ReportFormLink::rejected);
+            if (current == forms->end()) current = forms->begin();
+        }
+        suggested_form_ = *current;
+        previous_form_->visible = next_form_->visible = forms->size() > 1;
+        previous_form_->states.enabled = current != forms->begin();
+        next_form_->states.enabled = current + 1 != forms->end();
+        const auto position = forms->size() == 1 ? "Report form" :
+            "Form " + std::to_string(current - forms->begin() + 1) + " of " + std::to_string(forms->size());
+        auto hint = "Message #" + std::to_string(current->msg_id) + "  /  " + toSafeAsciiLine(current->provider, 54);
+        hint += current->rejected ? "  /  Email rejected. Report online instead." :
+                                    "  /  Open the site with redacted fields ready to copy.";
+        show(position, current->rejected ? Tone::Warning : Tone::Info, std::move(hint), NextStep::Form, "Open form");
+        workflow_action_->tooltip = current->url;
+    } else if (!row && triage_->activeFilter() == TriageView::kFilterArchived) {
+        show("Archive empty", Tone::Neutral, "Use Archive in the queue to put messages here.",
+             NextStep::AllMessages, "Show All Messages");
+    } else if (!row && triage_->activeFilter() == TriageView::kFilterAll) {
+        show("Queue clear", Tone::Success, "Open Archived to review or restore previous messages.");
     } else if (!row) {
         show("No matches", Tone::Neutral, "This view is empty. Your other messages are still in the queue.",
              NextStep::AllMessages, "Show All Messages");
+    } else if (row->archived) {
+        show("Archived", Tone::Neutral, "Excluded from sending and retries. Use Restore to return it to the queue.");
     } else if (row->state == core::MessageState::Ignored) {
         show("Ignored", Tone::Neutral, "This message is excluded from reporting. Choose Restore to review it again.");
     } else if (row->sending_count) {
@@ -102,7 +184,7 @@ void AppShell::updateWorkflow() {
         show("Ready", Tone::Info, "Send Reports applies to this message. Report All sends every approved report in the queue.",
              inspector_->currentTabKey() == "targets" ? NextStep::None : NextStep::Report, "View Report");
     } else if (row->portal_count && row->sent_count == row->target_count) {
-        show("Manual submission", Tone::Info, "Select a portal and use Form Fields to copy each value. Submit on the provider's website.",
+        show("Manual submission", Tone::Info, "Review the provider and the redacted evidence in Form Fields.",
              inspector_->currentTabKey() == "targets" ? NextStep::None : NextStep::Report, "View Report");
     } else if (row->target_count && row->sent_count == row->target_count) {
         show("Sent", Tone::Success, "All email reports for this message were accepted by the SMTP server.",
@@ -117,6 +199,7 @@ void AppShell::updateWorkflow() {
 }
 
 void AppShell::beginImport() {
+    if (progress_expanded_) showProgress(false);
     if (!import_start_) import_start_ = engine_.intakeProgress();
     select_newest_on_next_snapshot_ = true;
     updateWorkflow();
@@ -162,14 +245,14 @@ void AppShell::triggerResumeFailedBatch() { startDispatch(std::nullopt, true); }
 void AppShell::triggerResumeMessageFailed(int64_t id) { startDispatch(id, true); }
 
 void AppShell::startDispatch(std::optional<int64_t> message, bool retry) {
-    if (sending_button_) return;
+    if (sending_button_ || progress_running_) return;
     ++send_batch_invocations_;
     const auto profile = selectedSmtpProfileId();
     if (!dry_run_dispatch_) {
         std::size_t ready = 0;
         for (const auto& row : engine_.listRowSummaries()) {
             if (message && *message != row.msg_id) continue;
-            if (row.state != core::MessageState::Ignored) ready += row.approved_count;
+            if (!row.archived && row.state != core::MessageState::Ignored) ready += row.approved_count;
         }
         if (!retry && !ready) {
             showToast("No reports selected", "Check recipients in the Report tab.", Severity::Warning);
@@ -189,7 +272,7 @@ void AppShell::startDispatch(std::optional<int64_t> message, bool retry) {
         sending_button_ = message ? (retry ? &inspector_->retryFailedButton() : &inspector_->sendReportsButton())
                                   : (retry ? resume_failed_btn_ : send_batch_btn_);
         sending_button_->setLoading(true);
-        inspector_->setDispatchBusy(true);
+        startProgress();
         updateStatusBar();
     }
 
@@ -206,6 +289,7 @@ void AppShell::handleBatchComplete(const cli::BatchDispatchSummary& summary) {
     using Failure = cli::BatchDispatchSummary::Failure;
     if (sending_button_) sending_button_->setLoading(false);
     sending_button_ = nullptr;
+    if (progress_running_) finishProgress(summary);
     inspector_->setDispatchBusy(false);
     if (summary.failure == Failure::MissingProfile) refreshSmtpProfiles();
     refreshNow();

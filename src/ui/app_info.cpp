@@ -87,11 +87,11 @@ void AppShell::buildWelcome(FlexBox& parent) {
     welcome.emplace<Label>("Inspect a suspicious email", 24.f);
     welcome.emplace<Label>("Drop .eml or .mbox files here, or paste the original email with its headers.", 15.f, true);
     auto& inputs = welcome.emplace<FlexBox>(Direction::Row, 10.f, 6.f);
-    auto& paste = inputs.emplace<Button>("Paste Email Source...", ButtonVariant::Primary);
+    auto& paste = inputs.emplace<Button>("Paste Clipboard", ButtonVariant::Primary);
     paste.semanticId = "welcome/paste";
-    auto& open = inputs.emplace<Button>("Open Email Files...", ButtonVariant::Outline);
+    auto& open = inputs.emplace<Button>("Open Email Files", ButtonVariant::Outline);
     open.semanticId = "welcome/open";
-    keep(paste.clicked.connect(nuski::WeakRef<AppShell>(*this), [](AppShell& self) { self.openPasteDrawer(); }));
+    keep(paste.clicked.connect(nuski::WeakRef<AppShell>(*this), &AppShell::pasteFromClipboard));
     keep(open.clicked.connect(nuski::WeakRef<AppShell>(*this), &AppShell::openFilePicker));
     welcome.emplace<Label>("Review the delivery route, choose recipients and preview each report before sending.",
                            13.f, true);

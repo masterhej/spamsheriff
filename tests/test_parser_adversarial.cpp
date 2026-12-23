@@ -176,6 +176,12 @@ void testIngestSplitter() {
             "Subject: Second\r\n"
             "Date: Fri, 18 Dec 2026 10:05:00 +0000\r\n\r\n"
             "Body two.\r\n";
+        CHECK(looksLikeEmailSource(concat_paste));
+        CHECK(looksLikeEmailSource("\n==========\n" + concat_paste));
+        CHECK(looksLikeEmailSource("X-Received: testing\n  continued\nSUBJECT: test\n\nhello"));
+        CHECK(!looksLikeEmailSource("https://example.org\nnotes: not an email"));
+        CHECK(!looksLikeEmailSource("Some text\n\nFrom: x\nTo: y\n"));
+        CHECK(!looksLikeEmailSource("Subject: single header\n\nordinary text"));
         const auto split = splitMultiPaste(concat_paste);
         CHECK(split.size() == 2U);
         if (split.size() == 2U) {

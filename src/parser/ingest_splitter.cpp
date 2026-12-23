@@ -618,6 +618,23 @@ SplitStats streamMboxFile(
     return streamMbox(ifs, on_message, max_message_bytes);
 }
 
+bool looksLikeEmailSource(std::string_view text) {
+    bool known = false;
+    std::size_t headers = 0;
+    // Check just the leading headers, never search the message body for matches.
+    for (const auto& line : splitLineSlices(text.substr(0, 16384))) {
+        if (!headers && (line.text.empty() || isRfc4155FromLine(line.text) ||
+                         isExplicitPasteDelimiterLine(line.text))) continue;
+        if (line.text.empty()) break;
+        if (headers && (line.text.front() == ' ' || line.text.front() == '\t')) continue;
+        std::string name;
+        if (!parseHeaderName(line.text, name)) break;
+        known |= isCommonTopLevelHeader(name) || isStrongMessageStartHeader(name);
+        if (++headers >= 2 && known) return true;
+    }
+    return false;
+}
+
 std::vector<SplitMessage> splitMultiPaste(
     std::string_view raw_paste,
     std::size_t max_message_bytes) {

@@ -305,6 +305,7 @@ core::MessageRecord readMessageRow(sqlite3_stmt* stmt) {
     m.injection_ip = colText(stmt, 9);
     m.auth_json = colText(stmt, 10);
     m.evidence_hash = colText(stmt, 11);
+    m.archived = sqlite3_column_int(stmt, 12) != 0;
     return m;
 }
 
@@ -994,7 +995,8 @@ std::optional<core::MessageRecord> Store::getMessageBySha256(std::string_view sh
         auto stmt = prepareStmt(
             state_db_,
             "SELECT id, sha256, blob_sha256, ingest_source, ingest_origin_trust, state, cluster_id, "
-            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash "
+            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash, "
+            "EXISTS(SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
             "FROM messages WHERE sha256 = ?1;",
             nullptr);
         if (!stmt) {
@@ -1004,20 +1006,7 @@ std::optional<core::MessageRecord> Store::getMessageBySha256(std::string_view sh
         if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
             return std::nullopt;
         }
-        core::MessageRecord m;
-        m.id = sqlite3_column_int64(stmt.get(), 0);
-        m.sha256 = colText(stmt.get(), 1);
-        m.blob_sha256 = colText(stmt.get(), 2);
-        m.ingest_source = parseIngestSource(colText(stmt.get(), 3));
-        m.ingest_origin_trust = parseIngestOriginTrust(colText(stmt.get(), 4));
-        m.state = parseMessageState(colText(stmt.get(), 5));
-        m.cluster_id = colText(stmt.get(), 6);
-        m.arrived_at = sqlite3_column_int64(stmt.get(), 7);
-        m.subject_utf8 = colText(stmt.get(), 8);
-        m.injection_ip = colText(stmt.get(), 9);
-        m.auth_json = colText(stmt.get(), 10);
-        m.evidence_hash = colText(stmt.get(), 11);
-        return m;
+        return readMessageRow(stmt.get());
     });
 }
 
@@ -1398,6 +1387,29 @@ bool Store::updateMessageState(int64_t msg_id, core::MessageState state, std::st
         error);
 }
 
+bool Store::setMessagesArchived(const std::vector<int64_t>& ids, bool archived, std::string* error) {
+    // Guard both the targets (including digest members) and the real SMTP outbox.
+    // A stale selection or a new send rolls back the whole action, including Undo.
+    return stateTransaction([&] {
+        auto stmt = prepareStmt(state_db_, archived
+            ? "INSERT OR IGNORE INTO archived_messages(msg_id) SELECT id FROM messages WHERE id=?1 "
+              "AND NOT EXISTS (SELECT 1 FROM targets t LEFT JOIN outbox_dispatches o ON o.target_id=t.id "
+              "WHERE t.msg_id=?1 AND (t.decision_state IN ('QUEUED','SENDING') OR o.state IN ('QUEUED','SENDING')))"
+            : "DELETE FROM archived_messages WHERE msg_id=?1", error);
+        if (!stmt) return false;
+        for (const auto id : ids) {
+            sqlite3_reset(stmt.get());
+            sqlite3_bind_int64(stmt.get(), 1, id);
+            if (!finishWrite(state_db_, stmt.get(), error)) return false;
+            if (!sqlite3_changes(state_db_)) {
+                setError(error, "Selection changed or reporting started. Refresh and try again.");
+                return false;
+            }
+        }
+        return true;
+    }, error);
+}
+
 bool Store::deleteMessage(int64_t msg_id, std::string* error) {
     return stateTransaction(
         [&] {
@@ -1650,7 +1662,8 @@ std::optional<int64_t> Store::enqueueOutbox(
             " last_smtp_code, redacted_transcript, created_at, sent_at) "
             "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE NOT EXISTS ("
             "SELECT 1 FROM targets t JOIN messages m ON m.id=t.msg_id "
-            "WHERE t.id=?1 AND m.state='IGNORED' AND ?5='QUEUED');",
+            "WHERE t.id=?1 AND ?5='QUEUED' AND (m.state='IGNORED' OR EXISTS ("
+            "SELECT 1 FROM archived_messages a WHERE a.msg_id=m.id)));",
             &local_err);
         if (!stmt) {
             return std::nullopt;
@@ -1674,7 +1687,7 @@ std::optional<int64_t> Store::enqueueOutbox(
             return std::nullopt;
         }
         if (!sqlite3_changes(state_db_)) {
-            local_err = "message is ignored";
+            local_err = "message is ignored or archived";
             return std::nullopt;
         }
         return sqlite3_last_insert_rowid(state_db_);
@@ -2187,7 +2200,8 @@ std::optional<core::MessageRecord> Store::getMessageById(int64_t msg_id) {
         auto stmt = prepareStmt(
             state_db_,
             "SELECT id, sha256, blob_sha256, ingest_source, ingest_origin_trust, state, cluster_id, "
-            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash "
+            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash, "
+            "EXISTS(SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
             "FROM messages WHERE id = ?1;",
             nullptr);
         if (!stmt) return std::nullopt;
@@ -2204,7 +2218,8 @@ std::vector<core::MessageRecord> Store::listMessages(int64_t limit) {
         auto stmt = prepareStmt(
             state_db_,
             "SELECT id, sha256, blob_sha256, ingest_source, ingest_origin_trust, state, cluster_id, "
-            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash "
+            "arrived_at, subject_utf8, injection_ip, auth_json, evidence_hash, "
+            "EXISTS(SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
             "FROM messages ORDER BY id DESC LIMIT ?1;",
             nullptr);
         if (!stmt) return out;
@@ -2626,6 +2641,7 @@ std::size_t Store::migrateLegacyTargetContacts(
                 "  ELSE decision_state "
                 "END "
                 "WHERE lower(abuse_contact) = 'abuse@messaging.microsoft.com' "
+                "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id = targets.msg_id) "
                 "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
                 "  AND NOT EXISTS ("
                 "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
@@ -2643,6 +2659,7 @@ std::size_t Store::migrateLegacyTargetContacts(
             "eligibility_flags = eligibility_flags & ~?3, "
             "decision_state = CASE WHEN decision_state IN ('APPROVED', 'REJECTED', 'DEFERRED') THEN 'DRAFT' ELSE decision_state END "
             "WHERE lower(abuse_contact) = ?1 "
+            "AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id = targets.msg_id) "
             "AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
             "AND NOT EXISTS (SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
             "AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN'));", &local_err);
@@ -2667,6 +2684,7 @@ std::size_t Store::migrateLegacyTargetContacts(
         if (targets_changed > 0U) {
             if (!runUpdate(
                     "UPDATE messages SET state = 'ANALYZED' WHERE state IN ('APPROVED', 'FAILED') "
+                    "AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
                     "AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id AND t.contact_kind = 'webform_dossier') "
                     "AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id AND t.contact_kind != 'webform_dossier');",
                     false)) {
@@ -2676,6 +2694,7 @@ std::size_t Store::migrateLegacyTargetContacts(
             if (!runUpdate(
                     "UPDATE messages SET state = 'APPROVED' "
                     "WHERE state IN ('FAILED', 'HELD', 'ANALYZED') "
+                    "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
                     "  AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id "
                     "              AND t.contact_kind != 'webform_dossier' "
                     "              AND t.decision_state = 'APPROVED');",
@@ -2686,6 +2705,7 @@ std::size_t Store::migrateLegacyTargetContacts(
             if (!runUpdate(
                     "UPDATE messages SET state = 'REPORTED' "
                     "WHERE state IN ('APPROVED', 'FAILED', 'ANALYZED') "
+                    "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id=messages.id) "
                     "  AND EXISTS (SELECT 1 FROM targets t WHERE t.msg_id = messages.id "
                     "              AND t.contact_kind != 'webform_dossier' "
                     "              AND t.decision_state = 'ACCEPTED') "

@@ -112,6 +112,7 @@ struct SmtpSendRequest {
     std::optional<TlsClientConfig> tls_override;
     // Optional live redacted transcript observer.
     std::function<void(std::string_view)> on_transcript_line;
+    std::function<void(core::ReportStage)> on_stage{};
 };
 
 struct SmtpSendResult {

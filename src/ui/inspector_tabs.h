@@ -47,6 +47,7 @@ public:
     void clearLiveTranscript();
 
     void selectTab(std::string_view key);
+    void focusFormTarget(int64_t target_id);
     [[nodiscard]] std::string_view currentTabKey() const noexcept;
     [[nodiscard]] core::MungeMode selectedMungeMode() const noexcept;
     void setMungeMode(core::MungeMode mode);
@@ -68,7 +69,9 @@ public:
     using PortalProvider = std::function<std::string(const core::TargetRecord&)>;
     void setChainProvider(std::function<bool(int64_t)> enabled) { chain_provider_ = std::move(enabled); }
     nuski::Signal<int64_t, bool> chainChanged;
-    void setPortalProvider(PortalProvider provider);
+    using FormPredicate = std::function<bool(const core::TargetRecord&)>;
+    void setPortalProvider(PortalProvider provider, FormPredicate suggested);
+    [[nodiscard]] std::string portalFor(const core::TargetRecord& target) const;
     [[nodiscard]] std::string selectedPortal() const;
     [[nodiscard]] bool launchPortal(const std::string& url, std::string* error);
 
@@ -85,7 +88,8 @@ public:
 
     nuski::Signal<int64_t> approveTargetRequested;
     nuski::Signal<int64_t> holdTargetRequested;
-    nuski::Signal<> formRequested;
+    nuski::Signal<int64_t> targetSelected;
+    nuski::Signal<bool> formRequested; // true also opens the curated provider site
     nuski::Signal<int64_t> selectAllTargetsRequested;
     nuski::Signal<int64_t> selectNoTargetsRequested;
     nuski::Signal<int64_t> retryMessageFailedRequested;
@@ -110,7 +114,6 @@ private:
     void rebuildTranscriptTab();
 
     void onCopyDossier();
-    void onOpenPortal();
 
     nuski::ui::Label* header_label_ = nullptr;
     nuski::ui::FlexBox* mailhost_banner_ = nullptr;
@@ -124,7 +127,9 @@ private:
         nuski::ui::CheckBox* check = nullptr;
         nuski::ui::Button* select_btn = nullptr;
         nuski::ui::StatusPill* status_pill = nullptr;
+        nuski::ui::Button* open_form = nullptr;
     };
+    void updateFormButton(ChecklistRowWidgets& row, const core::TargetRecord& target, bool inactive);
 
     // Tab 0: Report (Checklist + 1-click Send + ARF preview)
     nuski::ui::Label* recipients_header_label_ = nullptr;
@@ -187,6 +192,7 @@ private:
     UserIdentitiesProvider user_identities_provider_;
     std::vector<std::string> curated_portal_urls_;
     PortalProvider portal_provider_;
+    FormPredicate suggest_form_;
     dispatch::WebformDossierExporter::SpawnFn portal_spawn_override_;
 };
 

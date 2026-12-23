@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
 #include <utility>
 
 namespace spamsheriff::ui {
@@ -99,12 +100,13 @@ int progressSortRank(const core::RowSummary& r) noexcept {
 }
 
 std::string formatSendProgressCell(const core::RowSummary& r) {
+    if (r.archived) return "ARCHIVED";
     if (r.state == core::MessageState::Ignored) return "IGNORED / OK";
     if (r.sending_count > 0U || r.state == core::MessageState::Sending || r.state == core::MessageState::Queued) {
         if (r.target_count > 0U) {
             return "SENDING " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
         }
-        return "SENDING...";
+        return "SENDING";
     }
     if (r.target_count > 0U && r.sent_count >= r.target_count) {
         return "SENT " + std::to_string(r.sent_count) + "/" + std::to_string(r.target_count);
@@ -140,7 +142,7 @@ std::string formatSendProgressCell(const core::RowSummary& r) {
     if (r.state == core::MessageState::Ingested ||
         r.state == core::MessageState::Parsing ||
         r.state == core::MessageState::Enriching) {
-        return "SCANNING...";
+        return "SCANNING";
     }
     return r.target_count ? "REVIEW" : "NO CONTACTS";
 }
@@ -406,6 +408,13 @@ TriageView::TriageView()
     q_hdr.flexGrow = 1.f;
     queue_header_label_ = &q_hdr;
 
+    archive_btn_ = &center_hdr_row.emplace<nuski::ui::Button>("Archive", nuski::ui::ButtonVariant::Tonal);
+    archive_btn_->buttonSize = nuski::ui::ButtonSize::Compact;
+    archive_btn_->semanticId = "triage/archive";
+    archive_btn_->flexShrink = 0;
+    keep(archive_btn_->clicked.connect(nuski::WeakRef<TriageView>(*this),
+        [](TriageView& self) { self.archiveRequested.emit(); }));
+
     auto& hint =
         center.emplace<nuski::ui::Label>("A:Approve H:Hold S:Suppress I:OK W:Whitelist Del:Delete", 11.f, true);
     hint.semanticId = "triage/shortcut_hint";
@@ -487,6 +496,8 @@ std::string TriageView::activeFilterLabel() const {
     if (active_filter_ == kFilterHold) return "Review Hold";
     if (active_filter_ == kFilterReported) return "Sent / Reported";
     if (active_filter_ == kFilterFailed) return "Failed";
+    if (active_filter_ == kFilterForms) return "Report forms";
+    if (active_filter_ == kFilterArchived) return "Archived";
     if (active_filter_ == kFilterIgnored) return "Ignored / OK";
     if (active_filter_.rfind("campaign:", 0) == 0U) {
         return "Campaign " + toSafeAsciiLine(active_filter_.substr(9U), 48U);
@@ -503,7 +514,16 @@ void TriageView::rebuildFilterTree() {
     std::size_t reported_n = 0;
     std::size_t failed_n = 0;
     std::size_t ignored_n = 0;
+    std::size_t forms_n = 0;
+    std::size_t archived_n = 0;
+    std::unordered_map<std::string, int32_t> archived_by_cluster;
     for (const auto& r : all_rows_) {
+        if (r.archived) {
+            ++archived_n;
+            ++archived_by_cluster[r.cluster_id];
+            continue;
+        }
+        if (!r.forms.empty() && r.state != core::MessageState::Ignored) ++forms_n;
         if (isReadyRow(r)) ++ready_n;
         if (isHoldRow(r)) ++hold_n;
         if (isReportedRow(r)) ++reported_n;
@@ -512,17 +532,18 @@ void TriageView::rebuildFilterTree() {
     }
 
     std::vector<nuski::ui::TreeView::Node> roots;
-    roots.push_back({std::string(kFilterAll), "All Messages", std::to_string(all_rows_.size()), {}, false});
-    roots.push_back({std::string(kFilterReady), "Ready / Approved", std::to_string(ready_n), {}, false});
+    roots.push_back({std::string(kFilterAll), "All Messages", std::to_string(all_rows_.size() - archived_n), {}, false});
+    roots.push_back({std::string(kFilterReady), "Ready", std::to_string(ready_n), {}, false});
     roots.push_back({std::string(kFilterHold), "Review Hold", std::to_string(hold_n), {}, false});
-    roots.push_back({std::string(kFilterReported), "Sent / Reported", std::to_string(reported_n), {}, false});
+    roots.push_back({std::string(kFilterReported), "Reported", std::to_string(reported_n), {}, false});
     roots.push_back({std::string(kFilterFailed), "Failed", std::to_string(failed_n), {}, false});
+    roots.push_back({std::string(kFilterForms), "Report forms", std::to_string(forms_n), {}, false});
     roots.push_back({std::string(kFilterIgnored), "Ignored / OK", std::to_string(ignored_n), {}, false});
+    roots.push_back({std::string(kFilterArchived), "Archived", std::to_string(archived_n), {}, false});
 
     nuski::ui::TreeView::Node camp_root;
     camp_root.id = "campaigns";
     camp_root.label = "Campaigns";
-    camp_root.detail = std::to_string(campaigns_.size());
     camp_root.expanded = true;
 
     for (const auto& c : campaigns_) {
@@ -534,14 +555,17 @@ void TriageView::rebuildFilterTree() {
         if (label.empty()) {
             label = toSafeAsciiLine(cid, 40U);
         }
+        const auto archived = archived_by_cluster[cid];
+        if (archived && archived >= c.msg_count) continue;
         camp_root.children.push_back({
             "campaign:" + cid,
             std::move(label),
-            std::to_string(c.msg_count),
+            std::to_string(c.msg_count - archived),
             {},
             false,
         });
     }
+    camp_root.detail = std::to_string(camp_root.children.size());
     roots.push_back(std::move(camp_root));
 
     filter_tree_->setRoots(std::move(roots));
@@ -552,46 +576,40 @@ void TriageView::applyFilter() {
     std::vector<core::RowSummary> filtered;
     filtered.reserve(all_rows_.size());
 
-    if (active_filter_ == kFilterAll) {
-        filtered = all_rows_;
-    } else if (active_filter_ == kFilterReady) {
-        for (const auto& r : all_rows_) {
-            if (isReadyRow(r)) filtered.push_back(r);
-        }
-    } else if (active_filter_ == kFilterHold) {
-        for (const auto& r : all_rows_) {
-            if (isHoldRow(r)) filtered.push_back(r);
-        }
-    } else if (active_filter_ == kFilterReported) {
-        for (const auto& r : all_rows_) {
-            if (isReportedRow(r)) filtered.push_back(r);
-        }
-    } else if (active_filter_ == kFilterIgnored) {
-        for (const auto& r : all_rows_) {
-            if (r.state == core::MessageState::Ignored) filtered.push_back(r);
-        }
-    } else if (active_filter_ == kFilterFailed) {
-        for (const auto& r : all_rows_) {
-            if (isFailedRow(r)) filtered.push_back(r);
-        }
-    } else if (active_filter_.rfind("campaign:", 0) == 0U) {
-        const std::string_view wanted = std::string_view(active_filter_).substr(9U);
-        for (const auto& r : all_rows_) {
-            if (r.cluster_id == wanted) filtered.push_back(r);
-        }
-    } else {
-        filtered = all_rows_;
+    const bool archive = active_filter_ == kFilterArchived;
+    const auto matches = [&](const core::RowSummary& r) {
+        if (archive || r.archived) return archive && r.archived;
+        if (active_filter_ == kFilterForms) return !r.forms.empty() && r.state != core::MessageState::Ignored;
+        if (active_filter_ == kFilterReady) return isReadyRow(r);
+        if (active_filter_ == kFilterHold) return isHoldRow(r);
+        if (active_filter_ == kFilterReported) return isReportedRow(r);
+        if (active_filter_ == kFilterIgnored) return r.state == core::MessageState::Ignored;
+        if (active_filter_ == kFilterFailed) return isFailedRow(r);
+        if (active_filter_.starts_with("campaign:")) return r.cluster_id == std::string_view(active_filter_).substr(9);
+        return true;
+    };
+    for (const auto& r : all_rows_) {
+        if (matches(r)) filtered.push_back(r);
     }
+    archive_btn_->accessibleName = archive ? "Restore" : "Archive";
+    archive_btn_->tooltip = archive ? "Restore messages to the active queue" :
+        "Archive selected messages, partly sent messages or the whole view";
+    archive_btn_->states.enabled = !filtered.empty();
 
     if (queue_header_label_) {
         std::size_t sent_msgs = 0U;
+        std::size_t forms = 0;
         for (const auto& r : filtered) {
+            forms += r.forms.size();
             if (isReportedRow(r)) {
                 ++sent_msgs;
             }
         }
         std::string hdr = activeFilterLabel() + " (" + std::to_string(filtered.size()) + ")";
-        if (!filtered.empty()) {
+        if (active_filter_ == kFilterForms) {
+            hdr = std::to_string(filtered.size()) + (filtered.size() == 1 ? " message" : " messages") +
+                  "  /  " + std::to_string(forms) + (forms == 1 ? " form" : " forms");
+        } else if (!filtered.empty()) {
             hdr += " | " + std::to_string(sent_msgs) + "/" +
                    std::to_string(filtered.size()) + " sent";
         }

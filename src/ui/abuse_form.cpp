@@ -15,8 +15,8 @@ using namespace nuski::ui;
 class AbuseFormDialog final : public ModalDialog {
 public:
     AbuseFormDialog(InspectorTabs& inspector, dispatch::AbuseForm form,
-                    std::string provider, std::string guidance)
-        : ModalDialog("Abuse form fields"), inspector_(inspector), portal_(inspector.selectedPortal()) {
+                    std::string provider, std::string guidance, std::string portal)
+        : ModalDialog("Abuse form fields"), inspector_(inspector), portal_(std::move(portal)) {
         semanticId = "form";
         preferred = {770.f, 576.f};
         body.gap = 8.f;
@@ -72,6 +72,7 @@ public:
         field_title_->semanticId = "form/field_title";
         editor_ = &details.emplace<TextEdit>();
         editor_->semanticId = "form/value";
+        editor_->sensitiveData = true;
         editor_->wordWrap = true;
         editor_->flexGrow = 1.f;
         editor_->minSize = {240.f, 160.f};
@@ -83,25 +84,40 @@ public:
         status_->semanticId = "form/status";
         status_->flexGrow = 1.f;
         status_->allowElide = true;
-        auto& save = buttonBar.emplace<Button>("Save Redacted .eml...", ButtonVariant::Outline);
+        auto& save = buttonBar.emplace<Button>("Save Redacted .eml", ButtonVariant::Outline);
         save.semanticId = "form/save";
         save.tooltip = "Save a copy of the email with recipient redactions and binary content removed";
         keep(save.clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this), &AbuseFormDialog::saveEmail));
         if (!portal_.empty()) {
-            auto& open = buttonBar.emplace<Button>("Open Portal", ButtonVariant::Primary);
+            copy_link_ = &buttonBar.emplace<Button>("Copy link", ButtonVariant::Outline);
+            copy_link_->semanticId = "form/copy_link";
+            copy_link_->visible = false;
+            copy_link_->tooltip = portal_;
+            keep(copy_link_->clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this), [](AbuseFormDialog& self) {
+                self.contextPtr()->copy(self.portal_);
+                self.status_->accessibleName = "Link copied.";
+            }));
+            auto& open = buttonBar.emplace<Button>("Open form", ButtonVariant::Primary);
+            open_ = &open;
             open.semanticId = "form/open";
             open.tooltip = portal_;
-            keep(open.clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this), [](AbuseFormDialog& self) {
-                std::string error;
-                self.status_->accessibleName = self.inspector_.launchPortal(self.portal_, &error)
-                    ? "Portal opened. No data submitted." : "Could not open the portal.";
-            }));
+            keep(open.clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this), &AbuseFormDialog::openPortal));
         }
         auto& done = buttonBar.emplace<Button>("Done", ButtonVariant::Tonal);
         done.semanticId = "form/done";
         keep(done.clicked.connect(nuski::WeakRef<ModalDialog>(*this), &ModalDialog::accept));
         initialFocus = nuski::WeakRef<Widget>(*selectors_.front());
         selectField(0);
+    }
+
+    void openPortal() {
+        if (portal_.empty()) return;
+        std::string error;
+        const bool opened = inspector_.launchPortal(portal_, &error);
+        open_->accessibleName = opened ? "Reopen form" : "Try again";
+        copy_link_->visible = !opened;
+        status_->accessibleName = opened ? "Form opened. Copy fields here." : "Browser unavailable. Copy the link.";
+        status_->tooltip = status_->accessibleName;
     }
 
 private:
@@ -156,31 +172,63 @@ private:
     Label* field_title_ = nullptr;
     Label* status_ = nullptr;
     TextEdit* editor_ = nullptr;
+    Button *open_ = nullptr, *copy_link_ = nullptr;
 };
 
 } // namespace
 
-void AppShell::openAbuseForm() {
-    const auto target = inspector_->selectedTarget();
-    if (!target) return;
-    auto form = engine_.buildFormForTarget(target->id);
-    if (form.fields.empty()) {
-        showToast("Form unavailable", "The original email could not be read.", ToastSeverity::Warning);
+void AppShell::openAbuseForm(bool launch) {
+    if (const auto target = inspector_->selectedTarget()) showAbuseForm(*target, launch);
+}
+
+void AppShell::openReportForm(const core::ReportFormLink& link) {
+    // Delivery results may refer to a different message than the inspector.
+    // A stale shortcut must never open a different provider or a new report.
+    const auto target = engine_.store().getTargetById(link.target_id);
+    const auto message = engine_.store().getMessageById(link.msg_id);
+    if (!target || target->msg_id != link.msg_id || !engine_.needsReportForm(*target) ||
+        !message || message->archived || message->state == core::MessageState::Ignored ||
+        inspector_->portalFor(*target) != link.url) {
+        showToast("Form no longer available", "Review this message in the queue.", ToastSeverity::Warning);
         return;
     }
-    const auto* op = engine_.reportOperator(*target);
-    auto provider = op ? op->name : toSafeAsciiLine(target->operator_name, 100U);
-    if (provider.empty()) provider = toSafeAsciiLine(target->abuse_contact, 100U);
+    showAbuseForm(*target, true);
+}
+
+void AppShell::showAbuseForm(const core::TargetRecord& target, bool launch) {
+    auto portal = inspector_->portalFor(target);
+    if (launch && portal.empty()) {
+        showToast("Form unavailable", "No verified reporting site for this provider.", ToastSeverity::Warning);
+        return;
+    }
+    auto form = engine_.buildFormForTarget(target.id);
+    if (form.fields.empty()) {
+        std::string error;
+        if (launch && inspector_->launchPortal(portal, &error)) {
+            showToast("Form opened", "Original email unavailable. No fields could be prepared.", ToastSeverity::Warning);
+        } else {
+            showToast("Form unavailable", "The original email could not be read.", ToastSeverity::Warning);
+        }
+        return;
+    }
+    const auto* op = engine_.reportOperator(target);
+    auto provider = op ? op->name : toSafeAsciiLine(target.operator_name, 100U);
+    if (provider.empty()) provider = toSafeAsciiLine(target.abuse_contact, 100U);
+    provider = "Message #" + std::to_string(target.msg_id) + "  /  " + provider;
     std::string guidance = op ? op->report_guidance : "";
-    if (op && op->abuse_email == "abuse@google.com" && target->role == core::TargetRole::SaasBackend) {
+    if (op && op->abuse_email == "abuse@google.com" && target.role == core::TargetRole::SaasBackend) {
         guidance = "Use the report option for the specific Google service. Include the exact resource URL and what you observed.";
     }
-    if (target->role == core::TargetRole::Registrar) {
+    if (target.role == core::TargetRole::Registrar) {
         guidance = "Check for DNS abuse first. Send ordinary spam complaints to the sending provider. " + guidance;
     } else if (guidance.empty()) {
         guidance = "Select a field to review it. Use Copy beside each field to paste its value into the provider's form.";
     }
-    push(std::make_unique<AbuseFormDialog>(*inspector_, std::move(form), std::move(provider), std::move(guidance)), ctx_);
+    auto dialog = std::make_unique<AbuseFormDialog>(*inspector_, std::move(form), std::move(provider),
+                                                   std::move(guidance), std::move(portal));
+    auto* view = dialog.get();
+    push(std::move(dialog), ctx_);
+    if (launch) view->openPortal();
 }
 
 } // namespace spamsheriff::ui

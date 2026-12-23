@@ -100,12 +100,24 @@ struct IntakeProgress {
     uint64_t skipped = 0;
 };
 
+// A digest emits one update per covered target, just like the batch totals.
+// No SMTP transcript, credentials or message bodies travel through this channel.
+struct ReportProgress {
+    int64_t target_id;
+    int64_t msg_id;
+    std::string recipient;
+    core::TargetRole role;
+    core::ReportStage stage;
+    bool digest;
+};
+
 struct EngineObservers {
     std::function<void(std::vector<core::RowSummary>)> on_rows_changed;
     std::function<void(std::string)> on_transcript_line;
     std::function<void(int64_t target_id, dispatch::SmtpSendResult)> on_dispatch_complete;
     std::function<void(const BatchDispatchSummary&)> on_batch_complete{};
     std::function<void()> on_intake_idle{};
+    std::function<void(ReportProgress)> on_report_progress{};
 };
 
 struct WhodisMetrics {
@@ -148,6 +160,8 @@ public:
 
     void setObservers(EngineObservers observers);
 
+    [[nodiscard]] bool setMessagesArchived(const std::vector<int64_t>& ids, bool archived,
+                                           std::string* error = nullptr);
     [[nodiscard]] bool ignoreMessage(int64_t msg_id, std::string_view reason = "Marked OK",
                                      std::string* error = nullptr);
     [[nodiscard]] bool unignoreMessage(int64_t msg_id, std::string* error = nullptr);
@@ -331,6 +345,7 @@ public:
     [[nodiscard]] const auto& providerDirectory() const noexcept { return policy_engine_.operators(); }
     [[nodiscard]] const auto& manualChannels() const noexcept { return policy_engine_.manualChannels(); }
     [[nodiscard]] std::string reportPortal(const core::TargetRecord& target) const;
+    [[nodiscard]] bool needsReportForm(const core::TargetRecord& target) const;
     void setMessageChainEnabled(int64_t msg_id, bool enabled);
     [[nodiscard]] bool messageChainEnabled(int64_t msg_id) const;
     void setTargetMungeMode(int64_t target_id, core::MungeMode mode);
@@ -352,6 +367,7 @@ private:
         std::optional<int64_t> filter_msg_id, bool include_rejected) const;
     void scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
                        bool resume, bool include_rejected);
+    void notifyReportProgress(const core::TargetRecord& target, core::ReportStage stage, bool digest = false);
     void notifyBatchComplete(const BatchDispatchSummary& summary);
     bool dispatchBatchSync(int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
                            std::string* error, std::optional<int64_t> filter_msg_id,
@@ -448,6 +464,7 @@ private:
     [[nodiscard]] bool isFreemail(std::string_view domain) const;
     void hydrateStateFromStore();
 
+    void appendReportForm(std::vector<core::ReportFormLink>& forms, const core::TargetRecord& target) const;
     void updateRowSummaryForMessage(int64_t msg_id);
     void notifyRowsChanged();
     void emitTranscriptLine(std::string line);
@@ -484,6 +501,7 @@ private:
     parser::EspRuleEngine esp_engine_;
     parser::MimeParser mime_parser_;
     forensics::TargetPolicyEngine policy_engine_;
+    std::vector<std::string> curated_portals_;
 
     // Plane 3B storage & vault
     mutable store::Store store_;
@@ -534,6 +552,7 @@ private:
     std::vector<core::MailhostRecord> cached_mailhosts_;
     std::vector<core::UserIdentityRecord> cached_identities_;
     std::unordered_set<std::string> cached_suppressions_;
+    std::unordered_set<std::string> bounced_mailboxes_;
     std::unordered_set<int64_t> chain_messages_;
     std::unordered_map<int64_t, core::MungeMode> target_munge_overrides_;
     std::string active_unroller_proxy_url_;

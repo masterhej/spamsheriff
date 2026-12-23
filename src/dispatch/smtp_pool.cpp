@@ -727,6 +727,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             conn->data_terminator_sent = true;
             conn->current_result.data_terminator_sent = true;
             conn->state = ConnState::WaitDataReply;
+            if (conn->active->req.on_stage) conn->active->req.on_stage(core::ReportStage::AwaitingReply);
             armConnTimer(conn, options.post_data_timeout, "SMTP post-DATA response timeout");
         }
     }
@@ -860,6 +861,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             conn->current_result.negotiated_8bitmime = true;
         }
         conn->state = ConnState::WaitMailFrom;
+        if (conn->active->req.on_stage) conn->active->req.on_stage(core::ReportStage::Envelope);
         armConnTimer(conn, options.command_timeout, "SMTP MAIL FROM timeout");
         queueWrite(conn, cmd + "\r\n", "C: MAIL FROM:<[REDACTED]>");
     }
@@ -1124,6 +1126,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                 const std::string rcpt = sanitizeAddress(conn->active->req.rcpt_to);
                 const std::string cmd = "RCPT TO:<" + rcpt + ">";
                 conn->state = ConnState::WaitRcptTo;
+                if (conn->active->req.on_stage) conn->active->req.on_stage(core::ReportStage::Recipient);
                 armConnTimer(conn, options.command_timeout, "SMTP RCPT TO timeout");
                 queueWrite(conn, cmd + "\r\n", "C: RCPT TO:<[REDACTED]>");
                 return;
@@ -1151,6 +1154,7 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                 }
                 const std::string stuffed = dotStuffSmtpData(conn->active->req.rfc5322_message);
                 conn->state = ConnState::SendingData;
+                if (conn->active->req.on_stage) conn->active->req.on_stage(core::ReportStage::Transmitting);
                 conn->data_terminator_sent = false;
                 armConnTimer(conn, options.post_data_timeout, "SMTP DATA write timeout");
                 queueWrite(conn, stuffed, "C: <" + std::to_string(stuffed.size()) + " bytes dot-stuffed DATA + CRLF.CRLF>");

@@ -1135,6 +1135,14 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     cli::BatchDispatchSummary summary;
     int completions = 0;
     cli::EngineObservers observers;
+    using Stage = core::ReportStage;
+    std::vector<Stage> stages;
+    std::mutex progress_mutex;
+    observers.on_report_progress = [&](cli::ReportProgress report) {
+        if (report.target_id != first) return;
+        std::lock_guard lock(progress_mutex);
+        stages.push_back(report.stage);
+    };
     observers.on_batch_complete = [&](const auto& result) {
         summary = result;
         ++completions;
@@ -1144,6 +1152,11 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     CHECK(engine.sendApprovedBatchSync(profile1_id, false, &results));
     CHECK(completions == 1 && summary.quota_exceeded && summary.deferred_count == 2);
     CHECK(summary.retry_after_seconds == 60 - quota_now % 60);
+    {
+        std::lock_guard lock(progress_mutex);
+        CHECK(!stages.empty() && stages.front() == Stage::Preparing && stages.back() == Stage::Deferred);
+        stages.clear();
+    }
     CHECK(results.size() == 1 && results.front().smtp_result.quota_exceeded);
     CHECK(db.getTargetById(first)->decision_state == core::DecisionState::Deferred);
     CHECK(db.getTargetById(second)->decision_state == core::DecisionState::Deferred);
@@ -1153,6 +1166,12 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     CHECK(engine.resumableTargetCount() == 2);
     CHECK(engine.resumeFailedBatchSync(profile2_id, false));
     CHECK(summary.sent_count == 2 && !summary.quota_exceeded);
+    {
+        std::lock_guard lock(progress_mutex);
+        const std::vector<Stage> expected{Stage::Preparing, Stage::Queued, Stage::Connecting, Stage::Envelope,
+                                          Stage::Recipient, Stage::Transmitting, Stage::AwaitingReply, Stage::Accepted};
+        CHECK(stages == expected);
+    }
     CHECK(engine.resumableTargetCount() == 0);
 
     const auto cooldown = add_target("one@quota.example", core::DecisionState::Approved);
@@ -1250,6 +1269,8 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     CHECK(!url_rows.empty() && url_rows[0].dedup_key.starts_with("urls:"));
     CHECK(!url_rows.empty() && url_rows[0].dedup_key.find("Offer") == std::string::npos);
 
+    const auto distinct = add_url_target(db, msg_ids[2], "offer");
+    CHECK(engine.setMessagesArchived({msg_ids[2]}, true));
     engine.shutdown();
 
     // A fresh EngineFacade on the same data_dir must reload persisted MessageState::Reported rows.
@@ -1263,9 +1284,14 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
         CHECK(it != rows.end());
         if (it != rows.end()) {
             CHECK(it->state == core::MessageState::Reported);
+            CHECK(it->archived == (msg_id == msg_ids[2]));
         }
     }
     const auto before_repeat = smtp_server.receivedMessages().size();
+    CHECK(reopened.sendApprovedBatchSync(profile2_id, false, nullptr, nullptr, msg_ids[2]));
+    CHECK(reopened.store().getTargetById(distinct)->decision_state == core::DecisionState::Approved);
+    CHECK(reopened.store().listOutboxForTarget(distinct).empty());
+    CHECK(smtp_server.receivedMessages().size() == before_repeat);
     const auto repeated = add_url_target(reopened.store(), msg_ids[1], "Offer");
     results.clear();
     CHECK(reopened.sendApprovedBatchSync(profile2_id, false, &results, nullptr, msg_ids[1]));
@@ -1273,7 +1299,7 @@ void testDispatchDigestMissingBlobMultiProfileAndRestart() {
     CHECK(reopened.store().getTargetById(repeated)->decision_state == core::DecisionState::ReviewHold);
     CHECK(reopened.store().listOutboxForTarget(repeated).empty());
     CHECK(smtp_server.receivedMessages().size() == before_repeat);
-    const auto distinct = add_url_target(reopened.store(), msg_ids[2], "offer");
+    CHECK(reopened.setMessagesArchived({msg_ids[2]}, false));
     CHECK(reopened.sendApprovedBatchSync(profile2_id, false, nullptr, nullptr, msg_ids[2]));
     CHECK(reopened.store().getTargetById(distinct)->decision_state == core::DecisionState::Accepted);
     CHECK(smtp_server.receivedMessages().size() == before_repeat + 1);
@@ -3993,6 +4019,10 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 const std::string pb_dossier = engine.buildDossierForTarget(porkbun_tid);
                 CHECK(pb_dossier.find("Reported-Domain: parked-link.example") != std::string::npos);
                 CHECK(pb_dossier.find("vps-landing.example") == std::string::npos);
+                CHECK(std::ranges::any_of(row.forms, [&](const auto& link) {
+                    return link.target_id == porkbun_tid && link.msg_id == row.msg_id &&
+                           link.url == "https://porkbun.com/abuse" && !link.rejected;
+                }));
                 const auto pb_form = engine.buildFormForTarget(porkbun_tid);
                 CHECK(pb_form.description.find("https://parked-link.example/park") != std::string::npos);
                 CHECK(pb_form.description.find("vps-landing.example") == std::string::npos);
@@ -4082,6 +4112,14 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
             CHECK(migrated && engine.reportOperator(*migrated) &&
                   engine.reportOperator(*migrated)->webform_url == migrated->abuse_contact);
         }
+        const auto reloaded = engine.listRowSummaries();
+        auto hasForm = [&](int64_t id) {
+            return std::ranges::any_of(reloaded, [id](const auto& row) {
+                return std::ranges::any_of(row.forms, [id](const auto& link) { return link.target_id == id; });
+            });
+        };
+        CHECK(hasForm(legacy_cf_tid) && hasForm(legacy_dyn_tid) && hasForm(legacy_pb_tid));
+        CHECK(!hasForm(uncertain_key_tid) && !hasForm(protected_pb_tid));
         const auto uncertain = db.getTargetById(uncertain_key_tid);
         CHECK(uncertain && uncertain->decision_state == core::DecisionState::DeliveryUnknown &&
               uncertain->abuse_contact == "abuse@key-systems.net");

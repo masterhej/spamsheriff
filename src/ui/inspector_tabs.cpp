@@ -97,6 +97,9 @@ nuski::ui::StatusPill::Tone targetPillTone(const core::TargetRecord& t) noexcept
 }
 
 std::string formatChecklistRowLabel(const core::TargetRecord& t) {
+    if (t.contact_kind == core::ContactKind::WebformDossier && !t.operator_name.empty()) {
+        return toSafeAsciiLine(t.operator_name, 96U);
+    }
     const std::string contact =
         toSafeAsciiLine(t.abuse_contact.empty() ? "(no contact)" : t.abuse_contact, 48U);
     std::string label = contact;
@@ -305,13 +308,13 @@ InspectorTabs::InspectorTabs()
         tools.semanticId = "inspector/targets/tools";
         tools.flexShrink = 0.f;
         auto& fields = tools.emplace<nuski::ui::Button>(
-            "Form Fields...", nuski::ui::ButtonVariant::Tonal);
+            "Form Fields", nuski::ui::ButtonVariant::Tonal);
         fields.semanticId = "inspector/targets/form_fields";
         fields.tooltip = "Review and copy fields or save a redacted email for the selected provider";
         fields.flexShrink = 0.f;
         form_btn_ = &fields;
         keep(fields.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                    [](InspectorTabs& self) { self.formRequested.emit(); }));
+                                    [](InspectorTabs& self) { self.formRequested.emit(false); }));
         auto& copy_btn = tools.emplace<nuski::ui::Button>(
             "Copy Dossier", nuski::ui::ButtonVariant::Tonal);
         copy_btn.semanticId = "inspector/targets/copy_dossier";
@@ -321,9 +324,9 @@ InspectorTabs::InspectorTabs()
         copy_btn.flexShrink = 0.f;
 
         auto& open_btn = tools.emplace<nuski::ui::Button>(
-            "Open Portal", nuski::ui::ButtonVariant::Tonal);
+            "Open form", nuski::ui::ButtonVariant::Tonal);
         open_btn.semanticId = "inspector/targets/open_portal";
-        open_btn.tooltip = "Open the selected provider's submission form";
+        open_btn.visible = false;
         open_portal_btn_ = &open_btn;
         open_btn.minSize = {96.f, 30.f};
         open_btn.flexShrink = 0.f;
@@ -440,7 +443,7 @@ InspectorTabs::InspectorTabs()
         keep(copy_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
                                       [](InspectorTabs& self) { self.onCopyDossier(); }));
         keep(open_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
-                                      [](InspectorTabs& self) { self.onOpenPortal(); }));
+                                      [](InspectorTabs& self) { self.formRequested.emit(true); }));
     }
 
     // --- Page 1: Hops & Infra ---
@@ -718,22 +721,39 @@ void InspectorTabs::setUserIdentitiesProvider(UserIdentitiesProvider provider) {
 
 void InspectorTabs::setCuratedPortalUrls(std::vector<std::string> urls) {
     curated_portal_urls_ = std::move(urls);
-    open_portal_btn_->states.enabled = !selectedPortal().empty();
+    if (detail_) rebuildTargetsTab();
 }
 
-void InspectorTabs::setPortalProvider(PortalProvider provider) {
+void InspectorTabs::setPortalProvider(PortalProvider provider, FormPredicate suggested) {
     portal_provider_ = std::move(provider);
-    open_portal_btn_->states.enabled = !selectedPortal().empty();
+    suggest_form_ = std::move(suggested);
+    if (detail_) rebuildTargetsTab();
+}
+
+std::string InspectorTabs::portalFor(const core::TargetRecord& target) const {
+    std::string url;
+    if (target.contact_kind == core::ContactKind::WebformDossier) url = target.abuse_contact;
+    else if (portal_provider_) url = portal_provider_(target);
+    return dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl(url, curated_portal_urls_)
+        ? url : std::string{};
 }
 
 std::string InspectorTabs::selectedPortal() const {
-    const auto t = selectedTarget();
-    if (!t) return {};
-    std::string url;
-    if (t->contact_kind == core::ContactKind::WebformDossier) url = t->abuse_contact;
-    else if (portal_provider_) url = portal_provider_(*t);
-    return dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl(url, curated_portal_urls_)
-        ? url : std::string{};
+    const auto target = selectedTarget();
+    return target ? portalFor(*target) : std::string{};
+}
+
+void InspectorTabs::updateFormButton(
+    ChecklistRowWidgets& row, const core::TargetRecord& target, bool inactive) {
+    const auto url = !inactive && suggest_form_ && suggest_form_(target) ? portalFor(target) : std::string{};
+    row.open_form->visible = row.open_form->states.enabled = !url.empty();
+    row.open_form->tooltip = url.empty() ? "" : "Open " + url + " and prepare redacted fields for this recipient";
+    row.check->visible = target.contact_kind != core::ContactKind::WebformDossier;
+    row.select_btn->tooltip = toSafeAsciiLine(target.abuse_contact);
+    if (row.open_form->visible && target.contact_kind != core::ContactKind::WebformDossier) {
+        row.select_btn->accessibleName = toSafeAsciiLine(target.abuse_contact);
+        row.select_btn->tooltip = formatChecklistRowLabel(target);
+    }
 }
 
 bool InspectorTabs::launchPortal(const std::string& url, std::string* error) {
@@ -757,10 +777,12 @@ void InspectorTabs::rebuildChecklist() {
         return;
     }
 
+    const bool archived = detail_ && detail_->message.archived;
     const bool ignored = detail_ && detail_->message.state == core::MessageState::Ignored;
+    const bool inactive = archived || ignored;
     ignore_msg_btn_->accessibleName = ignored ? "Restore" : "Ignore / OK";
-    ignore_msg_btn_->states.enabled = detail_.has_value();
-    whitelist_msg_btn_->states.enabled = detail_.has_value();
+    ignore_msg_btn_->states.enabled = detail_.has_value() && !archived;
+    whitelist_msg_btn_->states.enabled = detail_.has_value() && !archived;
     delete_msg_btn_->states.enabled = detail_.has_value();
 
     const std::size_t approved = approvedTargetCount();
@@ -807,13 +829,15 @@ void InspectorTabs::rebuildChecklist() {
     // scroll the list when both the mailhost and undo banners are present.
     const auto visible_rows = std::clamp<std::size_t>(email_total + portal_total, 1U, 3U);
     checklist_scroll_->preferred.height = 4.f + 38.f * static_cast<float>(visible_rows);
-    check_all_btn_->states.enabled = !ignored && checkable > approved;
-    check_none_btn_->states.enabled = !ignored && approved > 0;
-    send_reports_btn_->states.enabled = !dispatch_busy_ && !ignored && approved > 0 && !sending_n;
+    check_all_btn_->states.enabled = !inactive && checkable > approved;
+    check_none_btn_->states.enabled = !inactive && approved > 0;
+    send_reports_btn_->states.enabled = !dispatch_busy_ && !inactive && approved > 0 && !sending_n;
     retry_failed_btn_->states.enabled = !dispatch_busy_ && !sending_n;
     if (recipients_header_label_) {
         if (!detail_.has_value()) {
             recipients_header_label_->accessibleName = "Select a message to review recipients";
+        } else if (archived) {
+            recipients_header_label_->accessibleName = "Archived message";
         } else if (ignored) {
             recipients_header_label_->accessibleName = "Ignored message";
         } else if (email_total == 0U && portal_total == 0U) {
@@ -838,7 +862,12 @@ void InspectorTabs::rebuildChecklist() {
     }
 
     if (progress_badge_ && progress_bar_ && progress_text_) {
-        if (ignored) {
+        if (archived) {
+            progress_badge_->accessibleName = "ARCHIVED";
+            progress_badge_->tone = nuski::ui::StatusPill::Tone::Neutral;
+            progress_bar_->setProgress(email_total ? static_cast<float>(sent_n) / static_cast<float>(email_total) : 0.f);
+            progress_text_->accessibleName = std::to_string(sent_n) + " sent. No further reports.";
+        } else if (ignored) {
             progress_badge_->accessibleName = "IGNORED / OK";
             progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
             progress_bar_->setProgress(0.f);
@@ -856,7 +885,7 @@ void InspectorTabs::rebuildChecklist() {
         } else {
             progress_bar_->setProgress(static_cast<float>(sent_n) / static_cast<float>(email_total));
             if (sending_n > 0U) {
-                progress_badge_->accessibleName = "SENDING...";
+                progress_badge_->accessibleName = "SENDING";
                 progress_badge_->tone = nuski::ui::StatusPill::Tone::Info;
             } else if (sent_n >= email_total) {
                 progress_badge_->accessibleName = "ALL SENT";
@@ -894,19 +923,19 @@ void InspectorTabs::rebuildChecklist() {
         }
     }
 
-    if (!ignored && detail_ && resumable_count_provider_) {
+    if (!inactive && detail_ && resumable_count_provider_) {
         resumable = resumable_count_provider_(detail_->message.id);
     }
-    retry_failed_btn_->visible = !ignored && resumable > 0;
-    // The same portal is also available from Form Fields during a retry.
-    open_portal_btn_->visible = !retry_failed_btn_->visible;
+    retry_failed_btn_->visible = !inactive && resumable > 0;
     retry_failed_btn_->accessibleName = "Retry Failed (" + std::to_string(resumable) + ")";
 
     if (send_reports_btn_) {
-        if (ignored) {
+        if (archived) {
+            send_reports_btn_->accessibleName = "Archived";
+        } else if (ignored) {
             send_reports_btn_->accessibleName = "Ignored (OK)";
         } else if (sending_n > 0U) {
-            send_reports_btn_->accessibleName = "Sending...";
+            send_reports_btn_->accessibleName = "Sending";
         } else if (approved > 0U) {
             send_reports_btn_->accessibleName = "Send Reports (" + std::to_string(approved) + ")";
         } else if (email_total > 0U && sent_n >= email_total) {
@@ -939,12 +968,13 @@ void InspectorTabs::rebuildChecklist() {
                 const auto& t = detail_->targets[i];
                 if (auto* cb = checklist_rows_[i].check) {
                     cb->states.checked = isTargetCheckedInChecklist(t);
-                    cb->states.enabled = !ignored && isTargetCheckable(t);
+                    cb->states.enabled = !inactive && isTargetCheckable(t);
                 }
                 if (auto* btn = checklist_rows_[i].select_btn) {
                     btn->accessibleName = formatChecklistRowLabel(t);
                     btn->states.selected = (i == selected_target_index_);
                 }
+                updateFormButton(checklist_rows_[i], t, inactive);
                 if (auto* pill = checklist_rows_[i].status_pill) {
                     pill->accessibleName = shortTargetTag(t);
                     pill->tone = targetPillTone(t);
@@ -1007,7 +1037,7 @@ void InspectorTabs::rebuildChecklist() {
         cb.minSize = {28.f, 28.f};
         cb.preferred = {28.f, 28.f};
         cb.flexShrink = 0.f;
-        cb.states.enabled = !ignored && isTargetCheckable(t);
+        cb.states.enabled = !inactive && isTargetCheckable(t);
 
         cb.keep(cb.toggled.connect(nuski::WeakRef<InspectorTabs>(*this),
                                    [tid](InspectorTabs& self, bool checked) {
@@ -1035,7 +1065,17 @@ void InspectorTabs::rebuildChecklist() {
         pill.semanticId = "inspector/targets/pill_" + std::to_string(i);
         pill.flexShrink = 0.f;
 
-        checklist_rows_.push_back(ChecklistRowWidgets{tid, &cb, &item_btn, &pill});
+        auto& open = row.emplace<nuski::ui::Button>("Open form", nuski::ui::ButtonVariant::Primary);
+        open.semanticId = "inspector/targets/open_form_" + std::to_string(i);
+        open.buttonSize = nuski::ui::ButtonSize::Compact;
+        open.flexShrink = 0;
+        open.keep(open.clicked.connect(nuski::WeakRef<InspectorTabs>(*this), [i, tid](InspectorTabs& self) {
+            if (!self.detail_ || i >= self.detail_->targets.size() || self.detail_->targets[i].id != tid) return;
+            self.selectTargetIndex(i);
+            self.formRequested.emit(true);
+        }));
+        checklist_rows_.push_back(ChecklistRowWidgets{tid, &cb, &item_btn, &pill, &open});
+        updateFormButton(checklist_rows_.back(), t, inactive);
 
         item_btn.keep(item_btn.clicked.connect(nuski::WeakRef<InspectorTabs>(*this),
                                                [i](InspectorTabs& self) {
@@ -1043,6 +1083,19 @@ void InspectorTabs::rebuildChecklist() {
                                                }));
     }
     syncing_checklist_ = false;
+}
+
+void InspectorTabs::focusFormTarget(int64_t target_id) {
+    const auto it = std::ranges::find(checklist_rows_, target_id, &ChecklistRowWidgets::target_id);
+    if (it == checklist_rows_.end() || !it->open_form->visible) return;
+    const auto index = static_cast<std::size_t>(it - checklist_rows_.begin());
+    selectTab("targets");
+    if (selected_target_index_ != index) selectTargetIndex(index);
+    const auto item = it->open_form->bounds;
+    const auto view = checklist_scroll_->bounds;
+    if (item.y < view.y || item.bottom() > view.bottom()) {
+        checklist_scroll_->scrollTo(checklist_scroll_->offset() + item.y - view.y - 4.f);
+    }
 }
 
 void InspectorTabs::selectTargetIndex(std::size_t idx) {
@@ -1063,6 +1116,7 @@ void InspectorTabs::selectTargetIndex(std::size_t idx) {
         }
     }
     refreshSelectedTargetView();
+    targetSelected.emit(detail_->targets[idx].id);
 }
 
 void InspectorTabs::rebuildTargetsTab() {
@@ -1084,8 +1138,18 @@ void InspectorTabs::refreshSelectedTargetView() {
     const auto t = selectedTarget();
     copy_dossier_btn_->states.enabled = t.has_value();
     form_btn_->states.enabled = t.has_value();
-    open_portal_btn_->states.enabled = !selectedPortal().empty();
-    suppress_btn_->states.enabled = t && !t->abuse_contact.empty() &&
+    const auto portal = selectedPortal();
+    const bool direct_form = t && suggest_form_ && suggest_form_(*t) && !portal.empty() &&
+        !detail_->message.archived && detail_->message.state != core::MessageState::Ignored;
+    // Optional alternatives remain in the tools row. A required form always
+    // sits next to its recipient, even when Retry Failed takes this space.
+    open_portal_btn_->visible = !retry_failed_btn_->visible && !direct_form && !portal.empty() &&
+        t && (t->decision_state == core::DecisionState::Draft || t->decision_state == core::DecisionState::Approved ||
+              t->decision_state == core::DecisionState::ReviewHold) && !detail_->message.archived &&
+        detail_->message.state != core::MessageState::Ignored;
+    open_portal_btn_->states.enabled = open_portal_btn_->visible;
+    open_portal_btn_->tooltip = portal;
+    suppress_btn_->states.enabled = t && !detail_->message.archived && !t->abuse_contact.empty() &&
                                     t->contact_kind != core::ContactKind::WebformDossier;
     chain_box_->states.enabled = t.has_value() && !dispatch_busy_;
     chain_box_->states.checked = detail_ && chain_provider_ && chain_provider_(detail_->message.id);
@@ -1109,7 +1173,8 @@ void InspectorTabs::refreshSelectedTargetView() {
     if (is_portal) {
         if (target_status_label_) {
             target_status_label_->accessibleName =
-                "Use Form Fields to prepare a manual report.";
+                direct_form ? "Open form to report online."
+                            : "Review the report in Form Fields.";
         }
         if (dossier_builder_) {
             const std::string dossier = dossier_builder_(t->id, core::MungeMode::StrictPrivacy);
@@ -1137,7 +1202,9 @@ void InspectorTabs::refreshSelectedTargetView() {
     if (retry_hint) {
         const char* state = t->decision_state == core::DecisionState::Deferred ? "Deferred" :
                             t->decision_state == core::DecisionState::Rejected ? "Rejected" : "Suppressed";
-        target_status_label_->accessibleName = std::string(state) + " - check box to re-enable";
+        target_status_label_->accessibleName = direct_form
+            ? "Open form to report online."
+            : std::string(state) + " - check box to re-enable";
     }
 
     if (arf_builder_) {
@@ -1386,33 +1453,6 @@ void InspectorTabs::onCopyDossier() {
         target_status_label_->accessibleName = "Dossier copied to clipboard.";
     }
     statusNotification.emit("Dossier copied to clipboard.");
-}
-
-void InspectorTabs::onOpenPortal() {
-    const auto t = selectedTarget();
-    if (!t.has_value()) {
-        if (target_status_label_) {
-            target_status_label_->accessibleName = "Select a target before opening a portal.";
-        }
-        return;
-    }
-
-    const auto portal_url = selectedPortal();
-    if (portal_url.empty()) {
-        if (target_status_label_) {
-            target_status_label_->accessibleName = "Selected target has no curated https:// portal URL.";
-        }
-        return;
-    }
-
-    std::string err;
-    const bool ok = launchPortal(portal_url, &err);
-    if (target_status_label_) {
-        target_status_label_->accessibleName = ok
-            ? "Opened curated abuse portal."
-            : ("Portal blocked: " + toSafeAsciiLine(err, 80U));
-    }
-    statusNotification.emit(ok ? "Opened curated abuse portal." : ("Portal blocked: " + err));
 }
 
 } // namespace spamsheriff::ui

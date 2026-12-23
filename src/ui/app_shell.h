@@ -26,6 +26,8 @@
 
 namespace spamsheriff::ui {
 
+class DeliveryView;
+
 // Root 3-pane SpamSheriff forensic cockpit shell.
 // Inherits OverlayStack so modals (PasteDrawer, SettingsDialog, CommandPalette),
 // popup menus, toasts, and root FileDropEvent bubbling integrate cleanly.
@@ -35,6 +37,7 @@ public:
 
     AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui::UiContext& ctx);
     ~AppShell() override;
+    void arrange(nuski::gfx::RectF area) override;
 
     AppShell(const AppShell&) = delete;
     AppShell& operator=(const AppShell&) = delete;
@@ -47,6 +50,7 @@ public:
     // Modals & primary commands
     void pasteFromClipboard();
     PasteDrawer* openPasteDrawer();
+    void openArchiveDialog();
     void openAboutDialog();
     void openReportingGuide();
     void openStatistics();
@@ -113,13 +117,29 @@ private:
     void registerActions();
     void buildChrome();
     void buildWelcome(nuski::ui::FlexBox& parent);
-    void openAbuseForm();
+    void openAbuseForm(bool launch);
+    void openReportForm(const core::ReportFormLink& link);
+    void showAbuseForm(const core::TargetRecord& target, bool launch);
     void buildWorkflowBar(nuski::ui::FlexBox& parent);
     void updateWorkflow();
+    void updateDeliveryForms(const std::vector<core::RowSummary>& rows);
+    const std::vector<core::ReportFormLink>* workflowForms() const;
+    void stepForm(int direction);
+    void selectReportForm(int64_t target_id);
+    void focusSuggestedForm();
     void beginImport();
     void updateImport();
     void startDispatch(std::optional<int64_t> message, bool retry);
     void wireEngineObservers();
+    void buildProgressButton(nuski::ui::FlexBox& toolbar);
+    void buildDeliveryView(nuski::ui::FlexBox& parent);
+    void showProgress(bool expanded);
+    void startProgress();
+    void updateProgress();
+    void finishProgress(const cli::BatchDispatchSummary& summary);
+    using DeliveryEvent = std::variant<cli::ReportProgress, cli::BatchDispatchSummary>;
+    void enqueueDelivery(DeliveryEvent event);
+    void applyDeliveryEvents(std::vector<DeliveryEvent> events);
 
     void scheduleCoalescedFlush();
     void onCoalescePosted();
@@ -144,7 +164,7 @@ private:
     void toggleIgnoreMessage(int64_t msg_id);
     void showUndoBanner(std::string text);
     void dismissUndoBanner();
-    void forgetIgnoredMessage(int64_t msg_id);
+    void removeMessageFromUndo(int64_t msg_id);
 
     cli::EngineFacade& engine_;
     nuski::EventLoop& loop_;
@@ -161,13 +181,22 @@ private:
     nuski::ui::Button* resume_failed_btn_ = nullptr;
     nuski::ui::Button* send_batch_btn_ = nullptr;
     nuski::ui::Button* sending_button_ = nullptr;
+    DeliveryView* delivery_ = nullptr;
+    nuski::ui::Button* edit_source_btn_ = nullptr;
+    nuski::ui::Label* smtp_label_ = nullptr;
+    nuski::ui::Button* progress_btn_ = nullptr;
+    bool progress_running_ = false;
+    bool progress_expanded_ = false;
     std::string dispatch_hint_;
     nuski::ui::FlexBox* workflow_ = nullptr;
     nuski::ui::StatusPill* workflow_badge_ = nullptr;
     nuski::ui::Label* workflow_hint_ = nullptr;
     nuski::ui::Button* workflow_action_ = nullptr;
     nuski::ui::ProgressBar* workflow_progress_ = nullptr;
-    enum class NextStep { None, AllMessages, Smtp, Report, Transcript, Hops };
+    enum class NextStep { None, AllMessages, Smtp, Report, Transcript, Hops, Form };
+    nuski::ui::Button *previous_form_ = nullptr, *next_form_ = nullptr;
+    std::optional<core::ReportFormLink> suggested_form_;
+    std::vector<core::ReportFormLink> delivery_forms_;
     NextStep next_step_ = NextStep::None;
     std::optional<cli::IntakeProgress> import_start_;
     nuski::ui::FlexBox* undo_banner_ = nullptr;
@@ -190,13 +219,18 @@ private:
         std::optional<store::Store::WhitelistRecord> previous;
     };
 
+    struct UndoArchive {
+        std::vector<int64_t> ids;
+        bool archived;
+    };
+
     std::vector<int64_t> smtp_profile_ids_;
     std::size_t resumable_targets_total_ = 0;
     std::size_t selected_smtp_index_ = 0;
     std::optional<int64_t> selected_msg_id_;
     std::optional<core::RowSummary> last_inspected_summary_;
     std::string last_suppressed_contact_;
-    std::variant<std::monostate, UndoSuppressionState, UndoMessages> last_action_;
+    std::variant<std::monostate, UndoSuppressionState, UndoMessages, UndoArchive> last_action_;
     bool syncing_auto_send_ = false;
     bool dry_run_dispatch_ = false;
     bool select_newest_on_next_snapshot_ = false;
@@ -208,6 +242,7 @@ private:
     std::mutex pending_mu_;
     std::optional<std::vector<core::RowSummary>> pending_rows_;
     std::vector<std::string> pending_transcript_lines_;
+    std::vector<DeliveryEvent> pending_delivery_;
     std::atomic<bool> flush_scheduled_{false};
     nuski::Clock::Time last_flush_time_{-100};
     nuski::EventLoop::TimerId coalesce_timer_{0};

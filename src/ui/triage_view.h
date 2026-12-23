@@ -70,6 +70,8 @@ public:
     static constexpr std::string_view kFilterHold = "filter:hold";
     static constexpr std::string_view kFilterReported = "filter:reported";
     static constexpr std::string_view kFilterFailed = "filter:failed";
+    static constexpr std::string_view kFilterForms = "filter:forms";
+    static constexpr std::string_view kFilterArchived = "filter:archived";
     static constexpr std::string_view kFilterIgnored = "filter:ignored";
 
     TriageView();
@@ -98,6 +100,7 @@ public:
     nuski::Signal<int64_t> whitelistRequested;
     nuski::Signal<int64_t> deleteRequested;
     nuski::Signal<int64_t> toggleApproveHoldRequested;
+    nuski::Signal<> archiveRequested;
     nuski::Signal<std::string> filterChanged;
 
 private:
@@ -106,6 +109,7 @@ private:
 
     nuski::ui::TreeView* filter_tree_ = nullptr;
     QueueTableView* queue_table_ = nullptr;
+    nuski::ui::Button* archive_btn_ = nullptr;
     nuski::ui::Label* queue_header_label_ = nullptr;
 
     std::vector<core::RowSummary> all_rows_;

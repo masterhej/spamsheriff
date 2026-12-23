@@ -921,6 +921,7 @@ bool EngineFacade::initialize(std::string* error) {
     (void)url_extractor_.loadDefaultBenignDomains();
     (void)esp_engine_.loadDefaults();
     (void)policy_engine_.loadDefaults();
+    curated_portals_ = dispatch::WebformDossierExporter::loadCuratedPortalUrls();
 
     // 2. Open split WAL Store and recover crash-orphaned SENDING outbox rows on startup
     if (!store_.open(data_dir_, error)) {
@@ -4020,14 +4021,17 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             (void)store_.upsertCampaign(mc);
         }
 
+        core::RowSummary row;
         for (const auto& et : policy_out.targets) {
             core::TargetRecord tr = et.record;
             tr.msg_id = msg_id;
             tr.cluster_id = cluster_res.canonical_cluster_id;
-            (void)store_.insertTarget(tr);
+            if (auto id = store_.insertTarget(tr)) {
+                tr.id = *id;
+                appendReportForm(row.forms, tr);
+            }
         }
 
-        core::RowSummary row;
         row.msg_id = msg_id;
         row.cluster_id = msg_rec.cluster_id;
         row.arrived_at = msg_rec.arrived_at;
@@ -4145,7 +4149,20 @@ static bool validMailbox(std::string_view address) {
 
 bool EngineFacade::canDispatchMessage(int64_t msg_id) const {
     const auto msg = store_.getMessageById(msg_id);
-    return msg && msg->state != core::MessageState::Ignored;
+    return msg && !msg->archived && msg->state != core::MessageState::Ignored;
+}
+
+bool EngineFacade::setMessagesArchived(const std::vector<int64_t>& ids, bool archived, std::string* error) {
+    if (ids.empty()) return true;
+    if (!store_.setMessagesArchived(ids, archived, error)) return false;
+    {
+        std::lock_guard lock(rows_mu_);
+        for (const auto id : ids) {
+            if (auto it = row_summaries_.find(id); it != row_summaries_.end()) it->second.archived = archived;
+        }
+    }
+    notifyRowsChanged();
+    return true;
 }
 
 bool EngineFacade::ignoreMessage(int64_t msg_id, std::string_view reason, std::string* error) {
@@ -4158,6 +4175,11 @@ bool EngineFacade::ignoreMessageImpl(int64_t msg_id, std::string_view reason, st
     std::vector<int64_t> skipped;
     if (!store_.stateTransaction(
             [&] {
+                const auto msg = store_.getMessageById(msg_id);
+                if (!msg || msg->archived) {
+                    if (error) *error = "Restore archived messages before changing their decisions.";
+                    return false;
+                }
                 for (const auto& t : store_.listTargetsForMessage(msg_id)) {
                     bool active =
                         t.decision_state == DecisionState::Queued || t.decision_state == DecisionState::Sending;
@@ -4210,7 +4232,7 @@ bool EngineFacade::unignoreMessage(int64_t msg_id, std::string* error) {
     if (!store_.stateTransaction(
             [&] {
                 const auto msg = store_.getMessageById(msg_id);
-                if (!msg || msg->state != MessageState::Ignored) {
+                if (!msg || msg->archived || msg->state != MessageState::Ignored) {
                     if (error) *error = "message is missing or not ignored";
                     return false;
                 }
@@ -4457,7 +4479,7 @@ WhitelistMessageResult EngineFacade::whitelistMessage(int64_t msg_id, std::strin
     if (!ignoreMessageImpl(msg_id, reason, &result.error, &result)) return result;
     result.ignored_msg_ids.push_back(msg_id);
     for (const auto& msg : store_.listMessages(INT64_MAX)) {
-        if (msg.id == msg_id || msg.state == core::MessageState::Ignored ||
+        if (msg.id == msg_id || msg.archived || msg.state == core::MessageState::Ignored ||
             msg.state == core::MessageState::Reported)
             continue;
         const auto sender = senderFor(msg);
@@ -4511,7 +4533,8 @@ void EngineFacade::approveTarget(int64_t target_id) {
     }
     using core::DecisionState;
     const auto state = target->decision_state;
-    if (protectedDecision(state) || hasProtectedOutbox(target_id)) return;
+    const auto message = store_.getMessageById(target->msg_id);
+    if (!message || message->archived || protectedDecision(state) || hasProtectedOutbox(target_id)) return;
     if (state == DecisionState::Suppressed && isContactPermanentlySuppressed(target->abuse_contact)) {
         const auto domain = contactDomain(target->abuse_contact);
         (void)store_.removeSuppression(target->abuse_contact);
@@ -4520,7 +4543,7 @@ void EngineFacade::approveTarget(int64_t target_id) {
     }
     if (store_.stateTransaction([&] {
             const auto msg = store_.getMessageById(target->msg_id);
-            if (!msg || hasProtectedOutbox(target_id) ||
+            if (!msg || msg->archived || hasProtectedOutbox(target_id) ||
                 !store_.updateTargetDecision(target_id, DecisionState::Approved))
                 return false;
             return msg->state != core::MessageState::Ignored ||
@@ -4541,6 +4564,7 @@ void EngineFacade::holdTarget(int64_t target_id, std::string reason) {
     if (!target.has_value()) {
         return;
     }
+    if (!canDispatchMessage(target->msg_id)) return;
     JsonValue::Object root = targetReasons(target->reasons_json);
     root["operator_hold_reason"] = JsonValue(core::sanitizeUtf8(reason));
     const std::string reasons_json = JsonValue(std::move(root)).serialize();
@@ -4611,6 +4635,15 @@ void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional
     } catch (...) {
         failed();
     }
+}
+
+void EngineFacade::notifyReportProgress(const core::TargetRecord& target, core::ReportStage stage, bool digest) {
+    decltype(EngineObservers::on_report_progress) cb;
+    {
+        std::lock_guard guard(observers_mu_);
+        cb = observers_.on_report_progress;
+    }
+    if (cb) cb({target.id, target.msg_id, target.abuse_contact, target.role, stage, digest});
 }
 
 void EngineFacade::notifyBatchComplete(const BatchDispatchSummary& summary) {
@@ -5055,6 +5088,32 @@ std::string EngineFacade::reportPortal(const core::TargetRecord& target) const {
     return op ? op->webform_url : std::string{};
 }
 
+bool EngineFacade::needsReportForm(const core::TargetRecord& target) const {
+    using enum core::DecisionState;
+    const auto state = target.decision_state;
+    if (state == Rejected) return true;
+    if (target.contact_kind == core::ContactKind::WebformDossier) {
+        return state == Draft || state == ReviewHold || state == Approved;
+    }
+    // On later messages, a known hard bounce presents as Suppressed. An
+    // operator block, cooldown or an uncertain delivery is not a form prompt.
+    if (state != Suppressed) return false;
+    std::lock_guard lock(config_mu_);
+    return bounced_mailboxes_.contains(core::toLowerAscii(target.abuse_contact));
+}
+
+void EngineFacade::appendReportForm(
+    std::vector<core::ReportFormLink>& forms, const core::TargetRecord& target) const {
+    if (!needsReportForm(target)) return;
+    auto url = reportPortal(target);
+    if (!dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl(url, curated_portals_)) return;
+    const auto* op = reportOperator(target);
+    auto provider = op ? op->name : target.operator_name;
+    if (provider.empty()) provider = url.substr(8, url.find('/', 8) - 8);
+    forms.push_back({target.msg_id, target.id, std::move(provider), std::move(url),
+                     target.decision_state == core::DecisionState::Rejected});
+}
+
 const forensics::VerifiedOperatorEntry* EngineFacade::reportOperator(const core::TargetRecord& target) const {
     return policy_engine_.findVerifiedOperator(target.abuse_contact, {}, 0U);
 }
@@ -5080,7 +5139,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
     std::size_t written = 0U;
     const auto messages = store_.listMessages(5000);
     for (const auto& msg : messages) {
-        if (msg.state == core::MessageState::Ignored) continue;
+        if (msg.archived || msg.state == core::MessageState::Ignored) continue;
         const auto targets = store_.listTargetsForMessage(msg.id);
         for (const auto& t : targets) {
             if (!isEligibleForArfDraft(t.decision_state)) {
@@ -5172,7 +5231,9 @@ bool EngineFacade::runBatch(
         return list;
     };
 
+    using Stage = core::ReportStage;
     auto appendSkippedResult = [&](const core::TargetRecord& target, std::string detail) {
+        notifyReportProgress(target, Stage::Skipped);
         ++summary.skipped_count;
         if (results_out == nullptr) {
             return;
@@ -5300,9 +5361,10 @@ bool EngineFacade::runBatch(
     const int64_t now_utc = effectiveNowUtc();
     const std::string mail_from = resolveReporterFromEmail(profile->id);
 
+    for (const auto& t : approved) notifyReportProgress(t, Stage::Preparing);
     for (const auto& t : approved) {
         if (t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty()) {
-            ++summary.skipped_count;
+            appendSkippedResult(t, "no email recipient");
             continue;
         }
         if (isContactPermanentlySuppressed(t.abuse_contact)) {
@@ -5411,6 +5473,7 @@ bool EngineFacade::runBatch(
         if (outbox_id.has_value()) {
             prepared_arfs[*outbox_id] = arf;
             targets_by_outbox[*outbox_id] = {t};
+            notifyReportProgress(t, Stage::Queued);
             (void)store_.updateTargetDecision(t.id, core::DecisionState::Queued);
             updateRowSummaryForMessage(t.msg_id);
         } else {
@@ -5482,7 +5545,7 @@ bool EngineFacade::runBatch(
                 [&] {
                     for (const auto& t : group.targets) {
                         if (!canDispatchMessage(t.msg_id)) {
-                            enq_err = "digest member deleted or ignored";
+                            enq_err = "digest member deleted, ignored or archived";
                             return false;
                         }
                         if (!store_.updateTargetDecision(t.id, core::DecisionState::Queued, std::nullopt,
@@ -5509,6 +5572,7 @@ bool EngineFacade::runBatch(
         prepared_arfs[*outbox_id] = digest_arf;
         targets_by_outbox[*outbox_id] = group.targets;
         for (const auto& t : group.targets) {
+            notifyReportProgress(t, Stage::Queued, true);
             updateRowSummaryForMessage(t.msg_id);
         }
     }
@@ -5548,7 +5612,10 @@ bool EngineFacade::runBatch(
                     targets_by_outbox[claimed.id] = {target};
                 }
 
-                for (const auto& sending_target : targets_by_outbox[claimed.id]) {
+                const auto& members = targets_by_outbox.at(claimed.id);
+                const bool digest = claimed.dedup_key.starts_with("digest:");
+                for (const auto& sending_target : members) {
+                    notifyReportProgress(sending_target, Stage::Connecting, digest);
                     (void)store_.updateTargetDecision(sending_target.id, core::DecisionState::Sending);
                     updateRowSummaryForMessage(sending_target.msg_id);
                 }
@@ -5562,6 +5629,9 @@ bool EngineFacade::runBatch(
                 sreq.rfc5322_message = std::move(arf.rfc5322_message);
                 sreq.requires_8bitmime = arf.requires_8bitmime;
                 sreq.tls_override = options_.smtp_tls_override;
+                sreq.on_stage = [this, members, digest](Stage stage) {
+                    for (const auto& t : members) notifyReportProgress(t, stage, digest);
+                };
                 sreq.on_transcript_line = [this](std::string_view line) {
                     emitTranscriptLine(std::string(line));
                 };
@@ -5609,12 +5679,27 @@ bool EngineFacade::runBatch(
             : smtp_res.final_state;
 
         const auto count = std::max<std::size_t>(1, affected_targets.size());
+        Stage outcome = Stage::Skipped;
         switch (final_state) {
-            case core::DecisionState::Accepted: summary.sent_count += count; break;
-            case core::DecisionState::Deferred: summary.deferred_count += count; break;
-            case core::DecisionState::Rejected: summary.rejected_count += count; break;
-            case core::DecisionState::DeliveryUnknown: summary.delivery_unknown_count += count; break;
-            default: summary.skipped_count += count; break;
+            case core::DecisionState::Accepted:
+                summary.sent_count += count;
+                outcome = Stage::Accepted;
+                break;
+            case core::DecisionState::Deferred:
+                summary.deferred_count += count;
+                outcome = Stage::Deferred;
+                break;
+            case core::DecisionState::Rejected:
+                summary.rejected_count += count;
+                outcome = Stage::Rejected;
+                break;
+            case core::DecisionState::DeliveryUnknown:
+                summary.delivery_unknown_count += count;
+                outcome = Stage::Unconfirmed;
+                break;
+            default:
+                summary.skipped_count += count;
+                break;
         }
         {
             std::lock_guard<std::mutex> guard(cooldown_mu_);
@@ -5623,6 +5708,7 @@ bool EngineFacade::runBatch(
 
         std::vector<int64_t> affected_msg_ids;
         for (const auto& target : affected_targets) {
+            notifyReportProgress(target, outcome, affected_targets.size() > 1);
             (void)store_.updateTargetDecision(target.id, final_state);
             if (std::find(affected_msg_ids.begin(), affected_msg_ids.end(), target.msg_id) == affected_msg_ids.end()) {
                 affected_msg_ids.push_back(target.msg_id);
@@ -5685,6 +5771,7 @@ bool EngineFacade::runBatch(
                 t->decision_state == core::DecisionState::DeliveryUnknown) continue;
             if (!store_.updateTargetDecision(id, core::DecisionState::Deferred, std::nullopt, error)) return false;
             messages.insert(t->msg_id);
+            notifyReportProgress(*t, Stage::Deferred);
             ++summary.deferred_count;
         }
         for (auto msg_id : messages) {
@@ -6387,14 +6474,18 @@ void EngineFacade::refreshConfigCachesFromStore() {
     auto ids = store_.listUserIdentities();
     auto sups = store_.listSuppressions();
     std::unordered_set<std::string> sup_set;
+    std::unordered_set<std::string> bounced;
     sup_set.reserve(sups.size());
     for (const auto& s : sups) {
-        sup_set.insert(core::toLowerAscii(s.contact_or_domain));
+        auto key = core::toLowerAscii(s.contact_or_domain);
+        if (s.kind == "hard_bounce_5_1_x" || s.kind == "smtp_51x") bounced.insert(key);
+        sup_set.insert(std::move(key));
     }
     std::lock_guard<std::mutex> lock(config_mu_);
     cached_mailhosts_ = std::move(mhs);
     cached_identities_ = std::move(ids);
     cached_suppressions_ = std::move(sup_set);
+    bounced_mailboxes_ = std::move(bounced);
 }
 
 void EngineFacade::hydrateStateFromStore() {
@@ -6433,7 +6524,9 @@ void EngineFacade::hydrateStateFromStore() {
         metadata.emplace(msg.id, std::move(sender));
         row.injection_ip = msg.injection_ip;
         row.state = msg.state;
+        row.archived = msg.archived;
         for (const auto& t : targets) {
+            appendReportForm(row.forms, t);
             if (t.contact_kind == core::ContactKind::WebformDossier) {
                 ++row.portal_count;
                 if (t.decision_state == core::DecisionState::ReviewHold ||
@@ -6485,7 +6578,7 @@ void EngineFacade::hydrateStateFromStore() {
 
 void EngineFacade::persistMessageStateAfterDispatch(int64_t msg_id) {
     auto msg = store_.getMessageById(msg_id);
-    if (!msg || msg->state == core::MessageState::Ignored) {
+    if (!msg || msg->archived || msg->state == core::MessageState::Ignored) {
         return;
     }
     const auto targets = store_.listTargetsForMessage(msg_id);
@@ -6545,7 +6638,9 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     uint32_t sent_count = 0;
     uint32_t sending_count = 0;
     uint32_t failed_count = 0;
+    std::vector<core::ReportFormLink> forms;
     for (const auto& t : targets) {
+        appendReportForm(forms, t);
         if (t.contact_kind == core::ContactKind::WebformDossier) {
             ++portal_count;
             if (t.decision_state == core::DecisionState::ReviewHold ||
@@ -6587,6 +6682,8 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     row.arrived_at = msg->arrived_at;
     row.subject_utf8 = msg->subject_utf8;
     row.injection_ip = msg->injection_ip;
+    row.archived = msg->archived;
+    row.forms = std::move(forms);
     row.target_count = email_target_count;
     row.portal_count = portal_count;
     row.approved_count = approved_count;

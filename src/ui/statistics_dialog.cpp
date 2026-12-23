@@ -255,7 +255,7 @@ public:
         status_->semanticId = "statistics/status";
         status_->allowElide = true;
         status_->flexGrow = 1;
-        export_ = &buttonBar.emplace<Button>("Export PDF...", ButtonVariant::Primary);
+        export_ = &buttonBar.emplace<Button>("Export PDF", ButtonVariant::Primary);
         export_->semanticId = "statistics/export";
         export_->tooltip = "Export all rankings for this period. Search only filters the current list.";
         keep(export_->clicked.connect(weak, &StatisticsDialog::save));
@@ -282,8 +282,8 @@ private:
         refresh_->states.enabled = false;
         export_->states.enabled = false;
         period_->states.enabled = false;
-        status("Reading saved messages...");
-        overview_->accessibleName = "Reading saved messages...";
+        status("Reading saved messages");
+        overview_->accessibleName = "Reading saved messages";
         const auto weak = nuski::WeakRef<StatisticsDialog>(*this);
         if (!engine_.requestStatistics(stop_.get_token(), [weak, poster = poster_](stats::Snapshot data) {
             poster.post(weak, [data = std::move(data)](StatisticsDialog& d) mutable {
@@ -360,7 +360,7 @@ private:
         if (!filename || filename->empty()) return;
         auto path = core::utf8ToPath(*filename);
         if (core::toLowerAscii(core::pathToUtf8(path.extension())) != ".pdf") path += ".pdf";
-        status("Writing PDF...");
+        status("Writing PDF");
         export_->states.enabled = refresh_->states.enabled = false;
         saving_ = true;
         const auto weak = nuski::WeakRef<StatisticsDialog>(*this);

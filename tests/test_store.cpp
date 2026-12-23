@@ -1539,6 +1539,10 @@ void testSplitSqliteStoreAndDispatchLock() {
                 CHECK(!store.manualOverrideOutboxState(*sm_id, DecisionState::Rejected, "not terminal", &err));
                 // Allowed Draft -> ReviewHold -> Queued
                 CHECK(store.updateOutboxState(*sm_id, DecisionState::ReviewHold, 0, "", 0, &err));
+                CHECK(store.setMessagesArchived({tgt.msg_id}, true, &err));
+                CHECK(store.getMessageById(tgt.msg_id)->archived);
+                CHECK(!store.updateOutboxState(*sm_id, DecisionState::Queued, 0, "", 0, &err));
+                CHECK(store.setMessagesArchived({tgt.msg_id}, false, &err));
                 CHECK(store.updateOutboxState(*sm_id, DecisionState::Queued, 0, "", 0, &err));
                 // Disallowed Queued -> Accepted directly, Queued -> Sending via updateOutboxState,
                 // and manual override from non-terminal Queued
@@ -1576,7 +1580,13 @@ void testSplitSqliteStoreAndDispatchLock() {
         auto pending = o1;
         pending.arf_message_id = "<pending@reports.example>";
         pending.redacted_transcript = "queued";
+        CHECK(store.setMessagesArchived({tgt.msg_id}, true, &err));
+        CHECK(!store.enqueueOutbox(pending, &err));
+        CHECK(err.find("archived") != std::string::npos);
+        CHECK(store.setMessagesArchived({tgt.msg_id}, false, &err));
         const auto pending_id = store.enqueueOutbox(pending, &err);
+        CHECK(!store.setMessagesArchived({tgt.msg_id}, true, &err));
+        CHECK(!store.getMessageById(tgt.msg_id)->archived);
         CHECK(pending_id.has_value());
         CHECK(!store.deleteMessage(tgt.msg_id, &err) && !err.empty());
         CHECK(store.getTargetById(*target_id).has_value());

@@ -1,4 +1,5 @@
 #include "ui/paste_drawer.h"
+#include "parser/ingest_splitter.h"
 
 #include <utility>
 
@@ -30,7 +31,8 @@ PasteDrawer::PasteDrawer()
     auto& edit = body.emplace<nuski::ui::TextEdit>();
     edit.semanticId = "paste_drawer/editor";
     edit.accessibleName = "Raw Email Source";
-    edit.placeholder = "Paste the original email, including the headers and body...";
+    edit.placeholder = "Paste the original email, including the headers and body";
+    edit.sensitiveData = true;
     edit.monospace = true;
     edit.wordWrap = true;
     edit.flexGrow = 1.f;
@@ -64,7 +66,7 @@ PasteDrawer::PasteDrawer()
             const bool has_text = text.find_first_not_of(" \t\r\n") != std::string::npos;
             self.ingest_btn_->states.enabled = has_text;
             self.status_label_->accessibleName = !has_text ? "Waiting for email source."
-                : text.find(':') == std::string::npos || text.find_first_of("\r\n") == std::string::npos
+                : !parser::looksLikeEmailSource(text)
                     ? "Headers may be missing. Copy the full original for better results."
                     : "Ready to analyze. You can review the recipients in the Report tab.";
         }));
@@ -77,7 +79,7 @@ PasteDrawer::PasteDrawer()
 }
 
 void PasteDrawer::showClipboardHint() {
-    status_label_->accessibleName = "No email headers found on the clipboard. Paste the full source here.";
+    status_label_->accessibleName = "No clipboard text available. Copy the original email, then paste it here.";
 }
 
 void PasteDrawer::submitCurrent() {

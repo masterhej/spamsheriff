@@ -1145,11 +1145,25 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
         }
     }
 
-    // Clicking Paste Clipboard with raw email ingests immediately without opening modal!
-    h.ctx->copy(buildSyntheticSpamEmail(21, "Clipboard OneClick"));
-    if (auto* clip_btn = h.shell->find("toolbar/paste_clipboard")) {
-        clickWidget(*h.ctx, *h.shell, *clip_btn);
+    // The one-click path keeps ambiguous input available for correction.
+    auto* clipboard = h.shell->find("toolbar/paste_clipboard");
+    CHECK(clipboard && clipboard->accessibleName == "Paste Clipboard");
+    if (!clipboard) return;
+    for (const std::string text : {"", "https://mail.example/\nordinary text with a colon: in it"}) {
+        h.ctx->copy(text);
+        clickWidget(*h.ctx, *h.shell, *clipboard);
+        auto* drawer = dynamic_cast<ui::PasteDrawer*>(h.shell->top());
+        CHECK(drawer && drawer->editor().text() == text);
+        if (!drawer) return;
+        CHECK(h.shell->find("paste_drawer/ingest")->states.enabled == !text.empty());
+        const auto& hint = h.shell->find("paste_drawer/status")->accessibleName;
+        CHECK(hint.find(text.empty() ? "No clipboard text" : "Headers may be missing") != std::string::npos);
+        drawer->reject();
+        h.ctx->flushDeferred();
     }
+    CHECK(h.shell->triageView().queueTable().rowCount() == 1U);
+    h.ctx->copy("\xef\xbb\xbf" + buildSyntheticSpamEmail(21, "Clipboard OneClick"));
+    clickWidget(*h.ctx, *h.shell, *clipboard);
     CHECK(h.shell->top() == nullptr);
     CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
     pumpHeadless(h.loop, 60);
@@ -1192,13 +1206,9 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
         spawned_argv = argv;
         return 0;
     });
-    auto* open_btn = h.shell->find("inspector/targets/open_portal");
-    CHECK(open_btn != nullptr);
-    if (open_btn != nullptr) {
-        clickWidget(*h.ctx, *h.shell, *open_btn);
-        // Email contact is not a curated https:// portal -> must NOT spawn
-        CHECK(spawned_argv.empty());
-    }
+    auto* inline_form = h.shell->find("inspector/targets/open_form_0");
+    CHECK(inline_form && !inline_form->visible);
+    CHECK(spawned_argv.empty());
 
     // Inject a detail with curated portal URL to verify openCuratedPortal succeeds cleanly
     auto detail = h.engine->getMessageDetail(*h.shell->triageView().queueTable().selectedMessageId());
@@ -1207,11 +1217,12 @@ void testInspectorTabsAndPortals(const nuski::gfx::FontFace& font) {
         detail->targets.front().abuse_contact = "https://abuse.curated.example/report";
         detail->targets.front().contact_kind = core::ContactKind::WebformDossier;
         insp.setMessageDetail(*detail);
-        if (open_btn != nullptr) {
-            clickWidget(*h.ctx, *h.shell, *open_btn);
-            CHECK(spawned_argv.size() == 2U);
-            CHECK(spawned_argv[1] == "https://abuse.curated.example/report");
-        }
+        CHECK(inline_form && inline_form->visible && inline_form->states.enabled);
+        click("inspector/targets/open_form_0");
+        CHECK(spawned_argv.size() == 2U && spawned_argv.back() == "https://abuse.curated.example/report");
+        CHECK(h.shell->find("form/open") && h.shell->find("form/open")->accessibleName == "Reopen form");
+        click("form/done");
+        h.ctx->flushDeferred();
         spawned_argv.clear();
         click("inspector/targets/form_fields");
         assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "form/portal");
@@ -1504,6 +1515,215 @@ void testUiEngineIntegrationFixes(const nuski::gfx::FontFace& font) {
     }
 }
 
+void testDirectReportForms(const nuski::gfx::FontFace& font) {
+    using core::ContactKind;
+    using core::DecisionState;
+    TestHarness h("direct_forms", font);
+    auto& shell = *h.shell;
+    auto& inspector = shell.inspectorTabs();
+    auto& engine = *h.engine;
+    auto& triage = shell.triageView();
+    for (int i : {71, 72}) {
+        engine.ingestRawBytes(buildSyntheticSpamEmail(i, "Report form"), core::IngestSource::Cli);
+    }
+    CHECK(engine.waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    const auto rows = engine.listRowSummaries();
+    if (rows.size() != 2U) { CHECK(false); return; }
+    const auto msg_id = rows[0].msg_id;
+    const auto targets = engine.listTargetsForMessage(msg_id);
+    if (targets.empty()) { CHECK(false); return; }
+    auto add = [&](std::string address, ContactKind kind, DecisionState state) {
+        core::TargetRecord target;
+        target.msg_id = msg_id;
+        target.contact_kind = kind;
+        target.abuse_contact = std::move(address);
+        target.decision_state = state;
+        target.role = core::TargetRole::HostingProvider;
+        return engine.store().insertTarget(target).value_or(0);
+    };
+    const std::string cloudflare = "https://abuse.cloudflare.com/";
+    const std::string porkbun = "https://porkbun.com/abuse";
+    const auto cf_id = add(cloudflare, ContactKind::WebformDossier, DecisionState::Draft);
+    const auto pb_id = add(porkbun, ContactKind::WebformDossier, DecisionState::Draft);
+    CHECK(cf_id && pb_id);
+    CHECK(add("abuse@digitalocean.com", ContactKind::EmailArf, DecisionState::Deferred));
+    CHECK(add("abuse@digitalocean.com", ContactKind::EmailArf, DecisionState::DeliveryUnknown));
+    CHECK(add("abuse@unknown.example", ContactKind::EmailArf, DecisionState::Rejected));
+    CHECK(add("https://not-the-provider.example/", ContactKind::WebformDossier, DecisionState::Draft));
+    engine.suppressContact("abuse@ovh.net", "operator", "Manual suppression");
+    CHECK(add("abuse@ovh.net", ContactKind::EmailArf, DecisionState::Suppressed));
+    engine.holdTarget(targets[0].id, "Manual test");
+    pumpHeadless(h.loop, 60);
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterForms));
+    CHECK(triage.queueTable().rowCount() == 1U);
+    CHECK(triage.queueTable().selectedMessageId() == msg_id);
+    CHECK(triage.queueTable().selectedSummary()->forms.size() == 2U);
+    CHECK(shell.find("workflow/action")->accessibleName == "Open form");
+    CHECK(shell.find("workflow/state")->accessibleName == "Form 1 of 2");
+    CHECK(inspector.selectedTarget()->id == cf_id);
+    CHECK(inspector.retryFailedButton().visible);
+    for (int i = 0; i <= 7; ++i) {
+        auto* shortcut = shell.find("inspector/targets/open_form_" + std::to_string(i));
+        CHECK(shortcut && shortcut->visible == (i == 1 || i == 2));
+    }
+    auto click = [&](const char* id) {
+        auto* widget = shell.find(id);
+        CHECK(widget && widget->visible && widget->states.enabled);
+        if (widget) clickWidget(*h.ctx, shell, *widget);
+        h.ctx->flushDeferred();
+    };
+    std::vector<std::string> opened;
+    bool fail = false;
+    inspector.setPortalSpawnOverride([&](const std::vector<std::string>& argv) {
+        CHECK(argv.size() == 2);
+        opened.push_back(argv.back());
+        return fail ? 1 : 0;
+    });
+    assertAuditsPass(shell, *h.ctx, 1024, 680, "forms/with_retry");
+    click("workflow/next_form");
+    CHECK(opened.empty());
+    CHECK(shell.find("workflow/state")->accessibleName == "Form 2 of 2");
+    CHECK(inspector.selectedTarget()->id == pb_id);
+    CHECK(shell.find("workflow/hint")->accessibleName.find("Porkbun") != std::string::npos);
+    click("workflow/action");
+    CHECK(opened.size() == 1 && opened.back() == porkbun);
+    if (!shell.top()) { CHECK(false); return; }
+    CHECK(shell.find("form/provider")->accessibleName.find("Porkbun") != std::string::npos);
+    CHECK(shell.find("form/copy/description"));
+    click("form/done");
+    fail = true;
+    click("inspector/targets/open_form_1");
+    CHECK(inspector.selectedTarget()->id == cf_id);
+    CHECK(opened.size() == 2 && opened.back() == cloudflare);
+    if (!shell.top()) { CHECK(false); return; }
+    CHECK(shell.find("form/provider")->accessibleName.find("Cloudflare") != std::string::npos);
+    assertAuditsPass(shell, *h.ctx, 1024, 680, "forms/browser_unavailable");
+    click("form/copy_link");
+    CHECK(h.ctx->paste() == cloudflare);
+    fail = false;
+    click("form/open");
+    CHECK(opened.size() == 3 && opened.back() == cloudflare);
+    CHECK(!shell.find("form/copy_link")->visible);
+    click("form/done");
+    CHECK(engine.store().getTargetById(cf_id)->decision_state == DecisionState::Draft);
+    CHECK(engine.setMessagesArchived({msg_id}, true));
+    pumpHeadless(h.loop, 60);
+    CHECK(triage.queueTable().rowCount() == 0);
+    CHECK(shell.find("workflow/action")->accessibleName != "Open form");
+}
+
+void testBulkArchive(const nuski::gfx::FontFace& font) {
+    using core::DecisionState;
+    TestHarness h("bulk_archive", font);
+    auto& shell = *h.shell;
+    auto& triage = shell.triageView();
+    auto& table = triage.queueTable();
+    auto& engine = *h.engine;
+    auto& db = engine.store();
+    for (int i = 1; i <= 8; ++i) {
+        engine.ingestRawBytes(buildSyntheticSpamEmail(60 + i, "Bulk archive"), core::IngestSource::Cli);
+    }
+    CHECK(engine.waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    const auto rows = engine.listRowSummaries();
+    CHECK(rows.size() == 8U);
+    if (rows.size() != 8U) return;
+    std::vector<int64_t> registrar;
+    for (int i : {0, 1}) {
+        auto targets = db.listTargetsForMessage(rows[i].msg_id);
+        if (targets.empty()) { CHECK(false); return; }
+        auto t = targets.front();
+        t.id = 0;
+        t.abuse_contact = "abuse@registrar.example";
+        t.role = core::TargetRole::Registrar;
+        t.decision_state = DecisionState::Deferred;
+        auto id = db.insertTarget(t);
+        CHECK(id);
+        if (!id) return;
+        registrar.push_back(*id);
+        t.abuse_contact = "abuse@host.example";
+        t.decision_state = DecisionState::Accepted;
+        t.role = core::TargetRole::HostingProvider;
+        CHECK(db.insertTarget(t));
+        engine.approveTarget(targets.front().id);
+    }
+    pumpHeadless(h.loop, 60);
+    shell.refreshNow();
+    CHECK(engine.resumableTargetCount() == 2U);
+    auto click = [&](const char* id) {
+        auto* w = shell.find(id);
+        CHECK(w && w->visible && w->states.enabled);
+        if (w) clickWidget(*h.ctx, shell, *w);
+        h.ctx->flushDeferred();
+    };
+    CHECK(table.rowCount() == 8U);
+    table.selectMessageId(table.visibleSummaries().front().msg_id);
+    click("triage/archive");
+    assertAuditsPass(shell, *h.ctx, 1024, 680, "archive/select");
+    click("archive/clear");
+    CHECK(!shell.find("archive/confirm")->states.enabled);
+    click("archive/row/1");
+    click("archive/next");
+    click("archive/row/0");
+    CHECK(shell.find("archive/confirm")->accessibleName == "Archive (2)");
+    click("archive/previous");
+    CHECK(shell.find("archive/row/1")->states.checked);
+    click("archive/cancel");
+    CHECK(table.rowCount() == 8U);
+    click("triage/archive");
+    click("archive/partial");
+    CHECK(shell.find("archive/confirm")->accessibleName == "Archive (2)");
+    click("archive/confirm");
+    CHECK(!shell.top());
+    CHECK(table.rowCount() == 6U);
+    CHECK(db.getMessageById(rows[0].msg_id)->archived);
+    CHECK(engine.resumableTargetCount() == 0U);
+    CHECK(!shell.resumeFailedButton().visible);
+    CHECK(db.getTargetById(registrar[0])->decision_state == DecisionState::Deferred);
+    engine.approveTarget(registrar[0]);
+    CHECK(db.getTargetById(registrar[0])->decision_state == DecisionState::Deferred);
+    CHECK(shell.undoLastAction());
+    CHECK(table.rowCount() == 8U && engine.resumableTargetCount() == 2U);
+
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterFailed));
+    CHECK(table.rowCount() == 2U);
+    click("triage/archive");
+    click("archive/all");
+    click("archive/confirm");
+    CHECK(table.rowCount() == 0U);
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterAll));
+    CHECK(table.rowCount() == 6U);
+    click("triage/archive");
+    click("archive/all");
+    click("archive/confirm");
+    CHECK(table.rowCount() == 0U);
+    CHECK(!shell.find("toolbar/send_batch")->states.enabled);
+    std::vector<cli::DispatchItemResult> results;
+    CHECK(engine.resumeFailedBatchSync(0, true, true, &results));
+    CHECK(results.empty());
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterArchived));
+    CHECK(table.rowCount() == 8U);
+    CHECK(table.cellText(0, 1) == "ARCHIVED");
+    CHECK(!shell.inspectorTabs().sendReportsButton().states.enabled);
+    CHECK(shell.find("triage/archive")->accessibleName == "Restore");
+    assertAuditsPass(shell, *h.ctx, 1024, 680, "archive/history");
+    click("triage/archive");
+    click("archive/all");
+    click("archive/confirm");
+    CHECK(table.rowCount() == 0U);
+    triage.setActiveFilter(std::string(ui::TriageView::kFilterAll));
+    CHECK(table.rowCount() == 8U && engine.resumableTargetCount() == 2U);
+    CHECK(engine.sendApprovedBatchSync(0, true, &results));
+    CHECK(results.size() == 8U);
+
+    // One in-flight member must prevent a stale selection from being partly applied.
+    CHECK(db.updateTargetDecision(registrar[1], DecisionState::Sending));
+    std::string error;
+    CHECK(!engine.setMessagesArchived({rows[0].msg_id, rows[1].msg_id}, true, &error));
+    CHECK(!error.empty() && !db.getMessageById(rows[0].msg_id)->archived);
+}
+
 void testResumeFailed(const nuski::gfx::FontFace& font) {
     TestHarness h("resume", font);
     h.shell->setDryRunDispatch(true);
@@ -1680,6 +1900,7 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     scfg.tls_mode = core::TlsMode::StartTls;
     scfg.expected_username = "reporter@mycorp.example";
     scfg.expected_password = "V3rify!Pass#42";
+    scfg.data_replies = {"__DELAY_MS:650__"};
     test::LoopbackSmtpServer server(scfg);
 
     dispatch::TlsClientConfig tls_cfg;
@@ -1726,7 +1947,7 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         CHECK(dlg->testProfileButton().loading());
         CHECK(waitUntil([&]() {
             return dlg->testProfileButton().states.enabled &&
-                   dlg->profileTestBadge().accessibleName != "Testing...";
+                   dlg->profileTestBadge().accessibleName != "Testing";
         }));
         CHECK(dlg->profileTestBadge().accessibleName == "SMTP Failed");
         CHECK(!dlg->testProfileButton().loading());
@@ -1757,7 +1978,7 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
         CHECK(waitUntil([&]() {
             return dlg->testProfileButton().states.enabled &&
-                   dlg->profileTestBadge().accessibleName != "Testing...";
+                   dlg->profileTestBadge().accessibleName != "Testing";
         }));
         CHECK(dlg->profileTestBadge().accessibleName == "SMTP OK");
         CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Success);
@@ -1775,7 +1996,7 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         clickWidget(*h.ctx, *h.shell, dlg->testProfileButton());
         CHECK(waitUntil([&]() {
             return dlg->testProfileButton().states.enabled &&
-                   dlg->profileTestBadge().accessibleName != "Testing...";
+                   dlg->profileTestBadge().accessibleName != "Testing";
         }));
         CHECK(dlg->profileTestBadge().accessibleName == "SMTP OK");
         CHECK(dlg->profileTestBadge().tone == nuski::ui::StatusPill::Tone::Success);
@@ -1808,9 +2029,48 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     h.shell->setDryRunDispatch(false);
     clickWidget(*h.ctx, *h.shell, insp.sendReportsButton());
     CHECK(insp.sendReportsButton().loading());
+    auto* delivery = h.shell->find("delivery");
+    auto* progress = h.shell->find("toolbar/progress");
+    CHECK(delivery && delivery->visible && progress && progress->visible);
+    CHECK(!h.shell->find("shell/splitter")->visible);
+    clickWidget(*h.ctx, *h.shell, *h.shell->find("delivery/collapse"));
+    CHECK(!delivery->visible && progress->visible && h.shell->find("shell/splitter")->visible);
+    CHECK(!h.shell->find("toolbar/send_batch")->states.enabled);
+    clickWidget(*h.ctx, *h.shell, *progress);
+    CHECK(delivery->visible);
+
     CHECK(h.shell->find("workflow/state")->accessibleName == "Sending");
     h.shell->triggerSendBatch();
     CHECK(h.shell->sendBatchInvocationCount() == 1);
+    auto* recipients = dynamic_cast<nuski::ui::TableView*>(h.shell->find("delivery/recipients"));
+    CHECK(waitUntil([&]() {
+        return !server.receivedMessages().empty() && progress->tooltip.find("1 Sending") != std::string::npos;
+    }));
+    CHECK(recipients && recipients->rowCount() == 1U);
+    if (!recipients) return;
+    // The server has the DATA bytes but has not accepted the message yet.
+    // Compare only the recipient lane, excluding animated toolbar controls.
+    auto lanePositions = [&] {
+        nuski::gfx::DrawList frame;
+        h.ctx->RenderFrame(*h.shell, frame, 1280.f, 800.f);
+        const auto column = recipients->headerCellBounds(3);
+        const auto row = recipients->rowBounds(0);
+        std::vector<float> positions;
+        for (const auto& item : frame.prims()) {
+            if (item.x0 >= column.x && item.x1 <= column.right() &&
+                item.y0 >= row.y && item.y1 <= row.bottom()) positions.push_back(item.x0);
+        }
+        return positions;
+    };
+    pumpHeadless(h.loop, 60);
+    const auto firstFrame = lanePositions();
+    pumpHeadless(h.loop, 160);
+    CHECK(!firstFrame.empty() && firstFrame != lanePositions());
+    h.ctx->reducedMotion = true;
+    const auto still = lanePositions();
+    pumpHeadless(h.loop, 160);
+    CHECK(!still.empty() && still == lanePositions());
+    h.ctx->reducedMotion = false;
     CHECK(waitUntil([&]() {
         return !server.receivedMessages().empty() &&
                !insp.sendReportsButton().loading() &&
@@ -1832,16 +2092,88 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     } else {
         CHECK(false);
     }
+    CHECK(delivery->visible);
+    CHECK(recipients && recipients->rowCount() == 1U);
+    CHECK(h.shell->find("delivery/overview")->value == "0 Waiting, 0 Sending, 1 Accepted, 0 Check delivery, 0 Skipped");
+    CHECK(progress->tooltip == h.shell->find("delivery/overview")->value);
+    assertAuditsPass(*h.shell, *h.ctx, 1024U, 680U, "delivery/compact");
+    clickWidget(*h.ctx, *h.shell, *progress);
+    CHECK(!delivery->visible);
+    clickWidget(*h.ctx, *h.shell, *progress);
+    CHECK(delivery->visible && recipients->rowCount() == 1U);
     assertAuditsPass(*h.shell, *h.ctx, 1280U, 800U, "cockpit/all_sent_progress");
     auto* action = h.shell->find("workflow/action");
     CHECK(action && action->accessibleName == "View Transcript");
     if (action) {
         clickWidget(*h.ctx, *h.shell, *action);
         CHECK(insp.currentTabKey() == "transcript");
+        CHECK(!delivery->visible && h.shell->find("shell/splitter")->visible);
         CHECK(action->accessibleName == "Back to Report");
         clickWidget(*h.ctx, *h.shell, *action);
         CHECK(insp.currentTabKey() == "targets");
     }
+
+    // A rejected desk with a verified form should offer it in the delivery
+    // results even if the inspector is looking at another message.
+    h.shell->clearToasts();
+    const auto first_id = table.selectedMessageId();
+    CHECK(first_id);
+    h.engine->ingestRawBytes(buildSyntheticSpamEmail(92, "RejectedHost"), core::IngestSource::Cli);
+    CHECK(h.engine->waitUntilIdle(std::chrono::seconds(10)));
+    pumpHeadless(h.loop, 60);
+    const auto second_id = h.engine->listRowSummaries().back().msg_id;
+    auto targets = h.engine->listTargetsForMessage(second_id);
+    if (targets.empty() || !first_id) { CHECK(false); return; }
+    h.engine->holdTarget(targets[0].id, "Test the other desk");
+    auto desk = targets[0];
+    desk.id = 0;
+    desk.operator_name = "DigitalOcean";
+    desk.abuse_contact = "abuse@digitalocean.com";
+    const auto rejected_id = h.engine->store().insertTarget(desk);
+    if (!rejected_id) { CHECK(false); return; }
+    h.engine->approveTarget(*rejected_id);
+    pumpHeadless(h.loop, 60);
+    table.selectMessageId(*first_id);
+    server.pushRcptReply("550 5.1.1 No longer accepts email\r\n");
+    h.shell->triggerSendBatch();
+    CHECK(waitUntil([&]() {
+        return action && action->accessibleName == "Open form" && delivery->visible;
+    }));
+    CHECK(table.selectedMessageId() == first_id);
+    CHECK(h.shell->find("workflow/hint")->accessibleName.find("DigitalOcean") != std::string::npos);
+    CHECK(h.shell->find("delivery/overview")->value.find("1 Check delivery") != std::string::npos);
+    CHECK(h.engine->isContactPermanentlySuppressed("abuse@digitalocean.com"));
+    CHECK(!h.shell->resumeFailedButton().visible);
+    assertAuditsPass(*h.shell, *h.ctx, 1024, 680, "delivery/rejected_form");
+    std::vector<std::string> launches;
+    insp.setPortalSpawnOverride([&](const std::vector<std::string>& argv) {
+        CHECK(argv.size() == 2U);
+        launches.push_back(argv.back());
+        return 0;
+    });
+    h.ctx->copy("Existing clipboard");
+    if (action) clickWidget(*h.ctx, *h.shell, *action);
+    CHECK(launches.size() == 1 && launches[0] == "https://www.digitalocean.com/company/contact/abuse");
+    CHECK(h.ctx->paste() == "Existing clipboard");
+    CHECK(h.shell->top() && h.shell->top() == h.shell->find("form"));
+    if (auto* copy = h.shell->find("form/copy/url_0")) {
+        clickWidget(*h.ctx, *h.shell, *copy);
+        CHECK(h.ctx->paste() == "https://spamorigin.example/claim/92");
+    } else CHECK(false);
+    if (auto* done = h.shell->find("form/done")) clickWidget(*h.ctx, *h.shell, *done);
+    h.ctx->flushDeferred();
+    CHECK(delivery->visible && server.receivedMessages().size() == 1U);
+    CHECK(h.engine->store().getTargetById(*rejected_id)->decision_state == core::DecisionState::Rejected);
+    clickWidget(*h.ctx, *h.shell, *progress);
+    CHECK(!delivery->visible);
+
+    // Future reports to this bounced mailbox use the form without another SMTP attempt.
+    auto future_target = desk;
+    future_target.msg_id = *first_id;
+    future_target.decision_state = core::DecisionState::Suppressed;
+    CHECK(h.engine->needsReportForm(future_target));
+    future_target.decision_state = core::DecisionState::DeliveryUnknown;
+    CHECK(!h.engine->needsReportForm(future_target));
 
     // A profile deleted outside this window must not leave the send controls busy.
     h.shell->clearToasts();
@@ -2002,6 +2334,8 @@ int main() {
     testInspectorTabsAndPortals(*font);
     testSettingsSecretIsolationAndCrud(*font);
     testUiEngineIntegrationFixes(*font);
+    testDirectReportForms(*font);
+    testBulkArchive(*font);
     testResumeFailed(*font);
     testNuskiAgentAudits(*font);
     testSmtpTestButtonAndSendProgress(*font);

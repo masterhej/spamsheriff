@@ -43,6 +43,9 @@ struct SplitStats {
     const std::function<bool(SplitMessage&&)>& on_message,
     std::size_t max_message_bytes = kMaxRawMessageBytes);
 
+// Conservative one-click import check. Ambiguous clipboard text should be reviewed first.
+[[nodiscard]] bool looksLikeEmailSource(std::string_view text);
+
 // Splits a pasted text buffer containing either one raw RFC 5322 message,
 // an mbox excerpt, explicitly delimited messages, or concatenated raw messages.
 [[nodiscard]] std::vector<SplitMessage> splitMultiPaste(

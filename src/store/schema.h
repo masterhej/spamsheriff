@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_cluster ON messages(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state);
 
+-- Independent of message and recipient decisions so restoring preserves the original evidence.
+CREATE TABLE IF NOT EXISTS archived_messages (
+    msg_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS received_hops (
     msg_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     hop_index INTEGER NOT NULL,
@@ -164,6 +169,19 @@ CREATE TABLE IF NOT EXISTS outbox_dispatches (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_dedup
     ON outbox_dispatches(dedup_key)
     WHERE state IN ('QUEUED', 'SENDING', 'ACCEPTED', 'DELIVERY_UNKNOWN');
+
+CREATE INDEX IF NOT EXISTS idx_outbox_target_state ON outbox_dispatches(target_id, state);
+
+-- Cover requeue and manual overrides as well as newly composed reports.
+CREATE TRIGGER IF NOT EXISTS archived_outbox_requeue
+BEFORE UPDATE OF state ON outbox_dispatches
+WHEN NEW.state = 'QUEUED' AND EXISTS (
+    SELECT 1 FROM targets t JOIN archived_messages a ON a.msg_id = t.msg_id
+    WHERE t.id = NEW.target_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'message is archived');
+END;
 
 CREATE TABLE IF NOT EXISTS whitelists (
     entry TEXT PRIMARY KEY,

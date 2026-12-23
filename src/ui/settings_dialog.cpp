@@ -1218,13 +1218,13 @@ void SettingsDialog::onTestProfile() {
         prof_test_btn_->setLoading(true);
     }
     if (prof_test_badge_) {
-        prof_test_badge_->accessibleName = "Testing...";
+        prof_test_badge_->accessibleName = "Testing";
         prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Info;
     }
     if (prof_status_) {
         prof_status_->accessibleName =
             "Testing SMTP connection to " + toSafeAsciiLine(host, 48U) + ":" +
-            std::to_string(rec.port) + "...";
+            std::to_string(rec.port);
     }
 
     nuski::WeakRef<SettingsDialog> weak_self(*this);
@@ -1476,7 +1476,7 @@ void SettingsDialog::refreshMailhostsAndIdentitiesSummary() {
                 if (i > 0U) s += ", ";
                 s += toSafeAsciiLine(ids[i].email_lower, 40U);
             }
-            if (ids.size() > 4U) s += " ...";
+            if (ids.size() > 4U) s += " and " + std::to_string(ids.size() - 4U) + " more";
             id_summary_->accessibleName = std::move(s);
         }
     }
@@ -1492,7 +1492,7 @@ void SettingsDialog::refreshMailhostsAndIdentitiesSummary() {
                 s += toSafeAsciiLine(mhs[i].label, 32U) + " [" +
                      std::string(core::toString(mhs[i].kind)) + "]";
             }
-            if (mhs.size() > 4U) s += " ...";
+            if (mhs.size() > 4U) s += " and " + std::to_string(mhs.size() - 4U) + " more";
             mh_summary_->accessibleName = std::move(s);
         }
     }
@@ -1533,7 +1533,7 @@ void SettingsDialog::onSendCanary() {
     }
     send_canary_btn_->setLoading(true);
     if (canary_status_) {
-        canary_status_->accessibleName = "Canary Gate: Sending benign probe...";
+        canary_status_->accessibleName = "Canary Gate: Sending benign probe";
     }
 
     nuski::WeakRef<SettingsDialog> weak_self(*this);

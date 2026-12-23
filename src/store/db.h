@@ -215,6 +215,8 @@ public:
     [[nodiscard]] bool isWhitelistedEntry(std::string_view entry);
     [[nodiscard]] std::vector<WhitelistRecord> listWhitelist();
     [[nodiscard]] bool updateMessageState(int64_t msg_id, core::MessageState state, std::string* error = nullptr);
+    [[nodiscard]] bool setMessagesArchived(const std::vector<int64_t>& ids, bool archived,
+                                           std::string* error = nullptr);
     [[nodiscard]] bool deleteMessage(int64_t msg_id, std::string* error = nullptr);
 
     // Non-reentrant. The callback may use synchronous state-lane operations, but must
