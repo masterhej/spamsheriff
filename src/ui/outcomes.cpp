@@ -25,13 +25,16 @@ public:
         const RectF area{bounds.x, bounds.y + kHeaderHeight, bounds.width - 10, bounds.height - kHeaderHeight};
         if (area.empty()) return;
         p.pushClip(ctx.physical(area));
+        const auto color = statistics::seriesColor(1, ctx.theme.surface);
+        auto tint = color;
+        tint.a = 39;
+        const auto track = nuski::blend(tint, ctx.theme.surfaceSunken);
         auto [first, last] = visibleRowRange();
         for (auto i = first; i < std::min(last, fractions.size()); ++i) {
             const RectF bar{column.x + 8, rowBounds(i).y + 11, column.width - 16, 9};
-            ctx.fill(p, bar, ctx.theme.surfaceSunken, 4);
+            ctx.fill(p, bar, track, 4);
             if (fractions[i] > 0)
-                ctx.fill(p, {bar.x, bar.y, bar.width * fractions[i], 9},
-                         statistics::seriesColor(1, ctx.theme.surface), 4);
+                ctx.fill(p, {bar.x, bar.y, bar.width * fractions[i], 9}, color, 4);
         }
         p.popClip();
     }

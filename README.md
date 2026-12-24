@@ -30,7 +30,7 @@ A sender can forge the `From` address. SpamSheriff checks which server handed th
 
 SpamSheriff stores your mail locally and runs [10 safety checks](#what-spamsheriff-does) before sending. Review the recipients and redactions, then send a report through your SMTP account or [copy the evidence into a web form](#preparing-an-abuse-form).
 
-**New in [v0.5.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.0)** · [Review a batch](#review-a-batch) · [Track cases and replies](#track-cases-and-replies) · [Reporting outcomes](#reporting-outcomes) · [Responder-verified routing & dedup](#what-spamsheriff-does) · [Backup and maintenance](docs/maintenance.md)
+**New in [v0.5.1](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.1)** · [Review a batch](#review-a-batch) · [Track cases and replies](#track-cases-and-replies) · [Reporting outcomes](#reporting-outcomes) · [Responder-verified routing & dedup](#what-spamsheriff-does) · [Backup and maintenance](docs/maintenance.md)
 
 ## Demo Video
 
@@ -58,7 +58,7 @@ SpamSheriff stores your mail locally and runs [10 safety checks](#what-spamsheri
 
 ## Desktop Screenshots
 
-The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows, Linux and macOS. These v0.5.0 screenshots use synthetic messages and simulated delivery results. Select an image for a full-size view.
+The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows, Linux and macOS. These v0.5.1 screenshots use synthetic messages and simulated delivery results. Select an image for a full-size view.
 
 <table>
   <tr>
@@ -84,7 +84,7 @@ The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows,
 </table>
 
 <details>
-<summary><b>New in v0.5.0</b> · Batch review, the case timeline and provider outcomes</summary>
+<summary><b>New in v0.5.1</b> · Batch review, the case timeline and provider outcomes</summary>
 
 | Review delivery | Cases and search | Reporting outcomes |
 | --- | --- | --- |
@@ -174,16 +174,16 @@ See also [copy-ready form fields](#preparing-an-abuse-form), [the reporting guid
 
 ## Prebuilt Releases
 
-Download **[SpamSheriff v0.5.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.0)** or check the [latest release](https://github.com/masterhej/spamsheriff/releases/latest).
+Download **[SpamSheriff v0.5.1](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.1)** or check the [latest release](https://github.com/masterhej/spamsheriff/releases/latest).
 
 | Platform | Downloads | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-windows-amd64-setup.exe) · [Portable ZIP](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-windows-amd64-portable.zip) | Install for your account or extract the whole ZIP before launching `spamsheriff.exe`. |
-| macOS 14+ on Apple Silicon | [DMG](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-macos-arm64.dmg) | Open the disk image and drag SpamSheriff to Applications. |
-| Linux x86-64 | [AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-x86_64.AppImage) · [Update metadata](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-x86_64.AppImage.zsync) · [Tarball](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-linux-x86_64.tar.gz) | Make the AppImage executable or extract the tarball. Built on Ubuntu 24.04 with glibc 2.39. The tarball needs system libraries including OpenSSL 3. |
-| Arch / Artix x86-64 | [Pacman package](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-1-x86_64.pkg.tar.zst) | `sudo pacman -U spamsheriff-0.5.0-1-x86_64.pkg.tar.zst` |
+| Windows x64 | [Installer](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-windows-amd64-setup.exe) · [Portable ZIP](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-windows-amd64-portable.zip) | Install for your account or extract the whole ZIP before launching `spamsheriff.exe`. |
+| macOS 14+ on Apple Silicon | [DMG](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-macos-arm64.dmg) | Open the disk image and drag SpamSheriff to Applications. |
+| Linux x86-64 | [AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-x86_64.AppImage) · [Update metadata](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-x86_64.AppImage.zsync) · [Tarball](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-linux-x86_64.tar.gz) | Make the AppImage executable or extract the tarball. Built on Ubuntu 24.04 with glibc 2.39. The tarball needs system libraries including OpenSSL 3. |
+| Arch / Artix x86-64 | [Pacman package](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/spamsheriff-0.5.1-1-x86_64.pkg.tar.zst) | `sudo pacman -U spamsheriff-0.5.1-1-x86_64.pkg.tar.zst` |
 
-**Verify your download** against [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/SHA256SUMS.txt) before opening it. On Linux, save both files in the same directory and run `sha256sum --check --ignore-missing SHA256SUMS.txt`. On macOS use `shasum -a 256` with the DMG filename. On Windows use `Get-FileHash` with the downloaded file in PowerShell.
+**Verify your download** against [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.5.1/SHA256SUMS.txt) before opening it. On Linux, save both files in the same directory and run `sha256sum --check --ignore-missing SHA256SUMS.txt`. On macOS use `shasum -a 256` with the DMG filename. On Windows use `Get-FileHash` with the downloaded file in PowerShell.
 
 Windows packages are unsigned. The macOS app has an ad-hoc signature and has not been notarized. Your operating system may warn you when you open it.
 
@@ -319,7 +319,7 @@ SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski]
 - **[Nuski](https://github.com/cyberfracture/nuski)** 0.2.2 or newer. CMake can use a local checkout via `NUSKI_DIR`, a sibling checkout or an installed package. Otherwise it fetches the pinned 0.2.2 revision.
 - **Optional:** **[Whodis](https://github.com/masterhej/whodis)** checkout (`WHODIS_DIR`, containing `v2/go.mod`) + Go toolchain (or `-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=...`) to bundle `whodis-gui-engine`
 
-The `v0.5.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
+The `v0.5.1` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
 
 ### Compile & Run Tests
 
@@ -333,7 +333,7 @@ ctest --preset release --output-on-failure
 On Windows, run the packaging script from an x64 MSVC developer shell with `VCPKG_ROOT` set.
 
 ```powershell
-.\scripts\package-windows.ps1 -Version 0.5.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
+.\scripts\package-windows.ps1 -Version 0.5.1 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
 ```
 
 This builds `spamsheriff` (desktop + CLI) and `spamsheriff-cli` (headless CLI without GUI dependencies). Packaging scripts are provided under `scripts/`: `package-linux.sh` (AppImage + `.zsync` + portable `.tar.gz`), `package-arch.sh` (`.pkg.tar.zst`), `package-macos.sh` (`.app` + `.dmg`), and `package-windows.ps1` (`-setup.exe` + `-portable.zip`).
@@ -357,7 +357,7 @@ Passing `--data-dir` overrides both `SPAMSHERIFF_STATE_DIR` and the platform def
 | `SPAMSHERIFF_WHODIS_ENGINE` | Point to a specific `whodis-gui-engine` executable (detected beside the binary by default). |
 | `SPAMSHERIFF_DNS_SERVERS` | Override the system resolver with a comma-separated list of DNS servers. |
 
-**Upgrading to v0.5.0**
+**Upgrading to v0.5.1**
 
 Close SpamSheriff and back up the entire state directory. Keep the same directory to retain your mail, profiles and delivery history. Unsent legacy `abuse@microsoft.com` and `abuse@messaging.microsoft.com` targets migrate automatically on startup to `junk@office365.microsoft.com` (Exchange Online), `abuse@outlook.com` (Outlook Consumer), or `cert@microsoft.com` (Azure / Microsoft). Older versions do not recognize the new case history, reply inbox or summary-only archive metadata, so avoid using them on an upgraded directory.
 

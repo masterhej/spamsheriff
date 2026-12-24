@@ -75,12 +75,14 @@ public:
         back_ = button(*review_, "back", "Previous", [this] {
             if (cursor_) {
                 --cursor_;
+                updateCandidates();
                 refresh();
             }
         });
         next_ = button(*review_, "next", "Next", [this] {
             if (cursor_ + 1 < inbox_.size()) {
                 ++cursor_;
+                updateCandidates();
                 refresh();
             }
         });
@@ -165,9 +167,22 @@ private:
                 r.archived = m.archived;
                 r.delivery = "No contacts";
             }
-            senders_[m.msg_id] = core::toLowerAscii(m.from_address + " " + m.from_domain);
+            const std::string& primary_sender = !m.from_address.empty() ? m.from_address : m.from_domain;
+            sender_display_[m.msg_id] = primary_sender;
+            senders_[m.msg_id] = core::toLowerAscii(
+                !m.from_address.empty() && !m.from_domain.empty() &&
+                        core::toLowerAscii(m.from_address).find(core::toLowerAscii(m.from_domain)) == std::string::npos
+                    ? (m.from_address + " " + m.from_domain)
+                    : primary_sender);
         }
+        updateCandidates();
         refresh();
+    }
+    void updateCandidates() {
+        candidates_.clear();
+        if (!inbox_.empty() && cursor_ < inbox_.size()) {
+            candidates_ = inbox_[cursor_].candidates(records_);
+        }
     }
     void refresh() {
         selected_ = nullptr;
@@ -178,8 +193,6 @@ private:
         back_->states.enabled = cursor_ > 0;
         next_->states.enabled = cursor_ + 1 < inbox_.size();
         discard_->states.enabled = !inbox_.empty();
-        candidates_.clear();
-        if (!inbox_.empty()) candidates_ = inbox_[cursor_].candidates(records_);
         count_->accessibleName = inbox_.empty() ? "Import a reply to match it"
                                                 : std::to_string(cursor_ + 1) + " of " +
                                                       std::to_string(inbox_.size()) + " replies / " +
@@ -201,7 +214,7 @@ private:
         for (const auto* r : shown_)
             data.push_back(
                 {"#" + std::to_string(r->message), toSafeAsciiLine(mode == 1 ? r->subject : r->provider),
-                 toSafeAsciiLine(mode == 1 ? senders_[r->message]
+                 toSafeAsciiLine(mode == 1 ? sender_display_[r->message]
                                            : (mode == 2 && suggested(r) ? "Match / " : "") + r->status())});
         table_->setColumns({{"id", "Mail", 62, 50, false, false},
                             {"name", mode == 1 ? "Subject" : "Provider", 176, 112, false, false},
@@ -236,7 +249,7 @@ private:
                    "\n" + item.subject + "\n\n" + item.excerpt + "\n\n";
         }
         if (r) {
-            text += r->address + "\n" + senders_[r->message] + "\n" + r->ip + "\n" + r->domains + "\n";
+            text += r->address + "\n" + sender_display_[r->message] + "\n" + r->ip + "\n" + r->domains + "\n";
             if (r->archived) text += "Archived / excluded from sending\n";
             if (r->target)
                 text += "\nEmail / " + r->delivery + (r->sent ? "  " + cases::timestamp(r->sent) : "") + "\n";
@@ -293,6 +306,7 @@ private:
     std::vector<cases::Reply> inbox_;
     std::vector<int64_t> candidates_;
     std::unordered_map<int64_t, std::string> senders_;
+    std::unordered_map<int64_t, std::string> sender_display_;
     std::vector<const cases::Record*> shown_;
     const cases::Record* selected_{};
     size_t cursor_ = 0, recall_ = 0;
