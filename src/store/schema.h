@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS archived_messages (
     msg_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS archive_dates (
+    msg_id INTEGER PRIMARY KEY REFERENCES archived_messages(msg_id) ON DELETE CASCADE,
+    archived_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS timestamp_archive AFTER INSERT ON archived_messages
+BEGIN INSERT OR REPLACE INTO archive_dates VALUES(NEW.msg_id,CAST(strftime('%s','now') AS INTEGER)); END;
+INSERT OR IGNORE INTO archive_dates SELECT msg_id,CAST(strftime('%s','now') AS INTEGER) FROM archived_messages;
+
 CREATE TABLE IF NOT EXISTS received_hops (
     msg_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     hop_index INTEGER NOT NULL,
@@ -182,6 +190,49 @@ WHEN NEW.state = 'QUEUED' AND EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'message is archived');
 END;
+
+-- Provider decisions never overwrite the SMTP transcript or transport state.
+CREATE TABLE IF NOT EXISTS case_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    sender TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    refs TEXT NOT NULL,
+    excerpt TEXT NOT NULL,
+    bounce INTEGER NOT NULL,
+    target_id INTEGER REFERENCES targets(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS case_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id INTEGER NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+    occurred_at INTEGER NOT NULL,
+    action INTEGER NOT NULL CHECK(action BETWEEN 0 AND 7),
+    ticket TEXT NOT NULL,
+    note TEXT NOT NULL,
+    reply_id INTEGER UNIQUE REFERENCES case_replies(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS case_timeline ON case_events(target_id,id);
+CREATE TABLE IF NOT EXISTS submitted_forms (
+    target_id INTEGER PRIMARY KEY REFERENCES targets(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS digest_members (
+    outbox_id INTEGER NOT NULL REFERENCES outbox_dispatches(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+    PRIMARY KEY(outbox_id,target_id)
+);
+CREATE TRIGGER IF NOT EXISTS prevent_form_queue
+BEFORE INSERT ON outbox_dispatches WHEN NEW.state='QUEUED' AND EXISTS(
+    SELECT 1 FROM submitted_forms WHERE target_id=NEW.target_id)
+BEGIN SELECT RAISE(ABORT,'form already submitted'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_form_retry
+BEFORE UPDATE OF state ON outbox_dispatches WHEN NEW.state='QUEUED' AND EXISTS(
+    SELECT 1 FROM submitted_forms WHERE target_id=NEW.target_id)
+BEGIN SELECT RAISE(ABORT,'form already submitted'); END;
+CREATE TABLE IF NOT EXISTS pending_imports (sha256 TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS preferences (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS whitelists (
     entry TEXT PRIMARY KEY,

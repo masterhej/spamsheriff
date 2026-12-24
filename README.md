@@ -7,7 +7,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/masterhej/spamsheriff?style=flat&logo=github&label=&labelColor=17253b&color=a45b08)](https://github.com/masterhej/spamsheriff/releases/latest)
 [![Total downloads](https://img.shields.io/github/downloads/masterhej/spamsheriff/total?style=flat&label=total%20downloads&labelColor=17253b&color=087990)](https://github.com/masterhej/spamsheriff/releases "All release files across all versions")
-[![202 verified operators](https://img.shields.io/badge/202_operators-08775f?style=flat)](data/abuse_routing.json "Abuse directory")
+[![203 verified operators](https://img.shields.io/badge/203_operators-08775f?style=flat)](data/abuse_routing.json "Abuse directory")
 [![Whodis RDAP and WHOIS lookups](https://img.shields.io/badge/RDAP%2FWHOIS-087990?style=flat)](#what-spamsheriff-does "Whodis lookups")
 [![ARF reports under RFC 5965](https://img.shields.io/badge/ARF-RFC_5965-a45b08?style=flat&labelColor=17253b)](#what-spamsheriff-does)
 [![AGPL-3.0-only license](https://img.shields.io/badge/AGPL--3.0--only-17253b?style=flat)](LICENSE)<br>
@@ -30,7 +30,7 @@ A sender can forge the `From` address. SpamSheriff checks which server handed th
 
 SpamSheriff stores your mail locally and runs [10 safety checks](#what-spamsheriff-does) before sending. Review the recipients and redactions, then send a report through your SMTP account or [copy the evidence into a web form](#preparing-an-abuse-form).
 
-**New in [v0.4.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.4.0)** · [Live delivery progress](#track-report-delivery) · [Provider forms](#preparing-an-abuse-form) · [Bulk archive](#archive-finished-work) · [Paste Clipboard](#desktop-app)
+**New in [v0.5.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.0)** · [Review a batch](#review-a-batch) · [Track cases and replies](#track-cases-and-replies) · [Reporting outcomes](#reporting-outcomes) · [Responder-verified routing & dedup](#what-spamsheriff-does) · [Backup and maintenance](docs/maintenance.md)
 
 ## Demo Video
 
@@ -58,7 +58,7 @@ SpamSheriff stores your mail locally and runs [10 safety checks](#what-spamsheri
 
 ## Desktop Screenshots
 
-The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows, Linux and macOS. These v0.4.0 screenshots use synthetic messages and simulated delivery results. Select an image for a full-size view.
+The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows, Linux and macOS. These v0.5.0 screenshots use synthetic messages and simulated delivery results. Select an image for a full-size view.
 
 <table>
   <tr>
@@ -82,6 +82,15 @@ The [Nuski](https://github.com/cyberfracture/nuski) desktop app runs on Windows,
     </td>
   </tr>
 </table>
+
+<details>
+<summary><b>New in v0.5.0</b> · Batch review, the case timeline and provider outcomes</summary>
+
+| Review delivery | Cases and search | Reporting outcomes |
+| --- | --- | --- |
+| [![Select a reporting batch and inspect a draft](docs/assets/screenshots/screenshot-review.png)](docs/assets/screenshots/screenshot-review.png) | [![A provider ticket with three recorded updates](docs/assets/screenshots/screenshot-cases.png)](docs/assets/screenshots/screenshot-cases.png) | [![Provider response rates and recorded resolutions](docs/assets/screenshots/screenshot-outcomes.png)](docs/assets/screenshots/screenshot-outcomes.png) |
+
+</details>
 
 <details>
 <summary><b>More screenshots</b> · Import, message inspection, settings and themes</summary>
@@ -165,16 +174,16 @@ See also [copy-ready form fields](#preparing-an-abuse-form), [the reporting guid
 
 ## Prebuilt Releases
 
-Download **[SpamSheriff v0.4.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.4.0)** or check the [latest release](https://github.com/masterhej/spamsheriff/releases/latest).
+Download **[SpamSheriff v0.5.0](https://github.com/masterhej/spamsheriff/releases/tag/v0.5.0)** or check the [latest release](https://github.com/masterhej/spamsheriff/releases/latest).
 
 | Platform | Downloads | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-windows-amd64-setup.exe) · [Portable ZIP](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-windows-amd64-portable.zip) | Install for your account or extract the whole ZIP before launching `spamsheriff.exe`. |
-| macOS 14+ on Apple Silicon | [DMG](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-macos-arm64.dmg) | Open the disk image and drag SpamSheriff to Applications. |
-| Linux x86-64 | [AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-x86_64.AppImage) · [Update metadata](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-x86_64.AppImage.zsync) · [Tarball](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-linux-x86_64.tar.gz) | Make the AppImage executable or extract the tarball. Built on Ubuntu 24.04 with glibc 2.39. The tarball needs system libraries including OpenSSL 3. |
-| Arch / Artix x86-64 | [Pacman package](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/spamsheriff-0.4.0-1-x86_64.pkg.tar.zst) | `sudo pacman -U spamsheriff-0.4.0-1-x86_64.pkg.tar.zst` |
+| Windows x64 | [Installer](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-windows-amd64-setup.exe) · [Portable ZIP](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-windows-amd64-portable.zip) | Install for your account or extract the whole ZIP before launching `spamsheriff.exe`. |
+| macOS 14+ on Apple Silicon | [DMG](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-macos-arm64.dmg) | Open the disk image and drag SpamSheriff to Applications. |
+| Linux x86-64 | [AppImage](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-x86_64.AppImage) · [Update metadata](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-x86_64.AppImage.zsync) · [Tarball](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-linux-x86_64.tar.gz) | Make the AppImage executable or extract the tarball. Built on Ubuntu 24.04 with glibc 2.39. The tarball needs system libraries including OpenSSL 3. |
+| Arch / Artix x86-64 | [Pacman package](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/spamsheriff-0.5.0-1-x86_64.pkg.tar.zst) | `sudo pacman -U spamsheriff-0.5.0-1-x86_64.pkg.tar.zst` |
 
-**Verify your download** against [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.4.0/SHA256SUMS.txt) before opening it. On Linux, save both files in the same directory and run `sha256sum --check --ignore-missing SHA256SUMS.txt`. On macOS use `shasum -a 256` with the DMG filename. On Windows use `Get-FileHash` with the downloaded file in PowerShell.
+**Verify your download** against [SHA256SUMS.txt](https://github.com/masterhej/spamsheriff/releases/download/v0.5.0/SHA256SUMS.txt) before opening it. On Linux, save both files in the same directory and run `sha256sum --check --ignore-missing SHA256SUMS.txt`. On macOS use `shasum -a 256` with the DMG filename. On Windows use `Get-FileHash` with the downloaded file in PowerShell.
 
 Windows packages are unsigned. The macOS app has an ad-hoc signature and has not been notarized. Your operating system may warn you when you open it.
 
@@ -186,13 +195,45 @@ Windows packages are unsigned. The macOS app has an ad-hoc signature and has not
 
 Launch the [downloaded app](#prebuilt-releases) or run `./build/release/bin/spamsheriff` from a source build.
 
+**First time here?** Choose **Get started** to practice with synthetic evidence. The walkthrough saves no email and sends no reports. You can reopen it under **Help**.
+
 1. Open **Settings** and add your email addresses and inbound mail servers under **Mailhosts & IDs** for accurate boundary detection and redaction.
 2. To send by email, add and test your SMTP profile under **SMTP / IMAP**. You can review evidence and open provider forms without a sending account.
 3. Copy the original message with its headers and click **Paste Clipboard**. Recognized email starts analysis immediately. Other text opens in the editor for review. Choose **File → Edit Source** or press **Ctrl+Shift+V** to open the editor directly. **Ctrl+O** opens `.eml` or `.mbox` files.
 4. The bar below the toolbar shows what SpamSheriff is doing and suggests the next step. In **Report**, select a recipient to preview its draft. Use the checkboxes to approve who receives a report.
-5. **Send Reports** sends the checked reports for the selected message. **Report All** sends approved reports across the active queue, including messages hidden by a filter. Archived messages are excluded. Web forms always require manual submission.
+5. **Send Reports** sends the checked reports for the selected message. **Report All** covers the entire active queue, including messages hidden by a filter, and opens a review before sending. Archived messages are excluded. Web forms always require manual submission.
 
-For app details, open **Help → About SpamSheriff**.
+Open **Tools → Preferences** to change layout spacing, enable desktop notifications or a tray icon, or configure shortcuts for search and cases. Menu labels are available in English and Spanish. Restart to apply menu or shortcut changes. **Help → Check for updates** makes an on-demand GitHub request and can save a verified download. It never runs an installer.
+
+### Review a batch
+
+Choose **Report All** or **Resume Failed**. Each row is one recipient for one message. **Same address** counts appearances in the eligible list. The number of SMTP messages can be smaller when the dispatcher combines reports into a digest.
+
+- Choose **In this view** to limit the batch to the current filter, or **Clear** and then **Toggle recipient** to build a smaller set. **View exclusions** explains why other recipients are absent.
+- Select a row to read its draft and check for earlier cases. **Tools → Privacy inspector** highlights configured names, addresses, message IDs and possible tracking links in the selected draft. Inspect attachments, links and encoded content yourself before sharing them.
+- Choose **Send selected** to confirm the recipients. A message approved later stays out of that batch. The dispatcher rechecks eligibility before it queues reports.
+
+### Track cases and replies
+
+Open **Tools → Cases and replies** with **Ctrl+J**. Each destination has its own history. Record a provider ticket, an optional note and the outcome, then choose **Save update**. An SMTP acceptance, a submitted form and a provider resolution are independent facts.
+
+1. Use **Replies** to paste a raw provider reply or import an original email file. Paste Clipboard also recognizes references to known reports and some ticket replies. Keep the original headers.
+2. Confirm the sender and review the suggested case. When multiple reports share one digest or ticket, choose a case yourself. A match is a suggestion and does not authenticate the reply.
+3. Choose an outcome and **Attach reply**. Use **Acknowledged** for an automatic receipt. Use **Resolved** only after verifying what happened. A reply never triggers an outgoing report.
+
+**Ctrl+F** searches active and archived mail by sender, subject, domain, IP, provider, ticket or message number. **Save search** stores a query locally. **Recall** cycles through the five most recent saved searches.
+
+To check a mailbox, add and test an IMAP account in **Settings**, then choose **Tools → Sync mailbox**. Type the exact folder name or choose a preset. Use **Provider replies only** for a dedicated replies folder and **Spam for review** for incoming spam. Use separate folders, since each account and folder share a single sync position. Choose **Sync now** for a manual check. Scheduled checks are opt-in and run while the app is open. Sync leaves messages on the server.
+
+### Reporting outcomes
+
+Open **Tools → Reporting outcomes** to compare provider responses, SMTP rejections and confirmed resolutions across all dates or the last 30 or 90 days. **Provider PDF** exports a summary for the period with provider names. Review the output before sharing it.
+
+- **Replied** counts submitted cases with a recorded acknowledgement, investigation, evidence request or resolution. Average wait measures time to the first such update recorded in the app. It can include the delay before you logged the reply.
+- **Rejected** uses accepted and rejected SMTP recipients as its denominator. A web form can subsequently be submitted for a rejected address without changing the SMTP result.
+- **Campaigns** and **Networks** show later messages after the first known report in the selected period. Select a row for observed IPs and domains. Recurrence alone cannot establish the effect of a complaint.
+
+See [local tools and provider sign-in](docs/maintenance.md) for encrypted backup and restore, archive retention, signed directory updates, browser authorization and offline QR reading.
 
 ### Track report delivery
 
@@ -211,7 +252,7 @@ For app details, open **Help → About SpamSheriff**.
 
 Choose **Archive** above the queue. Check individual messages, choose **All in view** for the current filter, or use **Partly sent** to select messages where the SMTP server accepted some reports and others remain unsent. For example, you can put away a message after reporting it to the host even if the registrar report failed.
 
-Confirm the count to remove those messages from active queues, **Report All** and retries. The original messages, decisions and delivery history stay on this computer. Use **Undo** immediately or open **Archived** and choose **Restore** later. Restoring makes approved reports eligible for sending again.
+Confirm the count to remove those messages from active queues, **Report All** and retries. The original messages, decisions and delivery history stay on this computer unless you run a separate cleanup. Use **Undo** immediately or open **Archived** and choose **Restore** later. Restoring makes approved reports eligible for sending again. An archive whose original has been removed by the optional retention tool stays summary-only.
 
 ### Spam statistics and PDF reports
 
@@ -247,7 +288,7 @@ Choose **Open form** beside a provider in **Report** or above the delivery resul
 1. Read the provider's instructions. For ordinary spam, start with the sending provider. Check for evidence of DNS abuse before contacting a registrar. To review fields without opening a site, select a recipient and choose **Form Fields**.
 2. Edit **Description** for the form's narrative field. Edits last until you close the dialog and leave your email draft unchanged. Choose **Copy** beside a field for just its value. Website reports separate the hosting IP and relevant links from the mail server. Sender reports include delivery details when available.
 3. Check the plain-text URLs and redactions before sharing. Form fields, **Copy Dossier** and **Save Redacted .eml** use Strict Privacy. A provider may still request the original message, the recipient address, or a dated screenshot. Decide separately whether to disclose those.
-4. Paste the fields, attach any evidence you choose and submit on the provider's site. **Copy Dossier** provides a single combined text field. If your browser fails to launch, use **Copy link**. Opening a form leaves your clipboard and delivery history unchanged. Once you finish, use **Archive** to remove that message from the active queue and retries.
+4. Paste the fields, attach any evidence you choose and submit on the provider's site. **Copy Dossier** provides a single combined text field. If your browser fails to launch, use **Copy link**. Opening a form leaves your clipboard and delivery history unchanged. Choose **Mark submitted** after completing the form to record only the selected provider and stop its email retries. Use **Cases → Reopen form** to undo a mistaken entry. **Archive** removes the entire message from the active queue and retries.
 
 For follow-ups, reply to the provider's existing case. For Vercel, SpamSheriff holds repeat individual email reports with the same URL set while delivery is pending or uncertain and for 72 hours after SMTP acceptance.
 
@@ -278,7 +319,7 @@ SpamSheriff is a standard CMake + C++20 project using the cross-platform [Nuski]
 - **[Nuski](https://github.com/cyberfracture/nuski)** 0.2.2 or newer. CMake can use a local checkout via `NUSKI_DIR`, a sibling checkout or an installed package. Otherwise it fetches the pinned 0.2.2 revision.
 - **Optional:** **[Whodis](https://github.com/masterhej/whodis)** checkout (`WHODIS_DIR`, containing `v2/go.mod`) + Go toolchain (or `-DSPAMSHERIFF_PREBUILT_WHODIS_ENGINE=...`) to bundle `whodis-gui-engine`
 
-The `v0.4.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
+The `v0.5.0` packages are built against [Nuski `v0.2.2` (`464c14f`)](https://github.com/cyberfracture/nuski/tree/464c14f364ba2ee731b2aba1abafa8856de6d8ae) and [Whodis `v2.7.0` (`41ac4a2`)](https://github.com/masterhej/whodis/tree/41ac4a27ce92e942e77542b1644ea315a92b9861).
 
 ### Compile & Run Tests
 
@@ -292,7 +333,7 @@ ctest --preset release --output-on-failure
 On Windows, run the packaging script from an x64 MSVC developer shell with `VCPKG_ROOT` set.
 
 ```powershell
-.\scripts\package-windows.ps1 -Version 0.4.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
+.\scripts\package-windows.ps1 -Version 0.5.0 -Arch amd64 -OutputDir dist -CacheDir "$env:LOCALAPPDATA\spamsheriff-cache" -TestInstaller
 ```
 
 This builds `spamsheriff` (desktop + CLI) and `spamsheriff-cli` (headless CLI without GUI dependencies). Packaging scripts are provided under `scripts/`: `package-linux.sh` (AppImage + `.zsync` + portable `.tar.gz`), `package-arch.sh` (`.pkg.tar.zst`), `package-macos.sh` (`.app` + `.dmg`), and `package-windows.ps1` (`-setup.exe` + `-portable.zip`).
@@ -316,9 +357,9 @@ Passing `--data-dir` overrides both `SPAMSHERIFF_STATE_DIR` and the platform def
 | `SPAMSHERIFF_WHODIS_ENGINE` | Point to a specific `whodis-gui-engine` executable (detected beside the binary by default). |
 | `SPAMSHERIFF_DNS_SERVERS` | Override the system resolver with a comma-separated list of DNS servers. |
 
-**Upgrading to v0.4.0**
+**Upgrading to v0.5.0**
 
-Close SpamSheriff and back up the entire state directory. Keep the same directory to retain your mail, profiles and delivery history. Existing messages start unarchived. Older versions do not recognize the archive, so avoid using them to send or retry reports from an upgraded directory.
+Close SpamSheriff and back up the entire state directory. Keep the same directory to retain your mail, profiles and delivery history. Unsent legacy `abuse@microsoft.com` and `abuse@messaging.microsoft.com` targets migrate automatically on startup to `junk@office365.microsoft.com` (Exchange Online), `abuse@outlook.com` (Outlook Consumer), or `cert@microsoft.com` (Azure / Microsoft). Older versions do not recognize the new case history, reply inbox or summary-only archive metadata, so avoid using them on an upgraded directory.
 
 **Moving from v0.1.0**
 

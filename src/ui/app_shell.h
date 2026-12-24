@@ -54,6 +54,19 @@ public:
     void openAboutDialog();
     void openReportingGuide();
     void openStatistics();
+    void openOutcomes();
+    void openMailbox();
+    void openPreferences();
+    void openTutorial();
+    void openUpdates();
+    void configureSync();
+    void syncMailbox(int64_t profile, std::string folder, bool replies);
+    void applyPreferences();
+    void configureCommands();
+    void notifyDesktop(std::string message);
+    void openCases(bool search = false);
+    void openBatchReview(int64_t profile, bool retry);
+    void openPrivacy();
     SettingsDialog* openSettingsDialog(std::string_view initial_tab = "profiles");
     nuski::ui::CommandPalette* openCommandPalette();
     void openFilePicker();
@@ -245,6 +258,10 @@ private:
     std::vector<DeliveryEvent> pending_delivery_;
     std::atomic<bool> flush_scheduled_{false};
     nuski::Clock::Time last_flush_time_{-100};
+    struct Desktop;
+    std::shared_ptr<Desktop> desktop_;
+    bool syncing_ = false;
+    nuski::EventLoop::TimerId sync_timer_{0};
     nuski::EventLoop::TimerId coalesce_timer_{0};
 
     uint64_t applied_snapshots_ = 0;

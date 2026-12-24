@@ -12,5 +12,11 @@ list(APPEND SPAMSHERIFF_UI_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/archive_dialog.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/delivery_view.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/workflow.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/case_dialog.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/mailbox.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/preferences.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/updates.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/outcomes.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/batch_review.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/app_shell.cpp"
 )

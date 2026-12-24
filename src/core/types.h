@@ -597,6 +597,7 @@ struct TargetRecord {
     std::string reasons_json = "[]";
     DecisionState decision_state = DecisionState::Draft;
     std::string frozen_evidence_sha256;
+    bool form_submitted = false;
 };
 
 struct OutboxDispatchRecord {
@@ -701,6 +702,7 @@ struct RowSummary {
     MessageState state = MessageState::Ingested;
     uint32_t target_count = 0;
     uint32_t portal_count = 0;
+    uint32_t submitted_count = 0;
     uint32_t approved_count = 0;
     uint32_t held_count = 0;
     uint32_t sent_count = 0;

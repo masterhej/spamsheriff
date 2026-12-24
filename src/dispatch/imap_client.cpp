@@ -1,3 +1,4 @@
+#include "dispatch/oauth.h"
 #include "dispatch/imap_client.h"
 
 #include "core/paths.h"
@@ -286,6 +287,8 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         std::string folder_name;
         bool use_authenticate_plain = false;
         bool manual_curated_folder = false;
+        bool verify_only = false;
+        bool defer_cursor = false;
         std::optional<TlsClientConfig> tls_override;
         std::function<void(std::string_view)> on_transcript_line;
 
@@ -569,7 +572,11 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
 
         void sendAuth() {
             const std::string tag = nextTag();
-            if (use_authenticate_plain && supports_auth_plain) {
+            if (std::string_view(secret).starts_with(oauth::marker)) {
+                state = State::WaitAuthPlainContinue;
+                armTimer(options.command_timeout, "IMAP OAuth timeout");
+                sendCommand(tag + " AUTHENTICATE XOAUTH2", "C: " + tag + " AUTHENTICATE XOAUTH2");
+            } else if (use_authenticate_plain && supports_auth_plain) {
                 state = State::WaitAuthPlainContinue;
                 armTimer(options.command_timeout, "IMAP AUTHENTICATE PLAIN timeout");
                 sendCommand(tag + " AUTHENTICATE PLAIN", "C: " + tag + " AUTHENTICATE PLAIN");
@@ -592,6 +599,7 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
         }
 
         bool persistCursor(uint32_t uidvalidity, uint32_t last_uid) {
+            if (defer_cursor) return true;
             if (store == nullptr || !store->isOpen()) {
                 fail("IMAP cursor store closed");
                 return false;
@@ -757,9 +765,25 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                 return;
             }
 
+            if (state == State::WaitAuthReply && line.starts_with("+") &&
+                std::string_view(secret).starts_with(oauth::marker)) {
+                fail("OAuth authentication refused. Sign in again.");
+                return;
+            }
             if (state == State::WaitAuthPlainContinue) {
                 if (!line.empty() && line[0] == '+') {
                     std::string raw;
+                    if (std::string_view(secret).starts_with(oauth::marker)) {
+                        auto response = oauth::encode(profile, secret);
+                        if (response.empty()) {
+                            fail("OAuth sign-in expired or account settings changed. Sign in again.");
+                            return;
+                        }
+                        state = State::WaitAuthReply;
+                        sendCommand(response, "C: [REDACTED AUTH DATA]");
+                        core::cleanseString(response);
+                        return;
+                    }
                     raw.reserve(profile.username.size() + secret.size() + 2U);
                     raw.push_back('\0');
                     raw.append(profile.username);
@@ -883,7 +907,11 @@ struct ImapClient::Impl : public std::enable_shared_from_this<ImapClient::Impl> 
                         fail("IMAP post-auth CAPABILITY failed");
                         return;
                     }
-                    sendSelect();
+                    if (verify_only) {
+                        pull_res.ok = true;
+                        sendLogout();
+                    } else
+                        sendSelect();
                     return;
                 }
                 case State::WaitSelect: {
@@ -1243,6 +1271,8 @@ void ImapClient::pullFolder(
         sess->folder_name = std::move(req.folder_name);
         sess->use_authenticate_plain = req.use_authenticate_plain;
         sess->manual_curated_folder = req.manual_curated_folder;
+        sess->verify_only = req.verify_only;
+        sess->defer_cursor = req.defer_cursor;
         sess->tls_override = std::move(req.tls_override);
         sess->on_transcript_line = std::move(req.on_transcript_line);
         sess->store = store_ptr;

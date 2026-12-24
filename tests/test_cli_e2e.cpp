@@ -2539,13 +2539,14 @@ void testCorpusAttributionConsolidationAndUxGaps() {
     mock_dns.addA("mx.ndr-reg.example", "192.0.2.49");
 
     // 4A. Real M365 IP + m365 header + SPF PermError -> corroborated & consolidated into ONE
-    //     abuse@microsoft.com Class A target with IP + Acct!
+    //     junk@office365.microsoft.com Class A target with IP + Acct!
     stub_whodis.addResult(
         "198.51.100.84",
         makeStubIpWhodis("198.51.100.84", "198.51.100.84/32", 8075U,
                          "Microsoft Corporation", "abuse@microsoft.com"));
     mock_dns.addTxt("broken-spf.example", "v=spf1 include:broken-spf.example -all");
     mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
+    mock_dns.addMx("office365.microsoft.com", "mx.microsoft.example", 10);
     mock_dns.addA("mx.microsoft.example", "192.0.2.50");
 
     // 4B. Spoofed M365 X-header from unrelated rogue IP + SPF PermError -> NOT corroborated!
@@ -2875,7 +2876,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
             for (const auto& t : detail->targets) {
                 if (t.abuse_contact.find("microsoft.com") != std::string::npos) {
                     ++ms_targets;
-                    CHECK(t.abuse_contact == "abuse@microsoft.com");
+                    CHECK(t.abuse_contact == "junk@office365.microsoft.com");
                     CHECK(t.evidence_class == core::EvidenceClass::ClassA_TrustedIngress);
                     CHECK(t.confidence >= 0.97);
                     CHECK(t.decision_state == core::DecisionState::Approved);
@@ -2894,7 +2895,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 if (t.abuse_contact == "abuse@rogue-bp.example") {
                     saw_rogue = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
-                } else if (t.abuse_contact == "abuse@microsoft.com") {
+                } else if (t.abuse_contact == "junk@office365.microsoft.com") {
                     CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
                     CHECK(t.decision_state == core::DecisionState::ReviewHold);
                     if (t.decision_state == core::DecisionState::Approved) {
@@ -3015,7 +3016,7 @@ void testCorpusAttributionConsolidationAndUxGaps() {
                 bool saw_origin_ms = false;
                 for (const auto& t : neg_detail->targets) {
                     if (t.role == core::TargetRole::OriginNetwork &&
-                        t.abuse_contact == "abuse@microsoft.com") {
+                        t.abuse_contact == "cert@microsoft.com") {
                         saw_origin_ms = true;
                         CHECK(t.decision_state == core::DecisionState::ReviewHold);
                         CHECK((t.eligibility_flags & forensics::EligibilityFlags::kGate5_ValidatedContact) == 0ULL);
@@ -3087,6 +3088,7 @@ void testSlice3HardeningRegressions() {
     mock_dns.addMx("unrelated-rogue.example", "mx.unrelated-rogue.example", 10);
     mock_dns.addA("mx.unrelated-rogue.example", "192.0.2.95");
     mock_dns.addMx("microsoft.com", "mx.microsoft.example", 10);
+    mock_dns.addMx("office365.microsoft.com", "mx.microsoft.example", 10);
     mock_dns.addA("mx.microsoft.example", "192.0.2.96");
 
     mock_dns.addMx("fixture.microsoft.com", "mx.microsoft.example", 10);
@@ -3314,7 +3316,7 @@ void testSlice3HardeningRegressions() {
                     saw_rogue_origin = true;
                     CHECK(t.decision_state == core::DecisionState::Approved);
                 } else if (t.role == core::TargetRole::EspOperator &&
-                           t.abuse_contact == "abuse@microsoft.com") {
+                           t.abuse_contact == "junk@office365.microsoft.com") {
                     saw_m365_held = true;
                     CHECK(t.evidence_class == core::EvidenceClass::ClassC_Unauthenticated);
                     CHECK(t.decision_state == core::DecisionState::ReviewHold);
@@ -3418,7 +3420,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
 
     // MX + A records for all abuse contact domains
     const std::vector<std::string> contact_domains = {
-        "microsoft.com", "outlook.com", "dynadot.com", "godaddy.com",
+        "microsoft.com", "office365.microsoft.com", "outlook.com", "dynadot.com", "godaddy.com",
         "sender-host.example", "landing-host.example", "origin-two.example",
         "shared-host.example", "google.com"};
     for (const auto& cd : contact_domains) {
@@ -3507,7 +3509,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
             bool saw_ms = false, saw_sender_host = false, saw_landing_host = false;
             bool saw_godaddy = false, saw_dynadot_portal = false, saw_dynadot_email = false;
             for (const auto& t : detail->targets) {
-                if (t.abuse_contact == "abuse@microsoft.com" &&
+                if (t.abuse_contact == "junk@office365.microsoft.com" &&
                     t.decision_state == core::DecisionState::Approved) saw_ms = true;
                 if (t.abuse_contact == "abuse@sender-host.example") saw_sender_host = true;
                 if (t.abuse_contact == "abuse@landing-host.example" &&
@@ -3550,7 +3552,7 @@ void testCorpusExpansionSpfDropboxAndMergeRegressions() {
             bool saw_gmail_dropbox = false;
             bool leaked_victim = false;
             for (const auto& t : detail->targets) {
-                if (t.abuse_contact == "abuse@microsoft.com" &&
+                if (t.abuse_contact == "abuse@outlook.com" &&
                     t.decision_state == core::DecisionState::Approved &&
                     t.operator_name.find("lottery.scam@outlook.com") != std::string::npos) {
                     saw_outlook_acct = true;
@@ -3886,6 +3888,7 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
 
     int64_t legacy_msg_id = 0;
     int64_t legacy_ms_tid = 0;
+    int64_t legacy_m365_tid = 0;
     int64_t legacy_pb_tid = 0;
     int64_t legacy_dyn_tid = 0;
     int64_t legacy_cf_tid = 0;
@@ -3955,7 +3958,8 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
                 for (const auto& t : detail->targets) {
                     if (t.abuse_contact == "abuse@amazonaws.com") saw_aws = true;
                     CHECK(t.abuse_contact != "abuse@messaging.microsoft.com");
-                    if (t.abuse_contact == "abuse@microsoft.com" &&
+                    CHECK(t.abuse_contact != "abuse@microsoft.com");
+                    if (t.abuse_contact == "cert@microsoft.com" &&
                         t.decision_state == core::DecisionState::Approved) saw_updated_ms = true;
                     if (t.abuse_contact == "support@ruvds.com" &&
                         t.role == core::TargetRole::HostingProvider &&
@@ -4057,16 +4061,21 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
         legacy_msg_id = db.insertMessage(legacy_msg).value_or(0);
         CHECK(legacy_msg_id > 0);
 
-        auto seedLegacyTarget = [&](core::TargetRole role, const std::string& contact, core::DecisionState st) {
+        auto seedLegacyTarget = [&](core::TargetRole role, const std::string& contact, core::DecisionState st,
+                                    const std::string& op_name = {}) {
             core::TargetRecord t;
             t.msg_id = legacy_msg_id;
             t.role = role;
+            t.operator_name = op_name;
             t.abuse_contact = contact;
             t.contact_kind = core::ContactKind::EmailArf;
             t.decision_state = st;
             return db.insertTarget(t).value_or(0);
         };
-        legacy_ms_tid = seedLegacyTarget(core::TargetRole::OriginNetwork, "abuse@messaging.microsoft.com", core::DecisionState::Rejected);
+        legacy_ms_tid = seedLegacyTarget(core::TargetRole::OriginNetwork, "abuse@messaging.microsoft.com",
+                                         core::DecisionState::Rejected, "Microsoft Corporation (IP 40.89.192.110)");
+        legacy_m365_tid = seedLegacyTarget(core::TargetRole::OriginNetwork, "abuse@microsoft.com",
+                                           core::DecisionState::Rejected, "Microsoft 365 / Exchange Online (IP 52.101.41.10)");
         legacy_pb_tid = seedLegacyTarget(core::TargetRole::Registrar, "abuse@porkbun.com", core::DecisionState::Approved);
         legacy_dyn_tid = seedLegacyTarget(core::TargetRole::Registrar, "info@dynadot.com", core::DecisionState::Approved);
         legacy_cf_tid = seedLegacyTarget(core::TargetRole::CdnOperator, "abuse@cloudflare.com", core::DecisionState::Approved);
@@ -4084,8 +4093,12 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
         auto& db = engine.store();
 
         const auto ms_t = db.getTargetById(legacy_ms_tid);
-        CHECK(ms_t.has_value() && ms_t->abuse_contact == "abuse@microsoft.com" &&
+        CHECK(ms_t.has_value() && ms_t->abuse_contact == "cert@microsoft.com" &&
               ms_t->decision_state == core::DecisionState::Approved);
+
+        const auto m365_t = db.getTargetById(legacy_m365_tid);
+        CHECK(m365_t.has_value() && m365_t->abuse_contact == "junk@office365.microsoft.com" &&
+              m365_t->decision_state == core::DecisionState::Approved);
 
         const auto pb_t = db.getTargetById(legacy_pb_tid);
         CHECK(pb_t.has_value() && pb_t->abuse_contact == "https://porkbun.com/abuse" &&
@@ -4126,6 +4139,361 @@ void testRepliesAuditParkingArfScopeAndMigrationRegressions() {
     }
 }
 
+void testResponderFeedbackRuleUpdates() {
+    std::cout << "[RUN] testResponderFeedbackRuleUpdates\n";
+
+    TempDir tmp("responder_feedback_rules");
+    const auto data_dir = tmp.path / "data";
+    const int64_t now_ts = nowUnixUtc();
+    const std::string recent_date = dispatch::formatRfc5322UtcDate(now_ts - 600);
+
+    test::MockDnsResolver mock_dns;
+    StubWhodisClient stub_whodis;
+
+    // 1. Exchange Online via *.outbound.protection.outlook.com WITHOUT X-MS-Exchange-CrossTenant-Id
+    stub_whodis.addResult(
+        "40.107.130.128",
+        makeStubIpWhodis("40.107.130.128", "40.74.0.0/11", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    // 2. Genuine Azure VM on AS8075 (no O365 headers or protection.outlook.com HELO)
+    stub_whodis.addResult(
+        "40.89.192.110",
+        makeStubIpWhodis("40.89.192.110", "40.74.0.0/11", 8075U,
+                         "Microsoft Corporation", "abuse@microsoft.com"));
+    // 3. Amazon SES on AWS AS16509
+    stub_whodis.addResult(
+        "54.240.8.237",
+        makeStubIpWhodis("54.240.8.237", "54.240.0.0/18", 16509U,
+                         "Amazon.com, Inc.", "abuse@amazonaws.com"));
+    // 4. Proofpoint cloudfilter.net relay + benign/proxy assets in body
+    mock_dns.addA("omta040.useast.a.cloudfilter.net", "198.51.100.134");
+    stub_whodis.addResult(
+        "198.51.100.134",
+        makeStubIpWhodis("198.51.100.134", "198.51.100.134/32", 26211U,
+                         "Proofpoint, Inc.", "abuse@proofpoint.com"));
+    stub_whodis.addResult(
+        "cloudfilter.net",
+        makeStubDomainWhodis("cloudfilter.net", "MarkMonitor, Inc.", "abusecomplaints@markmonitor.com"));
+    mock_dns.addA("cdn-icons-png.flaticon.com", "203.0.113.135");
+    mock_dns.addA("apis.google.com", "203.0.113.136");
+    stub_whodis.addResult(
+        "203.0.113.135",
+        makeStubIpWhodis("203.0.113.135", "203.0.113.135/32", 20940U,
+                         "Akamai Technologies", "abuse@akamai.com"));
+    stub_whodis.addResult(
+        "203.0.113.136",
+        makeStubIpWhodis("203.0.113.136", "203.0.113.136/32", 15169U,
+                         "Google LLC", "network-abuse@google.com"));
+
+    for (const std::string cd : {"microsoft.com", "office365.microsoft.com", "amazon.com",
+                                 "amazonaws.com", "proofpoint.com", "akamai.com", "google.com"}) {
+        mock_dns.addMx(cd, "mx." + cd, 10);
+        mock_dns.addA("mx." + cd, "192.0.2.230");
+    }
+
+    const auto cert = test::generateSelfSignedCert("localhost", "DNS:localhost,IP:127.0.0.1", 49);
+    test::LoopbackSmtpConfig scfg;
+    scfg.tls_mode = core::TlsMode::StartTls;
+    scfg.cert = cert;
+    scfg.expected_username = "reporter@example.org";
+    scfg.expected_password = "pass";
+    test::LoopbackSmtpServer smtp_server(scfg);
+    CHECK(smtp_server.port() > 0);
+
+    dispatch::TlsClientConfig tls_cfg;
+    tls_cfg.ca_pem = cert.cert_pem;
+    tls_cfg.use_default_verify_paths = false;
+    tls_cfg.verify_hostname = "localhost";
+
+    // Enforce Passive-mode canary suppression exactly like DnsAresClient so curated
+    // multi-label abuse desks with digits (like office365.microsoft.com) are verified end-to-end.
+    core::PslLookup psl_canary;
+    if (const auto psl_path = core::resolveAssetPath("public_suffix_list.dat"); psl_path.has_value()) {
+        (void)psl_canary.loadFromFile(*psl_path);
+    }
+    struct CanaryEnforcingDns final : core::IDnsResolver {
+        core::IDnsResolver& inner;
+        const core::PslLookup& psl;
+        CanaryEnforcingDns(core::IDnsResolver& i, const core::PslLookup& p) : inner(i), psl(p) {}
+        void resolve(std::string name, core::DnsRecordType type, core::OpSecMode mode,
+                     core::DnsCallback cb) override {
+            if (mode == core::OpSecMode::Passive && core::detectCanaryDomain(name, psl, {}).is_canary) {
+                core::DnsResponse resp;
+                resp.status = core::DnsStatus::SkippedCanaryRisk;
+                resp.error_message = "passive canary-risk subdomain suppressed";
+                if (cb) cb(std::move(resp));
+                return;
+            }
+            inner.resolve(std::move(name), type, mode, std::move(cb));
+        }
+        void queryDnsbl(std::string provider, std::string target, core::OpSecMode mode,
+                        core::DnsblCallback cb) override {
+            inner.queryDnsbl(std::move(provider), std::move(target), mode, std::move(cb));
+        }
+        void cancelAll() override { inner.cancelAll(); }
+    } canary_dns(mock_dns, psl_canary);
+
+    cli::EngineOptions eopts;
+    eopts.data_dir = data_dir;
+    eopts.dns_override = &canary_dns;
+    eopts.whodis_override = &stub_whodis;
+    eopts.auto_start_whodis = false;
+    eopts.evaluation_time_override = now_ts;
+    eopts.smtp_tls_override = tls_cfg;
+
+    int64_t smtp_profile_id = 0;
+
+    {
+        cli::EngineFacade engine(eopts);
+        CHECK(engine.initialize());
+
+        core::MailhostRecord mh;
+        mh.label = "Victim MX";
+        mh.kind = core::MailhostKind::DirectIngress;
+        mh.trusted_domains = {"mx.example.org"};
+        mh.trusted_cidrs = {"192.0.2.0/24"};
+        CHECK(engine.addMailhost(mh).has_value());
+
+        core::ProfileRecord smtp;
+        smtp.kind = core::ProfileKind::Smtp;
+        smtp.label = "Loopback";
+        smtp.host = "127.0.0.1";
+        smtp.port = smtp_server.port();
+        smtp.tls_mode = core::TlsMode::StartTls;
+        smtp.username = "reporter@example.org";
+        smtp_profile_id = engine.saveProfile(smtp, std::string_view("pass")).value_or(0);
+        CHECK(smtp_profile_id > 0);
+
+        const std::string eml_o365_helo =
+            "Return-Path: <bounce@o365-tenant.example>\r\n"
+            "Received: from mail-bn8nam12on2065.outbound.protection.outlook.com ([40.107.130.128])\r\n"
+            " by mx.example.org with ESMTPS id QO365;\r\n"
+            " " + recent_date + "\r\n"
+            "From: Promo <promo@o365-tenant.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: Welcome to Renewal by Andersen Windows Savings\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <o365-helo@o365-tenant.example>\r\n"
+            "\r\n"
+            "Special window offer.\r\n";
+
+        // Same message with pure LF line endings (must be deduplicated!)
+        std::string eml_o365_lf;
+        for (char c : eml_o365_helo) {
+            if (c != '\r') eml_o365_lf.push_back(c);
+        }
+
+        const std::string eml_azure_vm =
+            "Return-Path: <alert@cherry.example>\r\n"
+            "Received: from cherry.example ([40.89.192.110])\r\n"
+            " by mx.example.org with ESMTPS id QAZVM;\r\n"
+            " " + recent_date + "\r\n"
+            "From: Alert <alert@cherry.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: Genuine Azure VM Spam\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <azure-vm@cherry.example>\r\n"
+            "\r\n"
+            "Plain Azure VM spam.\r\n";
+
+        const std::string eml_ses =
+            "Return-Path: <01000194-bounce@amazonses.com>\r\n"
+            "Received: from a8-237.smtp-out.amazonses.com ([54.240.8.237])\r\n"
+            " by mx.example.org with ESMTPS id QSES1;\r\n"
+            " " + recent_date + "\r\n"
+            "From: Sales <sales@ses-customer.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: Amazon SES Consolidation Check\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <01000194@email.amazonses.com>\r\n"
+            "X-SES-Outgoing: 2026.12.23-54.240.8.237\r\n"
+            "Feedback-ID: 1.us-east-1.tenantXYZ:AmazonSES\r\n"
+            "\r\n"
+            "Cold outreach via SES.\r\n";
+
+        const std::string eml_benign_proofpoint =
+            "Return-Path: <outreach@pp-sender.example>\r\n"
+            "Received: from omta040.useast.a.cloudfilter.net ([198.51.100.134])\r\n"
+            " by mx.example.org with ESMTPS id QPP134;\r\n"
+            " " + recent_date + "\r\n"
+            "From: Outreach <outreach@pp-sender.example>\r\n"
+            "To: victim@example.org\r\n"
+            "Subject: Proofpoint Cloudfilter And Benign Asset Hygiene\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <pp134@pp-sender.example>\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "\r\n"
+            "<img src=\"https://cdn-icons-png.flaticon.com/24/733/733547.png\">"
+            "<img src=\"https://ci3.googleusercontent.com/mail-sig/AIorK4zFakeSig\">"
+            "<a href=\"https://apis.google.com/js/platform.js\">SDK</a>\r\n";
+
+        engine.ingestRawBytes(eml_o365_helo, core::IngestSource::Cli);
+        CHECK(engine.waitUntilIdle(15s));
+        engine.ingestRawBytes(eml_o365_lf, core::IngestSource::Cli);
+        engine.ingestRawBytes(eml_azure_vm, core::IngestSource::Cli);
+        engine.ingestRawBytes(eml_ses, core::IngestSource::Cli);
+        engine.ingestRawBytes(eml_benign_proofpoint, core::IngestSource::Cli);
+        CHECK(engine.waitUntilIdle(15s));
+
+        const auto rows = engine.listRowSummaries();
+        CHECK(rows.size() == 4U); // LF duplicate was suppressed!
+
+        int64_t o365_msg_id = 0;
+        for (const auto& row : rows) {
+            const auto detail = engine.getMessageDetail(row.msg_id);
+            CHECK(detail.has_value());
+            if (!detail.has_value()) continue;
+
+            if (row.subject_utf8 == "Welcome to Renewal by Andersen Windows Savings") {
+                o365_msg_id = row.msg_id;
+                std::size_t ms_count = 0;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact.find("microsoft.com") != std::string::npos) {
+                        ++ms_count;
+                        CHECK(t.abuse_contact == "junk@office365.microsoft.com");
+                        CHECK(t.decision_state == core::DecisionState::Approved);
+                        const auto arf = engine.buildArfForTarget(t.id);
+                        CHECK(arf.ok);
+                        CHECK(arf.rfc5322_message.find(
+                                  "Content-Disposition: attachment; filename=\"reported-message.eml\"\r\n") !=
+                              std::string::npos);
+                    }
+                }
+                CHECK(ms_count == 1U);
+            } else if (row.subject_utf8 == "Genuine Azure VM Spam") {
+                bool saw_cert = false;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact == "cert@microsoft.com" &&
+                        t.decision_state == core::DecisionState::Approved) {
+                        saw_cert = true;
+                    }
+                    CHECK(t.abuse_contact != "abuse@microsoft.com");
+                    CHECK(t.abuse_contact != "junk@office365.microsoft.com");
+                }
+                CHECK(saw_cert);
+            } else if (row.subject_utf8 == "Amazon SES Consolidation Check") {
+                std::size_t amz_count = 0;
+                bool saw_ses = false;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact.find("amazon") != std::string::npos) {
+                        ++amz_count;
+                        if (t.abuse_contact == "email-abuse@amazon.com" &&
+                            t.decision_state == core::DecisionState::Approved) {
+                            saw_ses = true;
+                        }
+                    }
+                }
+                CHECK(amz_count == 1U);
+                CHECK(saw_ses);
+            } else if (row.subject_utf8 == "Proofpoint Cloudfilter And Benign Asset Hygiene") {
+                bool saw_pp = false;
+                for (const auto& t : detail->targets) {
+                    if (t.abuse_contact == "abuse@proofpoint.com" &&
+                        t.decision_state == core::DecisionState::Approved) {
+                        saw_pp = true;
+                    }
+                    CHECK(t.abuse_contact.find("markmonitor") == std::string::npos);
+                    CHECK(t.abuse_contact.find("akamai.com") == std::string::npos);
+                    CHECK(t.abuse_contact.find("google.com") == std::string::npos);
+                    CHECK(t.abuse_contact.find("ionos") == std::string::npos);
+                }
+                CHECK(saw_pp);
+            }
+        }
+        CHECK(o365_msg_id > 0);
+
+        // Dispatch O365 report so an ACCEPTED target exists for CDOC SIR* reply test.
+        CHECK(engine.sendApprovedBatchSync(smtp_profile_id, false, nullptr, nullptr, o365_msg_id));
+
+        // Seed 5 accepted outbox dispatches to abuse@proofpoint.com within 24h so after restart
+        // the 6th target to abuse@proofpoint.com hits the persisted 24h global contact cap!
+        auto& db = engine.store();
+        for (int i = 0; i < 5; ++i) {
+            core::MessageRecord m;
+            m.sha256 = m.blob_sha256 = core::sha256Hex("cap-seed-" + std::to_string(i));
+            m.subject_utf8 = "Cap Seed " + std::to_string(i);
+            m.arrived_at = now_ts - 3600 + i;
+            m.state = core::MessageState::Reported;
+            const auto mid = db.insertMessage(m).value_or(0);
+            core::TargetRecord t;
+            t.msg_id = mid;
+            t.role = core::TargetRole::OriginNetwork;
+            t.operator_name = "Proofpoint";
+            t.abuse_contact = "abuse@proofpoint.com";
+            t.contact_kind = core::ContactKind::EmailArf;
+            t.decision_state = core::DecisionState::Accepted;
+            t.cluster_id = "cap-camp-" + std::to_string(i);
+            const auto tid = db.insertTarget(t).value_or(0);
+            core::OutboxDispatchRecord out;
+            out.target_id = tid;
+            out.profile_id = smtp_profile_id;
+            out.arf_message_id = "<arf-cap-" + std::to_string(i) + "@example.org>";
+            out.dedup_key = "target:" + std::to_string(tid);
+            out.state = core::DecisionState::Accepted;
+            out.created_at = now_ts - 3600 + i;
+            out.sent_at = now_ts - 3600 + i;
+            CHECK(db.enqueueOutbox(out).has_value());
+        }
+        engine.shutdown();
+    }
+
+    // Reopen EngineFacade and verify:
+    //  (a) LF duplicate of persisted CRLF message is STILL deduplicated after restart
+    //  (b) Microsoft CDOC SIR* reply without In-Reply-To is routed to case_replies, NOT messages
+    //  (c) CooldownCoalescer hydrated from outbox enforces 5/24h cap on abuse@proofpoint.com!
+    {
+        cli::EngineFacade reopened(eopts);
+        CHECK(reopened.initialize());
+
+        const auto count_before = reopened.listRowSummaries().size();
+        const std::string eml_o365_lf_again =
+            "Return-Path: <bounce@o365-tenant.example>\n"
+            "Received: from mail-bn8nam12on2065.outbound.protection.outlook.com ([40.107.130.128])\n"
+            " by mx.example.org with ESMTPS id QO365;\n"
+            " " + recent_date + "\n"
+            "From: Promo <promo@o365-tenant.example>\n"
+            "To: victim@example.org\n"
+            "Subject: Welcome to Renewal by Andersen Windows Savings\n"
+            "Date: " + recent_date + "\n"
+            "Message-ID: <o365-helo@o365-tenant.example>\n"
+            "\n"
+            "Special window offer.\n";
+        reopened.ingestRawBytes(eml_o365_lf_again, core::IngestSource::Cli);
+
+        const std::string cdoc_reply =
+            "From: CDOC Case Management <cdoccm@microsoft.com>\r\n"
+            "To: reporter@example.org\r\n"
+            "Subject: SIR25731359 - FW: Welcome to Renewal by Andersen Windows Savings\r\n"
+            "Date: " + recent_date + "\r\n"
+            "Message-ID: <cdoc-reply-1@microsoft.com>\r\n"
+            "\r\n"
+            "To report junk mail from Office 365 tenants, send an email to junk@office365.microsoft.com.\r\n";
+        reopened.ingestRawBytes(cdoc_reply, core::IngestSource::Cli);
+        CHECK(reopened.waitUntilIdle(15s));
+
+        CHECK(reopened.listRowSummaries().size() == count_before);
+        CHECK(reopened.store().pendingReplies().size() == 1U);
+
+        // Sending the approved Proofpoint target now MUST be suppressed by hydrated 5/24h cap!
+        int64_t pp_msg_id = 0;
+        int64_t pp_tid = 0;
+        for (const auto& row : reopened.listRowSummaries()) {
+            if (row.subject_utf8 == "Proofpoint Cloudfilter And Benign Asset Hygiene") {
+                pp_msg_id = row.msg_id;
+                for (const auto& t : reopened.listTargetsForMessage(row.msg_id)) {
+                    if (t.abuse_contact == "abuse@proofpoint.com") pp_tid = t.id;
+                }
+            }
+        }
+        CHECK(pp_msg_id > 0 && pp_tid > 0);
+        std::vector<cli::DispatchItemResult> cap_results;
+        CHECK(reopened.sendApprovedBatchSync(smtp_profile_id, false, &cap_results, nullptr, pp_msg_id));
+        const auto pp_after = reopened.store().getTargetById(pp_tid);
+        CHECK(pp_after.has_value() && pp_after->decision_state == core::DecisionState::Suppressed);
+        reopened.shutdown();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4146,6 +4514,7 @@ int main() {
     testSlice3HardeningRegressions();
     testCorpusExpansionSpfDropboxAndMergeRegressions();
     testRepliesAuditParkingArfScopeAndMigrationRegressions();
+    testResponderFeedbackRuleUpdates();
 
     if (g_failures > 0) {
         std::cerr << "test_cli_e2e FAILED with " << g_failures << " failure(s).\n";

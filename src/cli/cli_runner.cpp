@@ -1,6 +1,7 @@
 #include "cli/cli_runner.h"
 
 #include "cli/engine_facade.h"
+#include "dispatch/oauth.h"
 #include "core/app_info.h"
 #include "core/paths.h"
 #include "core/sanitize.h"
@@ -141,6 +142,7 @@ CliOptions parseCliArgs(const std::vector<std::string>& args) {
     parser.addFlag("json");
     parser.addFlag("send");
     parser.addFlag("resume");
+    parser.addFlag("oauth-import");
     parser.addFlag("imap-pull");
     parser.addFlag("watch");
 
@@ -197,6 +199,7 @@ CliOptions parseCliArgs(const std::vector<std::string>& args) {
     opts.json_output = parsed.has("json");
     opts.send = parsed.has("send");
     opts.resume = parsed.has("resume");
+    opts.oauth_import = parsed.has("oauth-import");
     opts.imap_pull = parsed.has("imap-pull");
     opts.watch = parsed.has("watch");
 
@@ -315,6 +318,46 @@ int runCli(
     if (!engine.initialize(&init_err)) {
         stderr_stream << "Error: engine initialization failed: " << init_err << "\n";
         return 1;
+    }
+
+    if (opts.oauth_import) {
+        // Private stdin pipe from the browser sign-in helper. Never read credentials from argv.
+        std::string provider, address, expiry, token;
+        if (!std::getline(std::cin, provider) || !std::getline(std::cin, address) ||
+            !std::getline(std::cin, expiry) || !std::getline(std::cin, token) || token.size() > 32768) {
+            core::cleanseString(token);
+            return 2;
+        }
+        std::string entry =
+            std::string(dispatch::oauth::marker) + provider + "\n" + address + "\n" + expiry + "\n" + token;
+        core::cleanseString(token);
+        bool ok = true;
+        for (auto kind : {core::ProfileKind::Imap, core::ProfileKind::Smtp}) {
+            auto p = dispatch::oauth::profile(provider, address, kind);
+            if (!p) {
+                ok = false;
+                break;
+            }
+            auto check = dispatch::oauth::encode(*p, entry);
+            if (check.empty()) {
+                ok = false;
+                break;
+            }
+            core::cleanseString(check);
+            for (auto& old : engine.listProfiles(kind)) {
+                if (old.label == p->label && old.host == p->host && old.username == p->username &&
+                    old.tls_mode == p->tls_mode && old.port == p->port) {
+                    p->id = old.id;
+                    p->rate_preset = old.rate_preset;
+                    break;
+                }
+            }
+            ok = p->id ? engine.updateProfile(*p, entry) : engine.saveProfile(*p, entry).has_value();
+            if (!ok) break;
+        }
+        core::cleanseString(entry);
+        if (!ok) stderr_stream << "Could not save all OAuth profiles. Check the account and sign in again.\n";
+        return ok ? 0 : 1;
     }
 
     int exit_code = 0;

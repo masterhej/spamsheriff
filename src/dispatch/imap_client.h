@@ -36,6 +36,8 @@ struct ImapPullRequest {
     std::string folder_name = "INBOX";
     bool use_authenticate_plain = false;
     bool manual_curated_folder = false;
+    bool verify_only = false;
+    bool defer_cursor = false;
     std::optional<TlsClientConfig> tls_override;
     std::function<void(std::string_view)> on_transcript_line;
 };

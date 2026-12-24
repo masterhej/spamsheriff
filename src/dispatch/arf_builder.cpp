@@ -1621,7 +1621,9 @@ std::string decodedHeader(const SplitMessage& split, std::string_view name) {
 std::string networkMessageId(const ArfRequest& req, const SplitMessage& split) {
     if (!isMailRole(req.target_role) || !req.chain.trusted_ingress ||
         !(equalsIgnoreCase(req.abuse_to, "abuse@microsoft.com") ||
-          equalsIgnoreCase(req.abuse_to, "abuse@outlook.com"))) return {};
+          equalsIgnoreCase(req.abuse_to, "abuse@outlook.com") ||
+          equalsIgnoreCase(req.abuse_to, "junk@office365.microsoft.com") ||
+          equalsIgnoreCase(req.abuse_to, "cert@microsoft.com"))) return {};
     const auto id = decodedHeader(split, "x-ms-exchange-crosstenant-network-message-id");
     if (id.size() != 36) return {};
     for (std::size_t i = 0; i < id.size(); ++i) {
@@ -2113,7 +2115,12 @@ ArfBuildResult ArfBuilder::build(const ArfRequest& req) {
     // Part 3
     msg.append("--").append(res.boundary).append("\r\n");
     msg.append("Content-Type: ").append(res.part3_content_type).append("\r\n");
-    msg.append("Content-Disposition: inline\r\n");
+    if (equalsIgnoreCase(to_clean, "junk@office365.microsoft.com") &&
+        res.part3_content_type == "message/rfc822") {
+        msg.append("Content-Disposition: attachment; filename=\"reported-message.eml\"\r\n");
+    } else {
+        msg.append("Content-Disposition: inline\r\n");
+    }
     if (res.part3_content_type == "message/rfc822") {
         msg.append("Content-Transfer-Encoding: ")
            .append(p3_wire.has_8bit_octets ? "8bit\r\n\r\n" : "7bit\r\n\r\n");
@@ -2266,6 +2273,46 @@ std::optional<CooldownCoalescer::PendingDigest> CooldownCoalescer::takeDigestToS
     cs.digest_timestamps.push_back(now_utc);
     global_ts.push_back(now_utc);
     return out;
+}
+
+void CooldownCoalescer::seedDispatched(
+    std::string_view abuse_contact,
+    std::string_view campaign_id,
+    std::string_view resource_key,
+    std::string_view evidence_hash,
+    int64_t dispatched_utc,
+    bool is_digest,
+    int64_t now_utc) {
+    if (abuse_contact.empty() || dispatched_utc <= 0) {
+        return;
+    }
+    const std::string contact = core::toLowerAscii(trimAscii(abuse_contact));
+    if (contact.empty()) {
+        return;
+    }
+    const std::string campaign = core::toLowerAscii(trimAscii(campaign_id));
+    const std::string resource = core::toLowerAscii(trimAscii(resource_key));
+
+    if (!resource.empty() && (now_utc - dispatched_utc) < kResourceDedupWindowSec) {
+        const std::string res_composite = contact + "\x1F" + resource;
+        auto it = resource_states_.find(res_composite);
+        if (it == resource_states_.end() || dispatched_utc >= it->second.last_reported_utc) {
+            resource_states_[res_composite] = ResourceRecord{std::string(evidence_hash), dispatched_utc};
+        }
+    }
+
+    if ((now_utc - dispatched_utc) < kCampaignWindowSec) {
+        contact_global_ts_[contact].push_back(dispatched_utc);
+        if (!campaign.empty()) {
+            const std::string camp_composite = contact + "\x1F" + campaign;
+            auto& cs = campaign_states_[camp_composite];
+            if (is_digest) {
+                cs.digest_timestamps.push_back(dispatched_utc);
+            } else {
+                cs.individual_timestamps.push_back(dispatched_utc);
+            }
+        }
+    }
 }
 
 // --- WebformDossierExporter ---

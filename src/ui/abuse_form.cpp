@@ -14,8 +14,8 @@ using namespace nuski::ui;
 // the site or the evidence while someone is filling in a form in another window.
 class AbuseFormDialog final : public ModalDialog {
 public:
-    AbuseFormDialog(InspectorTabs& inspector, dispatch::AbuseForm form,
-                    std::string provider, std::string guidance, std::string portal)
+    AbuseFormDialog(InspectorTabs& inspector, dispatch::AbuseForm form, std::string provider,
+                    std::string guidance, std::string portal, std::function<bool()> submit)
         : ModalDialog("Abuse form fields"), inspector_(inspector), portal_(std::move(portal)) {
         semanticId = "form";
         preferred = {770.f, 576.f};
@@ -102,6 +102,19 @@ public:
             open.semanticId = "form/open";
             open.tooltip = portal_;
             keep(open.clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this), &AbuseFormDialog::openPortal));
+        }
+        if (submit) {
+            auto& mark = buttonBar.emplace<Button>("Mark submitted", ButtonVariant::Outline);
+            mark.semanticId = "form/submitted";
+            mark.tooltip = "Record this provider only after you submit the website form. Stops email retries for "
+                           "this recipient.";
+            keep(mark.clicked.connect(nuski::WeakRef<AbuseFormDialog>(*this),
+                                      [submit = std::move(submit)](AbuseFormDialog& self) {
+                                          if (submit())
+                                              self.accept();
+                                          else
+                                              self.status_->accessibleName = "Refresh and retry.";
+                                      }));
         }
         auto& done = buttonBar.emplace<Button>("Done", ButtonVariant::Tonal);
         done.semanticId = "form/done";
@@ -224,8 +237,17 @@ void AppShell::showAbuseForm(const core::TargetRecord& target, bool launch) {
     } else if (guidance.empty()) {
         guidance = "Select a field to review it. Use Copy beside each field to paste its value into the provider's form.";
     }
+    std::function<bool()> submit;
+    if (!portal.empty() && !target.form_submitted && target.decision_state != core::DecisionState::Accepted &&
+        target.decision_state != core::DecisionState::DeliveryUnknown && !progress_running_) {
+        submit = [this, id = target.id] {
+            if (!engine_.recordCase(id, cases::Action::Submitted)) return false;
+            showToast("Form submitted", "Recorded for this provider. Use Cases to reopen.");
+            return true;
+        };
+    }
     auto dialog = std::make_unique<AbuseFormDialog>(*inspector_, std::move(form), std::move(provider),
-                                                   std::move(guidance), std::move(portal));
+                                                    std::move(guidance), std::move(portal), std::move(submit));
     auto* view = dialog.get();
     push(std::move(dialog), ctx_);
     if (launch) view->openPortal();

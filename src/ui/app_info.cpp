@@ -91,6 +91,9 @@ void AppShell::buildWelcome(FlexBox& parent) {
     paste.semanticId = "welcome/paste";
     auto& open = inputs.emplace<Button>("Open Email Files", ButtonVariant::Outline);
     open.semanticId = "welcome/open";
+    auto& learn = inputs.emplace<Button>("Get started", ButtonVariant::Outline);
+    learn.semanticId = "welcome/learn";
+    keep(learn.clicked.connect(nuski::WeakRef<AppShell>(*this), &AppShell::openTutorial));
     keep(paste.clicked.connect(nuski::WeakRef<AppShell>(*this), &AppShell::pasteFromClipboard));
     keep(open.clicked.connect(nuski::WeakRef<AppShell>(*this), &AppShell::openFilePicker));
     welcome.emplace<Label>("Review the delivery route, choose recipients and preview each report before sending.",

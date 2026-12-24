@@ -160,12 +160,10 @@ public:
     // checks persistent smtp_quota, dispatches over pooled TLS SMTP, and transitions
     // the outbox row atomically (strictly to DELIVERY_UNKNOWN on post-DATA disconnect/timeout).
     using PayloadBuilder = std::function<std::optional<SmtpSendRequest>(const core::OutboxDispatchRecord&)>;
-    void dispatchNextOutbox(
-        store::Store& store,
-        store::DispatchLock& held_lock,
-        const core::ProfileRecord& profile,
-        PayloadBuilder builder,
-        std::function<void(std::optional<int64_t> outbox_id, SmtpSendResult)> cb);
+    void dispatchNextOutbox(store::Store& store, store::DispatchLock& held_lock,
+                            const core::ProfileRecord& profile, PayloadBuilder builder,
+                            std::function<void(std::optional<int64_t> outbox_id, SmtpSendResult)> cb,
+                            int64_t expected_id = 0);
 
     // Profile pause & adaptive rate-halving state inspection / management.
     [[nodiscard]] bool isProfilePaused(int64_t profile_id) const;

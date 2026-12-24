@@ -28,3 +28,7 @@ vault.salt
 *.swp
 *.swo
 *~
+
+# Local helper caches and private backups
+__pycache__/
+*.ssb

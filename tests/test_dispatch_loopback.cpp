@@ -838,7 +838,7 @@ void testCooldownAndWebformExporter() {
 
         auto office = hreq;
         office.target_role = core::TargetRole::EspOperator;
-        office.abuse_to = "abuse@microsoft.com";
+        office.abuse_to = "junk@office365.microsoft.com";
         office.chain.enabled = true;
         office.queue_id = "Q31337";
         office.chain.trusted_ingress = true;
@@ -846,8 +846,14 @@ void testCooldownAndWebformExporter() {
             "X-AliDM-RcptTo: test-recipient-token\r\n" + office.raw_original_email;
         const auto office_arf = dispatch::ArfBuilder::build(office);
         CHECK(office_arf.part1_brief.find("Network Message ID: 00000000-1234") != std::string::npos);
+        CHECK(office_arf.rfc5322_message.find("Content-Disposition: attachment; filename=\"reported-message.eml\"\r\n") != std::string::npos);
         CHECK(office_arf.part3_payload.find("test-recipient-token") == std::string::npos);
         CHECK(office_arf.part1_brief.find("[your role: Email service] - SMTP peer 198.51.100.10, receiving queue Q31337") != std::string::npos);
+        auto azure = office;
+        azure.abuse_to = "cert@microsoft.com";
+        const auto azure_arf = dispatch::ArfBuilder::build(azure);
+        CHECK(azure_arf.part1_brief.find("Network Message ID: 00000000-1234") != std::string::npos);
+        CHECK(azure_arf.rfc5322_message.find("Content-Disposition: inline\r\n") != std::string::npos);
         auto private_copy = office;
         private_copy.queue_id = "person@recipient.example";
         const auto privacy_form = dispatch::WebformDossierExporter::buildForm(private_copy);
@@ -856,9 +862,23 @@ void testCooldownAndWebformExporter() {
         CHECK(dispatch::WebformDossierExporter::buildForm(office).description.find("Network Message ID") != std::string::npos);
         office.abuse_to = "abuse@unrelated.example";
         CHECK(dispatch::ArfBuilder::build(office).part1_brief.find("Network Message ID:") == std::string::npos);
-        office.abuse_to = "abuse@microsoft.com";
+        office.abuse_to = "junk@office365.microsoft.com";
         office.chain.trusted_ingress = false;
         CHECK(dispatch::ArfBuilder::build(office).part1_brief.find("Network Message ID:") == std::string::npos);
+
+        // CooldownCoalescer::seedDispatched restores 24h cap and 72h resource dedup across restarts.
+        dispatch::CooldownCoalescer seeded;
+        const int64_t t_now = 1797616800;
+        for (int i = 0; i < 5; ++i) {
+            seeded.seedDispatched("junk@office365.microsoft.com", "camp-" + std::to_string(i),
+                                  "res-" + std::to_string(i), "hash-" + std::to_string(i),
+                                  t_now - 3600 + i, false, t_now);
+        }
+        CHECK(seeded.globalCountLast24h("junk@office365.microsoft.com", t_now) == 5U);
+        const auto capped = seeded.evaluateAndRecord(
+            "junk@office365.microsoft.com", "camp-new", "res-new", "hash-new", t_now);
+        CHECK(capped.action == dispatch::CooldownCoalescer::Action::Suppress);
+        CHECK(capped.reason == dispatch::CooldownCoalescer::Reason::GlobalContactCap24h);
 
         auto ticket = hreq;
         ticket.target_role = core::TargetRole::EspOperator;
@@ -1438,18 +1458,24 @@ void testImapClientLoopback() {
         opts.tls.verify_hostname = "imap.test.local";
         dispatch::ImapClient client(reactor, opts);
 
-        auto pullSync = [&](bool use_auth_plain) {
+        auto pullSync = [&](bool use_auth_plain, bool verify = false, bool defer = false) {
             dispatch::ImapPullRequest req;
             req.profile = prof;
             req.secret = icfg.expected_password;
             req.folder_name = "SpamQueue";
             req.use_authenticate_plain = use_auth_plain;
+            req.verify_only = verify;
+            req.defer_cursor = defer;
             auto p = std::make_shared<std::promise<dispatch::ImapPullResult>>();
             auto f = p->get_future();
             client.pullFolder(std::move(req), store, [p](dispatch::ImapPullResult r) { p->set_value(std::move(r)); });
             return f.get();
         };
 
+        const auto probe = pullSync(false, true);
+        CHECK(probe.ok && probe.messages.empty() && !store.getImapCursor(prof.id, "SpamQueue"));
+        auto interrupted = pullSync(false, false, true);
+        CHECK(interrupted.ok && interrupted.messages.size() == 2 && !store.getImapCursor(prof.id, "SpamQueue"));
         // Pull 1: fetches UID 1 & 2, skips oversized UID 3 without dropping TLS, advances cursor to last_uid=3.
         const auto p1 = pullSync(false);
         CHECK(p1.ok);

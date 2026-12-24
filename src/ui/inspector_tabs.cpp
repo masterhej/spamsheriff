@@ -81,6 +81,7 @@ std::string holdExplanation(const core::TargetRecord& target) {
 }
 
 std::string shortTargetTag(const core::TargetRecord& t) {
+    if (t.form_submitted) return "FILED";
     if (t.contact_kind == core::ContactKind::WebformDossier &&
         t.decision_state == core::DecisionState::Draft) {
         return "PORTAL";
@@ -89,6 +90,7 @@ std::string shortTargetTag(const core::TargetRecord& t) {
 }
 
 nuski::ui::StatusPill::Tone targetPillTone(const core::TargetRecord& t) noexcept {
+    if (t.form_submitted) return nuski::ui::StatusPill::Tone::Success;
     if (t.contact_kind == core::ContactKind::WebformDossier &&
         t.decision_state == core::DecisionState::Draft) {
         return nuski::ui::StatusPill::Tone::Info;
@@ -110,6 +112,7 @@ std::string formatChecklistRowLabel(const core::TargetRecord& t) {
 }
 
 bool isTargetCheckedInChecklist(const core::TargetRecord& t) noexcept {
+    if (t.form_submitted) return false;
     if (t.contact_kind == core::ContactKind::WebformDossier) {
         return false;
     }
@@ -120,6 +123,7 @@ bool isTargetCheckedInChecklist(const core::TargetRecord& t) noexcept {
 }
 
 bool isTargetCheckable(const core::TargetRecord& t) noexcept {
+    if (t.form_submitted) return false;
     return !t.abuse_contact.empty() &&
            t.contact_kind != core::ContactKind::WebformDossier &&
            t.decision_state != core::DecisionState::Accepted &&
@@ -796,7 +800,7 @@ void InspectorTabs::rebuildChecklist() {
     std::size_t checkable = 0U;
     if (detail_.has_value()) {
         for (const auto& t : detail_->targets) {
-            if (t.contact_kind == core::ContactKind::WebformDossier) {
+            if (t.form_submitted || t.contact_kind == core::ContactKind::WebformDossier) {
                 ++portal_total;
                 continue;
             }
@@ -1143,10 +1147,11 @@ void InspectorTabs::refreshSelectedTargetView() {
         !detail_->message.archived && detail_->message.state != core::MessageState::Ignored;
     // Optional alternatives remain in the tools row. A required form always
     // sits next to its recipient, even when Retry Failed takes this space.
-    open_portal_btn_->visible = !retry_failed_btn_->visible && !direct_form && !portal.empty() &&
-        t && (t->decision_state == core::DecisionState::Draft || t->decision_state == core::DecisionState::Approved ||
-              t->decision_state == core::DecisionState::ReviewHold) && !detail_->message.archived &&
-        detail_->message.state != core::MessageState::Ignored;
+    open_portal_btn_->visible =
+        !retry_failed_btn_->visible && !direct_form && !portal.empty() && t && !t->form_submitted &&
+        (t->decision_state == core::DecisionState::Draft || t->decision_state == core::DecisionState::Approved ||
+         t->decision_state == core::DecisionState::ReviewHold) &&
+        !detail_->message.archived && detail_->message.state != core::MessageState::Ignored;
     open_portal_btn_->states.enabled = open_portal_btn_->visible;
     open_portal_btn_->tooltip = portal;
     suppress_btn_->states.enabled = t && !detail_->message.archived && !t->abuse_contact.empty() &&

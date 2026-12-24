@@ -214,6 +214,15 @@ public:
         std::string_view campaign_id,
         int64_t now_utc);
 
+    void seedDispatched(
+        std::string_view abuse_contact,
+        std::string_view campaign_id,
+        std::string_view resource_key,
+        std::string_view evidence_hash,
+        int64_t dispatched_utc,
+        bool is_digest,
+        int64_t now_utc);
+
     [[nodiscard]] uint32_t globalCountLast24h(
         std::string_view abuse_contact,
         int64_t now_utc) const;

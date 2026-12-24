@@ -20,12 +20,12 @@ mkdir "$portable"
 cp "$prefix/bin/spamsheriff" "$prefix/bin/spamsheriff-cli" \
     "$prefix/libexec/spamsheriff/whodis-gui-engine" "$licenses/LICENSE" \
     "$licenses/THIRD_PARTY_NOTICES.md" "$root/README.md" "$portable/"
-cp -R "$prefix/share/spamsheriff/data" "$portable/"
+cp -R "$prefix/share/spamsheriff/data" "$prefix/share/spamsheriff/tools" "$portable/"
 test -x "$portable/whodis-gui-engine"
 test "$("$portable/spamsheriff-cli" --version)" = "SpamSheriff $version"
 archive="spamsheriff-$version-linux-$arch.tar.gz"
 tar -czf "$work/$archive" -C "$portable" spamsheriff spamsheriff-cli whodis-gui-engine \
-    data LICENSE README.md THIRD_PARTY_NOTICES.md
+    data tools LICENSE README.md THIRD_PARTY_NOTICES.md
 
 image="spamsheriff-$version-$arch.AppImage"
 channel="gh-releases-zsync|masterhej|spamsheriff|latest|spamsheriff-*-$arch.AppImage.zsync"

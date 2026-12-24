@@ -3,6 +3,7 @@
 #include "core/sanitize.h"
 
 #include <algorithm>
+#include <ctime>
 
 namespace spamsheriff::ui {
 namespace {
@@ -146,6 +147,16 @@ private:
         const auto* e = selected_;
         title_->accessibleName = e ? e->name : "No matches";
         role_->accessibleName = e ? category(*e) : "Try a shorter name or another section.";
+        if (e) {
+            auto now = std::time(nullptr);
+            auto cutoff = cases::timestamp(now - 180 * 86400).substr(0, 10);
+            if (e->last_verified.size() != 10 || e->last_verified > cases::timestamp(now).substr(0, 10))
+                role_->accessibleName += " / No review date. Check the source.";
+            else
+                role_->accessibleName +=
+                    " / Verified " + e->last_verified + (e->last_verified < cutoff ? " / Recheck source" : "");
+            role_->tooltip = role_->accessibleName;
+        }
         copy_->visible = e && !mailbox(*e).empty();
         address_->accessibleName = !e ? "" : copy_->visible ? e->abuse_email :
             (e->webform_only ? "Web form required" : e->webform_url.empty() ? "Manual instructions" : "Online reporting");

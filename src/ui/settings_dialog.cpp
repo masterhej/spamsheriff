@@ -1160,24 +1160,15 @@ void SettingsDialog::onTestProfile() {
     if (!engine_) {
         return;
     }
-    if (prof_kind_ && prof_kind_->currentIndex() == 1U) {
-        if (prof_test_badge_) {
-            prof_test_badge_->accessibleName = "IMAP N/A";
-            prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
-        }
-        if (prof_status_) {
-            prof_status_->accessibleName = "Connection test is for SMTP profiles.";
-        }
-        return;
-    }
-
+    const bool imap = prof_kind_ && prof_kind_->currentIndex() == 1U;
+    const std::string protocol = imap ? "IMAP" : "SMTP";
     const std::string host = trimAscii(prof_host_ ? prof_host_->text() : std::string{});
     if (host.empty()) {
         if (prof_test_badge_) {
             prof_test_badge_->accessibleName = "Invalid";
             prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Warning;
         }
-        if (prof_status_) prof_status_->accessibleName = "Host is required to test SMTP connection.";
+        if (prof_status_) prof_status_->accessibleName = "Enter a host before testing.";
         return;
     }
 
@@ -1195,7 +1186,7 @@ void SettingsDialog::onTestProfile() {
 
     core::ProfileRecord rec;
     rec.id = editing_profile_id_.value_or(0);
-    rec.kind = core::ProfileKind::Smtp;
+    rec.kind = imap ? core::ProfileKind::Imap : core::ProfileKind::Smtp;
     rec.label = trimAscii(prof_label_ ? prof_label_->text() : std::string{});
     if (rec.label.empty()) {
         rec.label = host;
@@ -1222,9 +1213,8 @@ void SettingsDialog::onTestProfile() {
         prof_test_badge_->tone = nuski::ui::StatusPill::Tone::Info;
     }
     if (prof_status_) {
-        prof_status_->accessibleName =
-            "Testing SMTP connection to " + toSafeAsciiLine(host, 48U) + ":" +
-            std::to_string(rec.port);
+        prof_status_->accessibleName = "Testing " + protocol + " connection to " + toSafeAsciiLine(host, 48U) +
+                                       ":" + std::to_string(rec.port);
     }
 
     nuski::WeakRef<SettingsDialog> weak_self(*this);
@@ -1233,12 +1223,12 @@ void SettingsDialog::onTestProfile() {
         poster.emplace(loop_->poster());
     }
 
-    engine_->testSmtpProfileAsync(
-        std::move(rec),
-        secret_opt,
-        [weak_self, poster, req_gen](bool ok, dispatch::SmtpSendResult /*res*/, std::string summary) mutable {
-            auto apply = [weak_self, req_gen, ok, summary = std::move(summary)]() {
-                weak_self.invoke([req_gen, ok, &summary](SettingsDialog& self) {
+    engine_->testMailProfileAsync(
+        std::move(rec), secret_opt,
+        [weak_self, poster, req_gen, protocol](bool ok, dispatch::SmtpSendResult /*res*/,
+                                               std::string summary) mutable {
+            auto apply = [weak_self, req_gen, ok, protocol, summary = std::move(summary)]() {
+                weak_self.invoke([req_gen, ok, &summary, &protocol](SettingsDialog& self) {
                     if (self.test_request_gen_ != req_gen) {
                         return;
                     }
@@ -1246,7 +1236,7 @@ void SettingsDialog::onTestProfile() {
                         self.prof_test_btn_->setLoading(false);
                     }
                     if (self.prof_test_badge_) {
-                        self.prof_test_badge_->accessibleName = ok ? "SMTP OK" : "SMTP Failed";
+                        self.prof_test_badge_->accessibleName = protocol + (ok ? " OK" : " Failed");
                         self.prof_test_badge_->tone = ok
                             ? nuski::ui::StatusPill::Tone::Success
                             : nuski::ui::StatusPill::Tone::Danger;
@@ -1255,8 +1245,8 @@ void SettingsDialog::onTestProfile() {
                         self.prof_status_->accessibleName =
                             (ok ? "OK: " : "FAILED: ") + toSafeAsciiLine(summary, 110U);
                     }
-                    self.statusMessage.emit(
-                        ok ? "SMTP connection test succeeded." : "SMTP connection test failed.");
+                    self.statusMessage.emit(protocol +
+                                            (ok ? " connection test succeeded." : " connection test failed."));
                     if (auto* c = self.contextPtr(); c && c->window) {
                         c->window->requestFrame();
                     }

@@ -98,6 +98,7 @@ struct IntakeProgress {
     uint64_t added = 0;
     uint64_t duplicates = 0;
     uint64_t skipped = 0;
+    uint64_t replies = 0;
 };
 
 // A digest emits one update per covered target, just like the batch totals.
@@ -185,6 +186,12 @@ public:
         std::string contact_or_domain,
         std::string kind,
         std::string reason) override;
+    using Selection = std::shared_ptr<const std::unordered_set<int64_t>>;
+    [[nodiscard]] bool recordCase(int64_t target, cases::Action action, std::string ticket = {},
+                                  std::string note = {}, int64_t reply_id = 0);
+    void sendReviewed(int64_t profile_id, bool resume, Selection selected);
+    [[nodiscard]] std::vector<core::TargetRecord> reviewBatch(bool retry,
+                                                              std::optional<int64_t> message = {}) const;
     void sendApprovedBatch(int64_t smtp_profile_id, bool dry_run) override;
     void sendApprovedForMessage(int64_t msg_id, int64_t smtp_profile_id, bool dry_run);
 
@@ -305,10 +312,11 @@ public:
     [[nodiscard]] std::vector<core::OutboxDispatchRecord> listRecentOutbox(int64_t limit = 200) const;
 
     // SMTP Connectivity & Authentication Verification (no message sent, no policy/quota impact)
-    void testSmtpProfileAsync(
-        core::ProfileRecord profile,
-        std::optional<std::string_view> secret_plaintext,
-        std::function<void(bool ok, dispatch::SmtpSendResult result, std::string summary)> cb);
+    void syncMailbox(int64_t profile_id, std::string folder, bool replies,
+                     std::function<void(bool, std::string)> done);
+    void
+    testMailProfileAsync(core::ProfileRecord profile, std::optional<std::string_view> secret_plaintext,
+                         std::function<void(bool ok, dispatch::SmtpSendResult result, std::string summary)> cb);
 
     // CanaryGate & Auto-Send helpers
     [[nodiscard]] bool sendCanaryChallenge(
@@ -365,15 +373,16 @@ private:
     [[nodiscard]] bool hasProtectedOutbox(int64_t target_id) const;
     [[nodiscard]] std::vector<core::TargetRecord> resumableTargets(
         std::optional<int64_t> filter_msg_id, bool include_rejected) const;
-    void scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
-                       bool resume, bool include_rejected);
+    void scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id, bool resume,
+                       bool include_rejected, Selection selected = {});
     void notifyReportProgress(const core::TargetRecord& target, core::ReportStage stage, bool digest = false);
     void notifyBatchComplete(const BatchDispatchSummary& summary);
     bool dispatchBatchSync(int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
-                           std::string* error, std::optional<int64_t> filter_msg_id,
-                           bool resume, bool include_rejected);
+                           std::string* error, std::optional<int64_t> filter_msg_id, bool resume,
+                           bool include_rejected, Selection selected = {});
     bool runBatch(BatchDispatchSummary& summary, bool dry_run, std::vector<DispatchItemResult>* results_out,
-                  std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected);
+                  std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected,
+                  Selection selected = {});
 
     struct PendingIntakeItem {
         enum class Kind { EmlFile, MboxFile, RawBytes };
@@ -527,7 +536,7 @@ private:
     std::size_t in_flight_phase_a_ = 0;
 
     std::atomic<uint64_t> in_flight_messages_{0};
-    std::atomic<uint64_t> intake_added_{0}, intake_duplicates_{0}, intake_skipped_{0};
+    std::atomic<uint64_t> intake_added_{0}, intake_duplicates_{0}, intake_skipped_{0}, intake_replies_{0};
     std::atomic<uint32_t> dns_in_flight_{0};
     mutable std::mutex phase_c_retry_mu_;
     std::deque<std::shared_ptr<MessageWorkContext>> phase_c_retry_queue_;
@@ -538,7 +547,11 @@ private:
     // Active dedup & clustering state
     mutable std::mutex dedup_mu_;
     std::unordered_set<std::string> known_sha256s_;
+    std::unordered_set<std::string> known_canonical_sha256s_;
     std::unordered_set<std::string> active_sha256s_;
+    std::unordered_set<std::string> active_canonical_sha256s_;
+    std::unordered_map<std::string, std::string> active_sha256_to_canonical_;
+    std::unordered_map<int64_t, std::string> msg_canonical_sha256s_;
 
     mutable std::mutex cluster_mu_;
     parser::CampaignClusterer clusterer_;

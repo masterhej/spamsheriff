@@ -34,6 +34,7 @@ app="$work/dmg/SpamSheriff.app"
 mv "$work/install/SpamSheriff.app" "$app"
 contents="$app/Contents"
 cp "$work/install/bin/spamsheriff-cli" "$contents/MacOS/"
+cp -R "$work/install/share/spamsheriff/tools" "$contents/Resources/"
 cp "$root/LICENSE" "$root/README.md" "$root/packaging/THIRD_PARTY_NOTICES.md" "$contents/Resources/"
 test -x "$contents/Helpers/whodis-gui-engine"
 test -s "$contents/Resources/data/public_suffix_list.dat"
@@ -113,10 +114,26 @@ for binary in executables + list(frameworks.iterdir()):
             raise SystemExit(f"Non-relocatable reference {path} in {binary}")
 PY
 
-codesign --force --deep --sign - "$app"
+if [[ -n "${SPAMSHERIFF_MAC_IDENTITY:-}" ]]; then
+    : "${SPAMSHERIFF_NOTARY_PROFILE:?Specify a notarytool keychain profile for a signed build}"
+    sign=(codesign --force --options runtime --timestamp --sign "$SPAMSHERIFF_MAC_IDENTITY")
+    for binary in "$contents"/Frameworks/*.dylib "$contents"/Helpers/* "$contents"/MacOS/*; do
+        [[ -f "$binary" ]] || continue
+        "${sign[@]}" "$binary"
+    done
+    "${sign[@]}" "$app"
+else
+    codesign --force --deep --sign - "$app"
+fi
 codesign --verify --deep --strict "$app"
 test "$("$contents/MacOS/spamsheriff-cli" --version)" = "SpamSheriff $version"
 ln -s /Applications "$work/dmg/Applications"
 dmg="spamsheriff-$version-macos-$arch.dmg"
 hdiutil create -volname SpamSheriff -format UDZO -srcfolder "$work/dmg" "$work/$dmg"
+if [[ -n "${SPAMSHERIFF_MAC_IDENTITY:-}" ]]; then
+    codesign --force --timestamp --sign "$SPAMSHERIFF_MAC_IDENTITY" "$work/$dmg"
+    xcrun notarytool submit "$work/$dmg" --keychain-profile "$SPAMSHERIFF_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$work/$dmg"
+    xcrun stapler validate "$work/$dmg"
+fi
 mv -f "$work/$dmg" "$out/"

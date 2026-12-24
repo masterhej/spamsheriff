@@ -1,3 +1,4 @@
+#include "dispatch/oauth.h"
 #include "dispatch/smtp_pool.h"
 
 #include "core/paths.h"
@@ -873,6 +874,19 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
             return;
         }
 
+        if (std::string_view(req.secret).starts_with(oauth::marker)) {
+            auto response = oauth::encode(req.profile, req.secret);
+            if (response.empty()) {
+                failActiveAndReset(*conn, "OAuth sign-in expired or account settings changed. Sign in again.",
+                                   false);
+                return;
+            }
+            conn->state = ConnState::WaitAuthPlain;
+            armConnTimer(conn, options.command_timeout, "SMTP OAuth timeout");
+            queueWrite(conn, "AUTH XOAUTH2 " + response + "\r\n", "C: AUTH XOAUTH2 [REDACTED]");
+            core::cleanseString(response);
+            return;
+        }
         const std::string pref = core::toLowerAscii(req.preferred_auth);
         const bool want_login = (pref == "login") ||
                                 (pref.empty() && !conn->supports_auth_plain && conn->supports_auth_login);
@@ -1042,6 +1056,10 @@ struct SmtpPool::Impl : public std::enable_shared_from_this<SmtpPool::Impl> {
                 return;
             }
             case ConnState::WaitAuthPlain: {
+                if (reply.code == 334 && std::string_view(conn->active->req.secret).starts_with(oauth::marker)) {
+                    failActiveAndReset(*conn, "OAuth authentication refused. Sign in again.", false);
+                    return;
+                }
                 if (reply.code != 235) {
                     SmtpSendResult res = std::move(conn->current_result);
                     applyReplyClassification(*conn, reply, res);
@@ -1504,12 +1522,10 @@ void SmtpPool::verifyConnection(
     impl_->enqueueVerify(std::move(req), std::move(cb));
 }
 
-void SmtpPool::dispatchNextOutbox(
-    store::Store& store,
-    store::DispatchLock& held_lock,
-    const core::ProfileRecord& profile,
-    PayloadBuilder builder,
-    std::function<void(std::optional<int64_t> outbox_id, SmtpSendResult)> cb) {
+void SmtpPool::dispatchNextOutbox(store::Store& store, store::DispatchLock& held_lock,
+                                  const core::ProfileRecord& profile, PayloadBuilder builder,
+                                  std::function<void(std::optional<int64_t> outbox_id, SmtpSendResult)> cb,
+                                  int64_t expected_id) {
     if (isProfilePaused(profile.id)) {
         SmtpSendResult res;
         res.final_state = core::DecisionState::Deferred;
@@ -1520,7 +1536,7 @@ void SmtpPool::dispatchNextOutbox(
     }
 
     std::string claim_err;
-    const auto claimed = store.claimNextOutbox(profile.id, held_lock, &claim_err);
+    const auto claimed = store.claimNextOutbox(profile.id, held_lock, &claim_err, expected_id);
     if (!claimed.has_value()) {
         SmtpSendResult res;
         res.final_state = core::DecisionState::Skipped;

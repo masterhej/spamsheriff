@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <stdexcept>
 
 namespace spamsheriff::ui::statistics {
@@ -26,8 +27,8 @@ constexpr Color kTeal{0, 115, 104};
 
 class PdfCanvas final : public Canvas {
 public:
-    PdfCanvas(nuski::pdf::PdfDocument& document, const stats::Report& report, bool anonymize)
-        : doc(document), data(report), hide(anonymize) {
+    PdfCanvas(nuski::pdf::PdfDocument& document, const stats::Report& report, bool anonymize, int64_t since = 0)
+        : doc(document), data(report), hide(anonymize), since_(since) {
         // Use a real system face for selectable Unicode text. If the platform
         // only has a font collection or a CFF face the writer has Helvetica.
         if (auto font = gfx::defaultSystemFont(); font && font->face_index == 0) {
@@ -83,6 +84,48 @@ public:
         op.utf8Text = value;
     }
 
+    void renderOutcomes(const cases::Impact& report) {
+        auto heading = [&] {
+            text({kLeft, y, kWidth, 24},
+                 std::to_string(report.recurring) + " of " + std::to_string(report.campaigns) +
+                     " reported campaigns seen again. " + std::to_string(report.repeated) + " later messages.",
+                 kMuted, 15);
+            y += 32;
+            text({kLeft, y, 200, 22}, "Provider", kTeal, 14);
+            text({250, y, 200, 22}, "Response rate", kTeal, 14);
+            text({464, y, 294, 22}, "SMTP    Rejected    Forms    Replied    Resolved", kTeal, 13);
+            y += 30;
+        };
+        heading();
+        size_t n = 0;
+        for (const auto& p : report.providers) {
+            if (y + 60 > kBottom) {
+                finishPage();
+                startPage();
+                heading();
+            }
+            ++n;
+            const auto fraction =
+                p.reports ? static_cast<float>(p.acknowledged) / static_cast<float>(p.reports) : 0.f;
+            auto name = p.name.find_first_of("@/") == p.name.npos ? p.name : "Contact " + std::to_string(n);
+            text({kLeft, y, 200, 26}, name, kInk, 15);
+            box({250, y + 9, 132, 9}, kPale, 4);
+            if (fraction > 0) box({250, y + 9, 132 * fraction, 9}, kTeal, 4);
+            text({394, y, 55, 26}, p.reports ? std::to_string(static_cast<int>(fraction * 100 + .5f)) + "%" : "-",
+                 kInk, 14);
+            float x = 455;
+            for (auto value : {p.accepted, p.rejected, p.forms, p.acknowledged, p.resolved}) {
+                text({x, y, 60, 26}, std::to_string(value), kInk, 14, AlignText::Middle);
+                x += 60;
+            }
+            y += 31;
+        }
+        text({kLeft, y + 5, kWidth, 22},
+             "SMTP counts accepted recipients. A reply does not imply resolution. Recurrence does not prove "
+             "causation.",
+             kMuted, 12);
+        finishPage();
+    }
     void render() {
         auto palette = nuski::themeTokens(nuski::Theme::Daylight);
         palette.surface = kPale;
@@ -146,9 +189,19 @@ private:
             const std::string group(stats::kLabels[static_cast<std::size_t>(data.filter.group)]);
             text({216, 30, 230, 24}, "Filtered by " + group, kMuted, 14);
         }
-        text({kLeft, 56, 400, 39}, doc.pageCount() ? "Message rankings" : "Spam statistics", kInk, 30);
-        text({436, 35, 322, 20}, hide ? "Anonymized" : "Private  /  Includes identifiers", kMuted, 13, AlignText::Right);
-        text({418, 63, 340, 26}, data.period() + "   UTC", kInk, 17, AlignText::Right);
+        text({kLeft, 56, 400, 39},
+             data.total == 0   ? "Reporting outcomes"
+             : doc.pageCount() ? "Message rankings"
+                               : "Spam statistics",
+             kInk, 30);
+        text({436, 35, 322, 20},
+             data.total == 0 ? "Provider summary"
+             : hide          ? "Anonymized"
+                             : "Private  /  Includes identifiers",
+             kMuted, 13, AlignText::Right);
+        text({418, 63, 340, 26},
+             (data.total ? data.period() : (since_ ? "Since " + stats::date(since_) : "All dates")) + "   UTC",
+             kInk, 17, AlignText::Right);
         y = 112;
     }
 
@@ -240,12 +293,27 @@ private:
     nuski::pdf::PdfDocument& doc;
     const stats::Report& data;
     bool hide;
+    int64_t since_;
     float y = 0;
     std::optional<gfx::FontFace> face;
     gfx::VectorRecording page;
 };
 
 } // namespace
+
+bool saveOutcomes(const cases::Impact& impact, int64_t since, const std::filesystem::path& path) {
+    if (impact.providers.empty()) return false;
+    nuski::pdf::PdfOptions options;
+    options.metadata.title = "Reporting outcomes";
+    options.metadata.creator = "SpamSheriff";
+    nuski::pdf::PdfDocument document(options);
+    stats::Report report;
+    report.now = std::time(nullptr);
+    PdfCanvas canvas(document, report, true, since);
+    canvas.renderOutcomes(impact);
+    auto bytes = document.finalize();
+    return !bytes.empty() && core::writeFileAtomicallySecure(path, bytes, false);
+}
 
 bool savePdf(const stats::Report& report, const std::filesystem::path& path, bool anonymize, std::string* error) {
     if (!report.total) {

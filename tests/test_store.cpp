@@ -1,5 +1,7 @@
 #include "core/interfaces.h"
 #include "core/paths.h"
+#include "core/release.h"
+#include "dispatch/oauth.h"
 #include "core/platform_file.h"
 #include "core/psl.h"
 #include "core/sanitize.h"
@@ -1113,6 +1115,163 @@ void testWhitelistSchemaUpgrade() {
     CHECK(existing && existing->sha256 == msg.sha256);
     CHECK(store.addWhitelist("trusted.example", "domain", "upgraded", 123));
     CHECK(store.isWhitelistedEntry("trusted.example"));
+}
+
+void testCasesAndUpdates() {
+    using namespace spamsheriff;
+    using namespace spamsheriff::core;
+    using cases::Action;
+    TempDir dir("case-history");
+    store::Store db;
+    CHECK(db.open(dir.path));
+    MessageRecord m;
+    m.sha256 = m.blob_sha256 = sha256Hex("report");
+    m.subject_utf8 = "Bonus for you";
+    m.arrived_at = 100;
+    auto mail = db.insertMessage(m).value_or(0);
+    TargetRecord t;
+    t.msg_id = mail;
+    t.operator_name = "Test provider";
+    t.abuse_contact = "abuse@one.example";
+    t.decision_state = DecisionState::Rejected;
+    auto a = db.insertTarget(t).value_or(0);
+    t.abuse_contact = "abuse@two.example";
+    auto b = db.insertTarget(t).value_or(0);
+    CHECK(a && b && a != b);
+    CHECK(db.logCase(a, {200, Action::Submitted, {}, {}, {}}));
+    CHECK(!db.logCase(a, {201, Action::Submitted, {}, {}, {}}));
+    CHECK(db.getTargetById(a)->form_submitted && !db.getTargetById(b)->form_submitted);
+    CHECK(db.getTargetById(a)->decision_state == DecisionState::Rejected);
+    CHECK(db.logCase(a, {210, Action::Note, "ABC-574", "Form confirmation", {}}));
+    auto r = cases::parseReply("From: support@one.example\r\nMessage-ID: <r@example>\r\nSubject: [ABC-574]\r\n"
+                               "In-Reply-To: <arf-101@report.example>\r\n\r\nWe received your message. This does "
+                               "not mean the problem is resolved.");
+    CHECK(r && r->excerpt.find("received") != r->excerpt.npos);
+    if (!r) return;
+    CHECK(r->candidates(db.listCases()) == std::vector<int64_t>{a});
+    CHECK(db.matchesReply(*r));
+    CHECK(db.listCases(false).size() == 2);
+    auto digest = db.listCases();
+    for (auto& rec : digest)
+        rec.references = {"<arf-101@report.example>"};
+    CHECK(r->candidates(digest).size() == 2);
+    auto close = *r;
+    close.subject = "ABC-5742";
+    CHECK(close.candidates(db.listCases()).empty());
+    CHECK(!db.matchesReply(close));
+
+    // Microsoft CDOC SIR* replies strip In-Reply-To / References and reply from cdoccm@microsoft.com
+    // with "SIR<digits> - FW: <original subject>" (sometimes truncated after 35+ chars).
+    {
+        MessageRecord ms_msg;
+        ms_msg.sha256 = ms_msg.blob_sha256 = sha256Hex("ms-cdoc-reply-test");
+        ms_msg.subject_utf8 = "Throw away your glasses: 10-second ritual rejuvenates 96% of eye cells";
+        ms_msg.arrived_at = 150;
+        const auto ms_mid = db.insertMessage(ms_msg).value_or(0);
+        TargetRecord ms_t;
+        ms_t.msg_id = ms_mid;
+        ms_t.operator_name = "Microsoft 365 / Exchange Online";
+        ms_t.abuse_contact = "junk@office365.microsoft.com";
+        ms_t.decision_state = DecisionState::Accepted;
+        const auto ms_tid = db.insertTarget(ms_t).value_or(0);
+        CHECK(ms_tid > 0);
+
+        auto cdoc = cases::parseReply(
+            "From: CDOC Case Management <cdoccm@microsoft.com>\r\n"
+            "Message-ID: <sir-1@microsoft.com>\r\n"
+            "Subject: SIR25732581 - FW: Throw away your glasses: 10-second ritual\r\n"
+            " rejuvenates 96% of eye  cell\r\n\r\n"
+            "To report junk mail from Office 365 tenants, send to junk@office365.microsoft.com.\r\n");
+        CHECK(cdoc.has_value());
+        if (cdoc) {
+            CHECK(cdoc->candidates(db.listCases()) == std::vector<int64_t>{ms_tid});
+            CHECK(db.matchesReply(*cdoc));
+        }
+
+        // Unrelated freemail sender echoing same subject must NOT match!
+        auto fake_reply = cases::parseReply(
+            "From: spammer@gmail.com\r\n"
+            "Message-ID: <fake-1@gmail.com>\r\n"
+            "Subject: FW: Throw away your glasses: 10-second ritual rejuvenates 96% of eye cells\r\n\r\nHi\r\n");
+        CHECK(fake_reply.has_value());
+        if (fake_reply) {
+            CHECK(fake_reply->candidates(db.listCases()).empty());
+            CHECK(!db.matchesReply(*fake_reply));
+        }
+        CHECK(db.deleteMessage(ms_mid));
+    }
+    CHECK(db.queueReply(*r));
+    CHECK(!db.queueReply(*r));
+    CHECK(db.pendingReplies().size() == 1);
+    if (db.pendingReplies().empty()) return;
+    auto id = db.pendingReplies().front().id;
+    CHECK(db.logCase(a, {235, Action::Acknowledged, {}, {}, {}}, id));
+    CHECK(!db.logCase(b, {240, Action::Resolved, {}, {}, {}}, id));
+    CHECK(db.pendingReplies().empty());
+    CHECK(db.setMessagesArchived({mail}, true));
+    CHECK(!db.logCase(b, {250, Action::Submitted, {}, {}, {}}));
+    CHECK(db.stageImport(m.sha256));
+    CHECK(db.setPreference("test", "remember"));
+    db.close();
+    CHECK(db.open(dir.path));
+    CHECK(db.pendingImports() == std::vector<std::string>{m.sha256});
+    db.finishImport(m.sha256);
+    CHECK(db.pendingImports().empty() && db.preference("test") == "remember");
+    auto records = db.listCases();
+    CHECK(records.size() == 2);
+    for (auto& c : records)
+        if (c.target == a) {
+            CHECK(c.archived && c.matches("abc-574") && c.status() == "Acknowledged");
+            CHECK(c.history.size() == 3 && !c.history.back().reply.empty());
+            c.campaign = "abc";
+        }
+    core::RowSummary later;
+    later.cluster_id = "abc";
+    later.arrived_at = 243;
+    auto impact = cases::summarize(records, {later});
+    CHECK(impact.providers.size() == 1 && impact.recurring == 1 && impact.repeated == 1);
+    if (!impact.providers.empty()) {
+        auto& p = impact.providers[0];
+        CHECK(p.rejected == 2 && p.forms == 1 && p.resolved == 0 && p.acknowledged == 1 &&
+              p.response_seconds == 35);
+    }
+    CHECK(db.setMessagesArchived({mail}, false));
+    CHECK(db.logCase(a, {255, Action::Reopened, {}, {}, {}}));
+    CHECK(!db.getTargetById(a)->form_submitted);
+    CHECK(db.logCase(a, {270, Action::Resolved, "ABC-574", "Provider confirmed removal", {}}));
+    CHECK(db.deleteMessage(mail));
+    CHECK(db.listCases().empty() && db.pendingReplies().empty());
+    auto auth = dispatch::oauth::profile("google", "reader@example.org", ProfileKind::Imap);
+    CHECK(auth && auth->port == 993);
+    auto entry = std::string(dispatch::oauth::marker) + "google\nreader@example.org\n1000\nmock.test";
+    CHECK(auth && !dispatch::oauth::encode(*auth, entry, 100).empty());
+    CHECK(auth && dispatch::oauth::encode(*auth, entry, 1001).empty());
+    if (auth) {
+        auth->host = "unrelated.example";
+        CHECK(dispatch::oauth::encode(*auth, entry, 100).empty());
+    }
+    std::vector<cases::Record> large(20000);
+    for (size_t i = 0; i < large.size(); ++i) {
+        auto& record = large[i];
+        record.provider = "Provider " + std::to_string(i % 50);
+        record.delivery = "ACCEPTED";
+        record.ticket = "CASE-" + std::to_string(i);
+        record.target = static_cast<int64_t>(i + 1);
+    }
+    cases::Reply lookup;
+    lookup.subject = "Re: CASE-19753";
+    CHECK(lookup.candidates(large) == std::vector<int64_t>{19754});
+    auto perf = cases::summarize(large, {});
+    CHECK(perf.providers.size() == 50 && perf.providers[0].accepted == 400 && perf.providers[0].open == 400);
+    CHECK(release::version("v0.10.0") > release::version("0.9.8"));
+    CHECK(!release::version("0.5") && !release::version("v9.2.0-rc"));
+    std::string meta =
+        R"({"tag_name":"v1.2.3","assets":[{"name":"spamsheriff-1.2.3-x","browser_download_url":"https://github.com/masterhej/spamsheriff/releases/download/v1.2.3/spamsheriff-1.2.3-x","digest":"sha256:)" +
+        sha256Hex("build") + R"("}]})";
+    auto asset = release::select(meta, "-x");
+    CHECK(asset && asset->matches("build") && !asset->matches("tampered"));
+    meta.replace(meta.find("github.com"), 10, "other.test");
+    CHECK(!release::select(meta, "-x"));
 }
 
 void testDeleteDigestMember() {
@@ -2403,6 +2562,7 @@ int main(int argc, char** argv) {
     testBlobStore();
     testWhitelistSchemaUpgrade();
     testDeleteDigestMember();
+    testCasesAndUpdates();
     testSplitSqliteStoreAndDispatchLock();
     testMultiProcessDispatchLockAndClaim(std::filesystem::absolute(argumentPath(0, argv)));
 

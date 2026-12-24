@@ -69,21 +69,21 @@ namespace {
 bool isReadyRow(const core::RowSummary& r) noexcept {
     if (r.state == core::MessageState::Ignored) return false;
     return r.approved_count > 0U ||
-           (r.state == core::MessageState::Approved && r.sent_count == 0U);
+           (!r.submitted_count && r.state == core::MessageState::Approved && r.sent_count == 0U);
 }
 
 bool isHoldRow(const core::RowSummary& r) noexcept {
     if (r.state == core::MessageState::Ignored) return false;
-    return r.state == core::MessageState::Held || r.held_count > 0U;
+    return (!r.submitted_count && r.state == core::MessageState::Held) || r.held_count > 0U;
 }
 
 bool isReportedRow(const core::RowSummary& r) noexcept {
-    return r.state == core::MessageState::Reported || r.sent_count > 0U;
+    return r.state == core::MessageState::Reported || r.sent_count > 0U || r.submitted_count > 0U;
 }
 
 bool isFailedRow(const core::RowSummary& r) noexcept {
     if (r.state == core::MessageState::Ignored) return false;
-    return r.state == core::MessageState::Failed || r.failed_count > 0U;
+    return (!r.submitted_count && r.state == core::MessageState::Failed) || r.failed_count > 0U;
 }
 
 int progressSortRank(const core::RowSummary& r) noexcept {
@@ -93,8 +93,8 @@ int progressSortRank(const core::RowSummary& r) noexcept {
     if (r.sent_count > 0U && r.failed_count > 0U) return 2;
     if (r.sent_count > 0U && r.sent_count < r.target_count) return 3;
     if (r.approved_count > 0U) return 4;
-    if (r.held_count > 0U || r.state == core::MessageState::Held) return 5;
-    if (r.sent_count > 0U || r.state == core::MessageState::Reported) return 6;
+    if (isHoldRow(r)) return 5;
+    if (isReportedRow(r)) return 6;
     if (r.state == core::MessageState::Failed) return 1;
     return 7;
 }
@@ -121,16 +121,18 @@ std::string formatSendProgressCell(const core::RowSummary& r) {
     if (r.failed_count > 0U) {
         return "FAILED " + std::to_string(r.failed_count) + "/" + std::to_string(r.target_count);
     }
-    if (r.state == core::MessageState::Reported) {
+    if (r.submitted_count && !r.target_count && !r.portal_count)
+        return "FILED " + std::to_string(r.submitted_count);
+    if (r.state == core::MessageState::Reported && !r.submitted_count) {
         return "SENT";
     }
-    if (r.state == core::MessageState::Failed) {
+    if (isFailedRow(r)) {
         return "FAILED";
     }
     if (r.approved_count > 0U) {
         return "READY " + std::to_string(r.approved_count) + "/" + std::to_string(r.target_count);
     }
-    if (r.held_count > 0U || r.state == core::MessageState::Held) {
+    if (isHoldRow(r)) {
         if (r.target_count > 0U) {
             return "HELD 0/" + std::to_string(r.target_count);
         }

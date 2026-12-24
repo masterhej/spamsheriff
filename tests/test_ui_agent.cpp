@@ -246,6 +246,7 @@ struct TestHarness {
         opts.enable_whodis_cli_fallback = false;
         opts.dns_override = &dns;
         opts.whodis_override = &whodis;
+        opts.imap_tls_override = smtp_tls_override;
         opts.smtp_tls_override = std::move(smtp_tls_override);
         opts.evaluation_time_override = kTestBaseUtc + 60;
 
@@ -412,6 +413,11 @@ void testStatisticsDashboard(const nuski::gfx::FontFace& font) {
     CHECK(bytes.find("%%EOF") != std::string::npos && bytes.find("xref") != std::string::npos);
     CHECK(bytes.find("/Type /Page ") != bytes.rfind("/Type /Page "));
     CHECK(!ui::statistics::savePdf(report, path, false, &error)); // preserve the existing anonymous file
+    spamsheriff::cases::Impact outcomes;
+    outcomes.providers.resize(50);
+    outcomes.providers.front().name = "example provider";
+    CHECK(ui::statistics::saveOutcomes(outcomes, 0, h.dir.path / "outcomes.pdf"));
+    CHECK(!ui::statistics::saveOutcomes(outcomes, 0, h.dir.path / "outcomes.pdf"));
     CHECK(!ui::statistics::savePdf({}, h.dir.path / "empty.pdf", true));
     CHECK(ui::statistics::savePdf(report, h.dir.path / "private.pdf", false));
     clickWidget(*h.ctx, shell, *shell.find("statistics/refresh"));
@@ -419,6 +425,75 @@ void testStatisticsDashboard(const nuski::gfx::FontFace& font) {
     h.ctx->flushDeferred();
     pumpHeadless(h.loop);
     CHECK(!shell.top());
+}
+
+void testReplyFolder(const nuski::gfx::FontFace& font) {
+    auto cert = test::generateSelfSignedCert("mail.test.local", "DNS:mail.test.local,IP:127.0.0.1", 402);
+    test::LoopbackImapConfig cfg;
+    cfg.cert = cert;
+    cfg.tls_mode = core::TlsMode::StartTls;
+    test::LoopbackImapFolder folder;
+    folder.uidvalidity = 88;
+    folder.messages = {{1, 0, 0,
+                        "From: desk@host.example\r\nMessage-ID: <123@host.example>\r\n"
+                        "Subject: Ticket 8741\r\n\r\nYour message has been received."}};
+    cfg.folders["Replies"] = folder;
+    test::LoopbackImapServer server(cfg);
+    dispatch::TlsClientConfig tls;
+    tls.ca_pem = cert.cert_pem;
+    tls.use_default_verify_paths = false;
+    tls.verify_hostname = "mail.test.local";
+    TestHarness h("reply_folder", font, tls);
+    core::ProfileRecord account;
+    account.kind = core::ProfileKind::Imap;
+    account.host = "127.0.0.1";
+    account.label = "Reply inbox";
+    account.port = server.port();
+    account.username = cfg.expected_username;
+    account.tls_mode = cfg.tls_mode;
+    auto id = h.engine->saveProfile(account, cfg.expected_password);
+    CHECK(id);
+    if (!id) return;
+    h.shell->openMailbox();
+    assertAuditsPass(*h.shell, *h.ctx, 1024, 680, "mailbox/profile");
+    h.shell->close(*h.ctx);
+    h.ctx->flushDeferred();
+    for (int i = 0; i < 2; ++i) {
+        auto finish = std::make_shared<std::promise<bool>>();
+        auto result = finish->get_future();
+        h.engine->syncMailbox(*id, "Replies", true, [finish](bool ok, std::string) { finish->set_value(ok); });
+        CHECK(result.wait_for(std::chrono::seconds(10)) == std::future_status::ready && result.get());
+        CHECK(h.engine->store().pendingReplies().size() == 1);
+        CHECK(h.engine->listRowSummaries().empty());
+        auto cursor = h.engine->store().getImapCursor(*id, "Replies");
+        CHECK(cursor && cursor->last_uid == 1);
+    }
+    h.shell->openCases();
+    auto* tabs = dynamic_cast<nuski::ui::SegmentedControl*>(h.shell->find("cases/tabs"));
+    CHECK(tabs);
+    if (tabs) tabs->select(2);
+    assertAuditsPass(*h.shell, *h.ctx, 1024, 680, "cases/replies");
+    CHECK(!h.shell->find("cases/apply")->states.enabled);
+}
+
+void testWorkspaceTools(const nuski::gfx::FontFace& font) {
+    TestHarness h("workspace_tools", font);
+    auto& shell = *h.shell;
+    for (auto action : {"tools.cases", "tools.search", "tools.outcomes", "tools.mailbox", "tools.preferences",
+                        "help.tutorial", "help.updates"}) {
+        CHECK(shell.actionRegistry().trigger(action));
+        CHECK(shell.top());
+        assertAuditsPass(shell, *h.ctx, 1024, 680, action);
+        if (shell.find("tour/a")) {
+            for (auto name : {"tour/b", "tour/a", "tour/b"})
+                clickWidget(*h.ctx, shell, *shell.find(name));
+            CHECK(!shell.find("tour/a")->visible);
+        }
+        shell.close(*h.ctx);
+        h.ctx->flushDeferred();
+        CHECK(!shell.top());
+    }
+    CHECK(h.engine->listRowSummaries().empty());
 }
 
 void testAboutAndThemes(const nuski::gfx::FontFace& font) {
@@ -1605,8 +1680,23 @@ void testDirectReportForms(const nuski::gfx::FontFace& font) {
     click("form/open");
     CHECK(opened.size() == 3 && opened.back() == cloudflare);
     CHECK(!shell.find("form/copy_link")->visible);
-    click("form/done");
+    click("form/submitted");
+    pumpHeadless(h.loop, 60);
     CHECK(engine.store().getTargetById(cf_id)->decision_state == DecisionState::Draft);
+    CHECK(engine.store().getTargetById(cf_id)->form_submitted);
+    CHECK(!engine.store().getTargetById(pb_id)->form_submitted);
+    CHECK(shell.find("workflow/hint")->accessibleName.find("Porkbun") != std::string::npos);
+    CHECK(engine.recordCase(cf_id, cases::Action::Reopened));
+    pumpHeadless(h.loop, 60);
+    CHECK(!engine.store().getTargetById(cf_id)->form_submitted);
+    CHECK(shell.find("workflow/state")->accessibleName.find("of 2") != std::string::npos);
+    ui::QueueTableView filed;
+    core::RowSummary form_only;
+    form_only.msg_id = msg_id;
+    form_only.submitted_count = 1;
+    form_only.state = core::MessageState::Failed;
+    filed.setSummaries({form_only});
+    CHECK(filed.cellText(0, 1) == "FILED 1");
     CHECK(engine.setMessagesArchived({msg_id}, true));
     pumpHeadless(h.loop, 60);
     CHECK(triage.queueTable().rowCount() == 0);
@@ -2136,6 +2226,15 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
     table.selectMessageId(*first_id);
     server.pushRcptReply("550 5.1.1 No longer accepts email\r\n");
     h.shell->triggerSendBatch();
+    auto* confirm = h.shell->find("batch/confirm");
+    CHECK(confirm && confirm->states.enabled);
+    if (!confirm) return;
+    assertAuditsPass(*h.shell, *h.ctx, 1024, 680, "batch/review");
+    clickWidget(*h.ctx, *h.shell, *h.shell->find("batch/clear"));
+    CHECK(!confirm->states.enabled);
+    clickWidget(*h.ctx, *h.shell, *h.shell->find("batch/all"));
+    CHECK(confirm->states.enabled);
+    clickWidget(*h.ctx, *h.shell, *confirm);
     CHECK(waitUntil([&]() {
         return action && action->accessibleName == "Open form" && delivery->visible;
     }));
@@ -2160,8 +2259,13 @@ void testSmtpTestButtonAndSendProgress(const nuski::gfx::FontFace& font) {
         clickWidget(*h.ctx, *h.shell, *copy);
         CHECK(h.ctx->paste() == "https://spamorigin.example/claim/92");
     } else CHECK(false);
-    if (auto* done = h.shell->find("form/done")) clickWidget(*h.ctx, *h.shell, *done);
+    auto* submitted = h.shell->find("form/submitted");
+    CHECK(submitted && submitted->states.enabled);
+    if (submitted) clickWidget(*h.ctx, *h.shell, *submitted);
     h.ctx->flushDeferred();
+    pumpHeadless(h.loop, 80);
+    CHECK(h.engine->store().getTargetById(*rejected_id)->form_submitted);
+    CHECK(!h.engine->needsReportForm(*h.engine->store().getTargetById(*rejected_id)));
     CHECK(delivery->visible && server.receivedMessages().size() == 1U);
     CHECK(h.engine->store().getTargetById(*rejected_id)->decision_state == core::DecisionState::Rejected);
     clickWidget(*h.ctx, *h.shell, *progress);
@@ -2324,6 +2428,8 @@ int main() {
 
     testCliPaths();
     testStatisticsDashboard(*font);
+    testWorkspaceTools(*font);
+    testReplyFolder(*font);
     testAboutAndThemes(*font);
     testFileDropAndPasteIngest(*font);
     testForensicEditorReflow(*font);

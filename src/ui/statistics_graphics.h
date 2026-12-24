@@ -1,4 +1,5 @@
 #pragma once
+#include "core/cases.h"
 
 #include "core/mail_statistics.h"
 
@@ -26,6 +27,7 @@ void drawOverview(Canvas& canvas, const nuski::ThemeTokens& theme, RectF area,
                   const stats::Report& report, nuski::gfx::Vec2 pointer = {-1, -1});
 Color seriesColor(std::size_t index, Color surface);
 std::string groupHint(stats::Group group, const stats::Report& report);
+[[nodiscard]] bool saveOutcomes(const cases::Impact& impact, int64_t since, const std::filesystem::path& path);
 [[nodiscard]] bool savePdf(const stats::Report& report, const std::filesystem::path& path,
                            bool anonymize, std::string* error = nullptr);
 

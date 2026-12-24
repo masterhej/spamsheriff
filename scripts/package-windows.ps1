@@ -82,8 +82,18 @@ try {
     Invoke-CheckedTool cmake @('--build', $build, '--parallel')
     if (!$SkipTests) { Invoke-CheckedTool ctest @('--test-dir', $build, '--output-on-failure') }
 
+    function Invoke-SpamSheriffSigning([string]$Path) {
+        if (!$env:SPAMSHERIFF_WINDOWS_THUMBPRINT) { return }
+        if (!$env:SPAMSHERIFF_TIMESTAMP_URL -or $env:SPAMSHERIFF_TIMESTAMP_URL -notmatch '^https://') {
+            throw 'Set SPAMSHERIFF_TIMESTAMP_URL to the certificate provider HTTPS timestamp service.'
+        }
+        Invoke-CheckedTool signtool.exe @('sign', '/sha1', $env:SPAMSHERIFF_WINDOWS_THUMBPRINT,
+            '/fd', 'SHA256', '/tr', $env:SPAMSHERIFF_TIMESTAMP_URL, '/td', 'SHA256', $Path)
+        Invoke-CheckedTool signtool.exe @('verify', '/pa', $Path)
+    }
     foreach ($file in 'spamsheriff.exe', 'spamsheriff-cli.exe', 'whodis-gui-engine.exe') {
         Copy-Item -LiteralPath "$build\bin\$file" -Destination $stage
+        Invoke-SpamSheriffSigning (Join-Path $stage $file)
     }
     $dlls = @(Get-ChildItem -LiteralPath "$build\bin" -File -Filter '*.dll')
     if (!$dlls.Count) { throw 'Missing vcpkg runtime DLLs in build\bin.' }
@@ -93,6 +103,8 @@ try {
             Copy-Item -Destination $stage -Force
     }
     Copy-Item -LiteralPath "$root\data" -Recurse -Destination $stage
+    New-Item -ItemType Directory -Path "$stage\tools" -Force | Out-Null
+    Copy-Item -LiteralPath "$root\scripts\spamsheriff_tools.py", "$root\docs\maintenance.md" -Destination "$stage\tools"
     Copy-Item -LiteralPath "$root\docs\assets\spamsheriff-icon.png" -Destination "$stage\data"
     Copy-Item -LiteralPath "$root\LICENSE", "$root\README.md", "$root\packaging\THIRD_PARTY_NOTICES.md" -Destination $stage
     $hostIsArm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64
@@ -121,6 +133,7 @@ try {
     Invoke-CheckedTool $Makensis @('/WX', "/DAPP_SOURCE=$stage", "/DUNINSTALL_MANIFEST=$manifest",
         "/DAPP_ICON=$root\packaging\resources\spamsheriff.ico", "/DVERSION=$Version",
         "/DOUTPUT_FILE=$setup", "$root\packaging\windows\installer.nsi")
+    Invoke-SpamSheriffSigning $setup
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
     if ($TestInstaller) {

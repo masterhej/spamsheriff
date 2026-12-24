@@ -39,16 +39,14 @@ struct CliOptions {
     std::vector<std::filesystem::path> positional_paths;
     std::string parse_error;
     bool resume = false;
+    bool oauth_import = false;
 
     [[nodiscard]] bool ok() const noexcept { return parse_error.empty(); }
 
     [[nodiscard]] bool hasCliAction() const noexcept {
-        return help_requested || version_requested ||
-               analyze_path.has_value() ||
-               calibrate_mailhosts_dir.has_value() ||
-               arf_out_dir.has_value() ||
-               watch_dir.has_value() ||
-               dry_run || send || resume || imap_pull || watch || json_output ||
+        return help_requested || version_requested || analyze_path.has_value() ||
+               calibrate_mailhosts_dir.has_value() || arf_out_dir.has_value() || watch_dir.has_value() ||
+               dry_run || send || resume || oauth_import || imap_pull || watch || json_output ||
                !positional_paths.empty();
     }
 };

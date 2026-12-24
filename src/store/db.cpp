@@ -7,6 +7,7 @@
 #include <nuski/core/json.h>
 
 #include <charconv>
+#include <unordered_map>
 #include <system_error>
 #include <utility>
 
@@ -324,6 +325,7 @@ core::TargetRecord readTargetRow(sqlite3_stmt* stmt) {
     t.reasons_json = colText(stmt, 10);
     t.decision_state = parseDecisionState(colText(stmt, 11));
     t.frozen_evidence_sha256 = colText(stmt, 12);
+    t.form_submitted = sqlite3_column_int(stmt, 13) != 0;
     return t;
 }
 
@@ -1390,24 +1392,31 @@ bool Store::updateMessageState(int64_t msg_id, core::MessageState state, std::st
 bool Store::setMessagesArchived(const std::vector<int64_t>& ids, bool archived, std::string* error) {
     // Guard both the targets (including digest members) and the real SMTP outbox.
     // A stale selection or a new send rolls back the whole action, including Undo.
-    return stateTransaction([&] {
-        auto stmt = prepareStmt(state_db_, archived
-            ? "INSERT OR IGNORE INTO archived_messages(msg_id) SELECT id FROM messages WHERE id=?1 "
-              "AND NOT EXISTS (SELECT 1 FROM targets t LEFT JOIN outbox_dispatches o ON o.target_id=t.id "
-              "WHERE t.msg_id=?1 AND (t.decision_state IN ('QUEUED','SENDING') OR o.state IN ('QUEUED','SENDING')))"
-            : "DELETE FROM archived_messages WHERE msg_id=?1", error);
-        if (!stmt) return false;
-        for (const auto id : ids) {
-            sqlite3_reset(stmt.get());
-            sqlite3_bind_int64(stmt.get(), 1, id);
-            if (!finishWrite(state_db_, stmt.get(), error)) return false;
-            if (!sqlite3_changes(state_db_)) {
-                setError(error, "Selection changed or reporting started. Refresh and try again.");
-                return false;
+    return stateTransaction(
+        [&] {
+            auto stmt = prepareStmt(
+                state_db_,
+                archived
+                    ? "INSERT OR IGNORE INTO archived_messages(msg_id) SELECT id FROM messages WHERE id=?1 "
+                      "AND NOT EXISTS (SELECT 1 FROM targets t LEFT JOIN outbox_dispatches o ON o.target_id=t.id "
+                      "WHERE t.msg_id=?1 AND (t.decision_state IN ('QUEUED','SENDING') OR o.state IN "
+                      "('QUEUED','SENDING')))"
+                    : "DELETE FROM archived_messages WHERE msg_id=?1 AND EXISTS "
+                      "(SELECT 1 FROM messages WHERE id=?1 AND blob_sha256!='')",
+                error);
+            if (!stmt) return false;
+            for (const auto id : ids) {
+                sqlite3_reset(stmt.get());
+                sqlite3_bind_int64(stmt.get(), 1, id);
+                if (!finishWrite(state_db_, stmt.get(), error)) return false;
+                if (!sqlite3_changes(state_db_)) {
+                    setError(error, "Selection changed, reporting started or the original was removed.");
+                    return false;
+                }
             }
-        }
-        return true;
-    }, error);
+            return true;
+        },
+        error);
 }
 
 bool Store::deleteMessage(int64_t msg_id, std::string* error) {
@@ -1699,10 +1708,8 @@ std::optional<int64_t> Store::enqueueOutbox(
     return res;
 }
 
-std::optional<core::OutboxDispatchRecord> Store::claimNextOutbox(
-    int64_t profile_id,
-    DispatchLock& held_lock,
-    std::string* error) {
+std::optional<core::OutboxDispatchRecord> Store::claimNextOutbox(int64_t profile_id, DispatchLock& held_lock,
+                                                                 std::string* error, int64_t expected_id) {
     clearError(error);
     const auto expected_gen_opt = activeOpenGeneration();
     if (!expected_gen_opt.has_value()) {
@@ -1715,7 +1722,8 @@ std::optional<core::OutboxDispatchRecord> Store::claimNextOutbox(
     }
     std::string local_err;
     bool executed = false;
-    auto res = runOnStateLane([this, profile_id, &held_lock, expected_gen, &local_err, &executed]() -> std::optional<core::OutboxDispatchRecord> {
+    auto res = runOnStateLane([this, profile_id, &held_lock, expected_gen, &local_err, &executed,
+                               expected_id]() -> std::optional<core::OutboxDispatchRecord> {
         executed = true;
         if (state_db_ == nullptr ||
             !open_.load(std::memory_order_acquire) ||
@@ -1742,19 +1750,19 @@ std::optional<core::OutboxDispatchRecord> Store::claimNextOutbox(
             return std::nullopt;
         }
 
-        auto sel = prepareStmt(
-            state_db_,
-            "SELECT id, target_id, profile_id, arf_message_id, dedup_key, state, attempts, "
-            "last_smtp_code, redacted_transcript, created_at, sent_at "
-            "FROM outbox_dispatches "
-            "WHERE profile_id = ?1 AND state = 'QUEUED' "
-            "ORDER BY created_at ASC, id ASC LIMIT 1;",
-            &local_err);
+        auto sel = prepareStmt(state_db_,
+                               "SELECT id, target_id, profile_id, arf_message_id, dedup_key, state, attempts, "
+                               "last_smtp_code, redacted_transcript, created_at, sent_at "
+                               "FROM outbox_dispatches "
+                               "WHERE profile_id = ?1 AND state = 'QUEUED' AND (?2=0 OR id=?2) "
+                               "ORDER BY created_at ASC, id ASC LIMIT 1;",
+                               &local_err);
         if (!sel) {
             rollback();
             return std::nullopt;
         }
         sqlite3_bind_int64(sel.get(), 1, profile_id);
+        sqlite3_bind_int64(sel.get(), 2, expected_id);
 
         const int step_rc = sqlite3_step(sel.get());
         if (step_rc == SQLITE_DONE) {
@@ -2498,12 +2506,14 @@ std::vector<core::CampaignSummary> Store::listCampaigns() {
 std::optional<core::TargetRecord> Store::getTargetById(int64_t target_id) {
     if (!isOpen()) return std::nullopt;
     return runOnStateLane([this, target_id]() -> std::optional<core::TargetRecord> {
-        auto stmt = prepareStmt(
-            state_db_,
-            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
-            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
-            "FROM targets WHERE id = ?1;",
-            nullptr);
+        auto stmt =
+            prepareStmt(state_db_,
+                        "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+                        "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, "
+                        "frozen_evidence_sha256, "
+                        "EXISTS(SELECT 1 FROM submitted_forms f WHERE f.target_id=targets.id) "
+                        "FROM targets WHERE id = ?1;",
+                        nullptr);
         if (!stmt) return std::nullopt;
         sqlite3_bind_int64(stmt.get(), 1, target_id);
         if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
@@ -2515,12 +2525,14 @@ std::vector<core::TargetRecord> Store::listTargetsForMessage(int64_t msg_id) {
     if (!isOpen()) return {};
     return runOnStateLane([this, msg_id]() -> std::vector<core::TargetRecord> {
         std::vector<core::TargetRecord> out;
-        auto stmt = prepareStmt(
-            state_db_,
-            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
-            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
-            "FROM targets WHERE msg_id = ?1 ORDER BY id ASC;",
-            nullptr);
+        auto stmt =
+            prepareStmt(state_db_,
+                        "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+                        "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, "
+                        "frozen_evidence_sha256, "
+                        "EXISTS(SELECT 1 FROM submitted_forms f WHERE f.target_id=targets.id) "
+                        "FROM targets WHERE msg_id = ?1 ORDER BY id ASC;",
+                        nullptr);
         if (!stmt) return out;
         sqlite3_bind_int64(stmt.get(), 1, msg_id);
         while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -2534,12 +2546,14 @@ std::vector<core::TargetRecord> Store::listTargetsByState(core::DecisionState st
     if (!isOpen()) return {};
     return runOnStateLane([this, state]() -> std::vector<core::TargetRecord> {
         std::vector<core::TargetRecord> out;
-        auto stmt = prepareStmt(
-            state_db_,
-            "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
-            "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, frozen_evidence_sha256 "
-            "FROM targets WHERE decision_state = ?1 ORDER BY id ASC;",
-            nullptr);
+        auto stmt =
+            prepareStmt(state_db_,
+                        "SELECT id, msg_id, cluster_id, role, operator_name, abuse_contact, contact_kind, "
+                        "evidence_class, confidence, eligibility_flags, reasons_json, decision_state, "
+                        "frozen_evidence_sha256, "
+                        "EXISTS(SELECT 1 FROM submitted_forms f WHERE f.target_id=targets.id) "
+                        "FROM targets WHERE decision_state = ?1 ORDER BY id ASC;",
+                        nullptr);
         if (!stmt) return out;
         const std::string_view ds = core::toString(state);
         sqlite3_bind_text(stmt.get(), 1, ds.data(), static_cast<int>(ds.size()), SQLITE_TRANSIENT);
@@ -2628,19 +2642,76 @@ std::size_t Store::migrateLegacyTargetContacts(
             return true;
         };
 
-        // 1. Dead Microsoft bounce address -> abuse@microsoft.com for non-protected targets.
+        // 1. Migrate legacy Microsoft contacts (abuse@messaging.microsoft.com and
+        //    deprecated CDOC intake abuse@microsoft.com) to dedicated Microsoft desks
+        //    for non-archived, non-protected targets:
+        //    - Exchange Online / Microsoft 365 -> junk@office365.microsoft.com
+        //    - Outlook Consumer -> abuse@outlook.com
+        //    - Azure / generic Microsoft -> cert@microsoft.com
         if (!runUpdate(
                 "UPDATE targets SET "
-                "abuse_contact = 'abuse@microsoft.com', "
+                "abuse_contact = 'junk@office365.microsoft.com', "
                 "decision_state = CASE "
                 "  WHEN decision_state IN ('REJECTED', 'DEFERRED') "
                 "   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = targets.msg_id AND m.state != 'IGNORED') "
                 "   AND NOT EXISTS (SELECT 1 FROM suppressions s "
-                "                   WHERE lower(s.contact_or_domain) IN ('abuse@microsoft.com', 'microsoft.com')) "
+                "                   WHERE lower(s.contact_or_domain) IN ("
+                "                     'junk@office365.microsoft.com', 'office365.microsoft.com', 'microsoft.com')) "
                 "  THEN 'APPROVED' "
                 "  ELSE decision_state "
                 "END "
-                "WHERE lower(abuse_contact) = 'abuse@messaging.microsoft.com' "
+                "WHERE lower(abuse_contact) IN ('abuse@messaging.microsoft.com', 'abuse@microsoft.com') "
+                "  AND (lower(operator_name) LIKE '%microsoft 365%' "
+                "       OR lower(operator_name) LIKE '%exchange online%' "
+                "       OR lower(operator_name) LIKE '%office 365%' "
+                "       OR lower(reasons_json) LIKE '%\"m365:%') "
+                "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id = targets.msg_id) "
+                "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+                "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+                "  );",
+                true)) {
+            rollback();
+            return 0U;
+        }
+
+        if (!runUpdate(
+                "UPDATE targets SET "
+                "abuse_contact = 'abuse@outlook.com', "
+                "decision_state = CASE "
+                "  WHEN decision_state IN ('REJECTED', 'DEFERRED') "
+                "   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = targets.msg_id AND m.state != 'IGNORED') "
+                "   AND NOT EXISTS (SELECT 1 FROM suppressions s "
+                "                   WHERE lower(s.contact_or_domain) IN ('abuse@outlook.com', 'outlook.com')) "
+                "  THEN 'APPROVED' "
+                "  ELSE decision_state "
+                "END "
+                "WHERE lower(abuse_contact) IN ('abuse@messaging.microsoft.com', 'abuse@microsoft.com') "
+                "  AND lower(operator_name) LIKE '%outlook consumer%' "
+                "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id = targets.msg_id) "
+                "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM outbox_dispatches o WHERE o.target_id = targets.id "
+                "    AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN')"
+                "  );",
+                true)) {
+            rollback();
+            return 0U;
+        }
+
+        if (!runUpdate(
+                "UPDATE targets SET "
+                "abuse_contact = 'cert@microsoft.com', "
+                "decision_state = CASE "
+                "  WHEN decision_state IN ('REJECTED', 'DEFERRED') "
+                "   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = targets.msg_id AND m.state != 'IGNORED') "
+                "   AND NOT EXISTS (SELECT 1 FROM suppressions s "
+                "                   WHERE lower(s.contact_or_domain) IN ('cert@microsoft.com', 'microsoft.com')) "
+                "  THEN 'APPROVED' "
+                "  ELSE decision_state "
+                "END "
+                "WHERE lower(abuse_contact) IN ('abuse@messaging.microsoft.com', 'abuse@microsoft.com') "
                 "  AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.msg_id = targets.msg_id) "
                 "  AND decision_state NOT IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
                 "  AND NOT EXISTS ("
@@ -2984,4 +3055,260 @@ std::vector<core::OutboxDispatchRecord> Store::listRecentOutbox(int64_t limit) {
     });
 }
 
+namespace {
+void bindValue(sqlite3_stmt* s, int i, int64_t n) {
+    sqlite3_bind_int64(s, i, n);
+}
+void bindValue(sqlite3_stmt* s, int i, std::string_view v) {
+    sqlite3_bind_text(s, i, v.empty() ? "" : v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
+}
+template <class... Args> bool change(sqlite3* db, const char* sql, const Args&... args) {
+    auto stmt = prepareStmt(db, sql, nullptr);
+    if (!stmt) return false;
+    int i = 1;
+    (bindValue(stmt.get(), i++, args), ...);
+    return finishWrite(db, stmt.get(), nullptr) && sqlite3_changes(db) == 1;
+}
+} // namespace
+
+std::string Store::preference(std::string_view key) {
+    return runOnStateLane([&] {
+        auto stmt = prepareStmt(state_db_, "SELECT value FROM preferences WHERE name=?1", nullptr);
+        if (!stmt) return std::string{};
+        bindValue(stmt.get(), 1, key);
+        return sqlite3_step(stmt.get()) == SQLITE_ROW ? colText(stmt.get(), 0) : std::string{};
+    });
+}
+bool Store::setPreference(std::string_view key, std::string_view value) {
+    return runOnStateLane([&] {
+        return change(state_db_, "INSERT OR REPLACE INTO preferences(name,value) VALUES(?1,?2)", key, value);
+    });
+}
+bool Store::linkDigest(int64_t outbox, const std::vector<core::TargetRecord>& members) {
+    return runOnStateLane([&] {
+        for (const auto& t : members)
+            if (!change(state_db_, "INSERT INTO digest_members VALUES(?1,?2)", outbox, t.id)) return false;
+        return true;
+    });
+}
+
+bool Store::stageImport(std::string_view hash) {
+    return runOnStateLane(
+        [&] { return change(state_db_, "INSERT OR REPLACE INTO pending_imports VALUES(?1)", hash); });
+}
+void Store::finishImport(std::string_view hash) {
+    runOnStateLane([&] { (void)change(state_db_, "DELETE FROM pending_imports WHERE sha256=?1", hash); });
+}
+std::vector<std::string> Store::pendingImports() {
+    return runOnStateLane([&] {
+        std::vector<std::string> result;
+        auto stmt = prepareStmt(state_db_, "SELECT sha256 FROM pending_imports", nullptr);
+        while (stmt && sqlite3_step(stmt.get()) == SQLITE_ROW)
+            result.push_back(colText(stmt.get(), 0));
+        return result;
+    });
+}
+bool Store::queueReply(const cases::Reply& r, bool allow_duplicate) {
+    return runOnStateLane([&] {
+        if (allow_duplicate) {
+            auto found = prepareStmt(state_db_, "SELECT 1 FROM case_replies WHERE fingerprint=?1", nullptr);
+            if (!found) return false;
+            bindValue(found.get(), 1, r.fingerprint);
+            if (sqlite3_step(found.get()) == SQLITE_ROW) return true;
+        }
+        return change(state_db_,
+                      "INSERT OR IGNORE INTO case_replies(fingerprint,sender,subject,refs,excerpt,bounce)"
+                      " VALUES(?1,?2,?3,?4,?5,?6)",
+                      r.fingerprint, r.sender, r.subject, r.references, r.excerpt, r.bounce);
+    });
+}
+bool Store::discardReply(int64_t id) {
+    return runOnStateLane(
+        [&] { return change(state_db_, "DELETE FROM case_replies WHERE id=?1 AND target_id IS NULL", id); });
+}
+std::vector<cases::Reply> Store::pendingReplies() {
+    return runOnStateLane([&] {
+        std::vector<cases::Reply> result;
+        auto s = prepareStmt(state_db_,
+                             "SELECT id,fingerprint,subject,sender,refs,excerpt,bounce "
+                             "FROM case_replies WHERE target_id IS NULL ORDER BY id LIMIT 500",
+                             nullptr);
+        while (s && sqlite3_step(s.get()) == SQLITE_ROW) {
+            result.push_back({sqlite3_column_int64(s.get(), 0), colText(s.get(), 1), colText(s.get(), 2),
+                              colText(s.get(), 3), colText(s.get(), 4), colText(s.get(), 5),
+                              sqlite3_column_int(s.get(), 6) != 0});
+        }
+        return result;
+    });
+}
+
+bool Store::logCase(int64_t target, const cases::Event& event, int64_t reply_id) {
+    using cases::Action;
+    if (event.ticket.size() > 128 || event.note.size() > 4096 || event.at <= 0) return false;
+    return stateTransaction([&] {
+        if (event.action == Action::Submitted || event.action == Action::Reopened) {
+            if (reply_id) return false;
+            if (event.action == Action::Submitted) {
+                if (!change(state_db_,
+                            "INSERT INTO submitted_forms SELECT t.id FROM targets t JOIN messages m "
+                            "ON t.msg_id=m.id WHERE t.id=?1 AND m.state!='IGNORED' AND NOT EXISTS "
+                            "(SELECT 1 FROM archived_messages WHERE msg_id=m.id) AND t.decision_state NOT IN "
+                            "('QUEUED','SENDING','ACCEPTED','DELIVERY_UNKNOWN','SKIPPED') AND NOT EXISTS "
+                            "(SELECT 1 FROM outbox_dispatches WHERE target_id=t.id AND state IN "
+                            "('QUEUED','SENDING','ACCEPTED','DELIVERY_UNKNOWN'))",
+                            target))
+                    return false;
+            } else if (!change(state_db_, "DELETE FROM submitted_forms WHERE target_id=?1", target))
+                return false;
+        }
+        if (reply_id &&
+            !change(state_db_, "UPDATE case_replies SET target_id=?1 WHERE id=?2 AND target_id IS NULL", target,
+                    reply_id))
+            return false;
+        return change(state_db_,
+                      "INSERT INTO case_events(target_id,occurred_at,action,ticket,note,reply_id)"
+                      " VALUES(?1,?2,?3,?4,?5,NULLIF(?6,0))",
+                      target, event.at, static_cast<int64_t>(event.action), cases::safeText(event.ticket, 128),
+                      cases::safeText(event.note, 4096, true), reply_id);
+    });
+}
+
+bool Store::matchesReply(const cases::Reply& reply) {
+    // On the intake path, check indexed report IDs and current tickets without loading
+    // every provider, domain and reply excerpt in the mailbox.
+    return runOnStateLane([&] {
+        auto stmt = prepareStmt(state_db_, "SELECT 1 FROM outbox_dispatches WHERE arf_message_id=?1", nullptr);
+        std::string_view refs = reply.references;
+        while (stmt && !refs.empty()) {
+            const auto start = refs.find('<');
+            const auto end = refs.find('>', start);
+            if (end == refs.npos) break;
+            sqlite3_reset(stmt.get());
+            bindValue(stmt.get(), 1, refs.substr(start, end - start + 1));
+            if (sqlite3_step(stmt.get()) == SQLITE_ROW) return true;
+            refs.remove_prefix(end + 1);
+        }
+        auto tickets = prepareStmt(state_db_,
+                                   "SELECT target_id,ticket FROM case_events WHERE id IN "
+                                   "(SELECT MAX(id) FROM case_events WHERE ticket!='' GROUP BY target_id)",
+                                   nullptr);
+        std::vector<cases::Record> keys;
+        while (tickets && sqlite3_step(tickets.get()) == SQLITE_ROW) {
+            auto& key = keys.emplace_back();
+            key.target = sqlite3_column_int64(tickets.get(), 0);
+            key.ticket = colText(tickets.get(), 1);
+        }
+        if (!reply.candidates(keys).empty()) return true;
+
+        // Fallback for responders (e.g. Microsoft CDOC SIR* emails) that strip In-Reply-To / References
+        // and echo the reported message subject from a sibling domain in the same provider family.
+        auto sent = prepareStmt(
+            state_db_,
+            "SELECT t.id, t.abuse_contact, m.subject_utf8, t.decision_state, "
+            "EXISTS(SELECT 1 FROM submitted_forms f WHERE f.target_id = t.id) "
+            "FROM targets t JOIN messages m ON m.id = t.msg_id "
+            "WHERE t.decision_state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN') "
+            "   OR EXISTS(SELECT 1 FROM submitted_forms f WHERE f.target_id = t.id) "
+            "   OR EXISTS(SELECT 1 FROM outbox_dispatches o WHERE o.target_id = t.id "
+            "             AND o.state IN ('ACCEPTED', 'QUEUED', 'SENDING', 'DELIVERY_UNKNOWN'))",
+            nullptr);
+        std::vector<cases::Record> sent_keys;
+        while (sent && sqlite3_step(sent.get()) == SQLITE_ROW) {
+            auto& rec = sent_keys.emplace_back();
+            rec.target = sqlite3_column_int64(sent.get(), 0);
+            rec.address = colText(sent.get(), 1);
+            rec.subject = colText(sent.get(), 2);
+            rec.delivery = colText(sent.get(), 3);
+            rec.submitted = sqlite3_column_int(sent.get(), 4) != 0;
+            if (rec.delivery == "REJECTED" || rec.delivery == "DEFERRED" || rec.delivery == "DRAFT" ||
+                rec.delivery == "APPROVED" || rec.delivery == "REVIEW_HOLD") {
+                if (!rec.submitted) rec.sent = 1;
+            }
+        }
+        return !reply.candidates(sent_keys).empty();
+    });
+}
+
+std::vector<cases::Record> Store::listCases(bool include_history) {
+    return runOnStateLane([&] {
+        std::vector<cases::Record> rows;
+        std::unordered_map<int64_t, size_t> index;
+        auto targets = prepareStmt(
+            state_db_,
+            "SELECT t.id,m.id,m.arrived_at,t.operator_name,t.abuse_contact,"
+            "m.subject_utf8,m.cluster_id,m.injection_ip,t.decision_state,a.msg_id,f.target_id "
+            "FROM targets t JOIN messages m ON m.id=t.msg_id LEFT JOIN archived_messages a ON a.msg_id=m.id "
+            "LEFT JOIN submitted_forms f ON f.target_id=t.id ORDER BY t.id DESC",
+            nullptr);
+        while (targets && sqlite3_step(targets.get()) == SQLITE_ROW) {
+            auto* s = targets.get();
+            auto& r = rows.emplace_back();
+            r.target = sqlite3_column_int64(s, 0);
+            index.emplace(r.target, rows.size() - 1);
+            r.message = sqlite3_column_int64(s, 1);
+            r.arrived = sqlite3_column_int64(s, 2);
+            r.provider = colText(s, 3);
+            r.address = colText(s, 4);
+            if (r.provider.empty()) r.provider = r.address;
+            r.subject = colText(s, 5);
+            r.campaign = colText(s, 6);
+            r.ip = colText(s, 7);
+            r.delivery = colText(s, 8);
+            r.archived = sqlite3_column_int64(s, 9) != 0;
+            r.submitted = sqlite3_column_int64(s, 10) != 0;
+        }
+        if (!include_history) {
+            auto tickets = prepareStmt(
+                state_db_, "SELECT target_id,ticket FROM case_events WHERE ticket!='' ORDER BY id", nullptr);
+            while (tickets && sqlite3_step(tickets.get()) == SQLITE_ROW) {
+                auto it = index.find(sqlite3_column_int64(tickets.get(), 0));
+                if (it != index.end()) rows[it->second].ticket = colText(tickets.get(), 1);
+            }
+            return rows;
+        }
+        std::unordered_map<int64_t, std::string> domains;
+        auto sites = prepareStmt(state_db_,
+                                 "SELECT DISTINCT msg_id,canonical_value FROM artifacts WHERE kind='domain' "
+                                 "ORDER BY msg_id,canonical_value",
+                                 nullptr);
+        while (sites && sqlite3_step(sites.get()) == SQLITE_ROW) {
+            auto& list = domains[sqlite3_column_int64(sites.get(), 0)];
+            if (list.size() < 2048) list += (list.empty() ? "" : ", ") + colText(sites.get(), 1);
+        }
+        for (auto& r : rows)
+            if (auto it = domains.find(r.message); it != domains.end()) r.domains = it->second;
+        auto sent =
+            prepareStmt(state_db_,
+                        "SELECT COALESCE(d.target_id,o.target_id),o.arf_message_id,o.sent_at "
+                        "FROM outbox_dispatches o LEFT JOIN digest_members d ON d.outbox_id=o.id ORDER BY o.id",
+                        nullptr);
+        while (sent && sqlite3_step(sent.get()) == SQLITE_ROW) {
+            auto it = index.find(sqlite3_column_int64(sent.get(), 0));
+            if (it == index.end()) continue;
+            auto& r = rows[it->second];
+            r.references.push_back(colText(sent.get(), 1));
+            if (!r.sent) r.sent = sqlite3_column_int64(sent.get(), 2);
+        }
+        auto events = prepareStmt(
+            state_db_,
+            "SELECT e.target_id,e.occurred_at,e.action,e.ticket,e.note,r.sender,"
+            "r.subject,r.excerpt FROM case_events e LEFT JOIN case_replies r ON r.id=e.reply_id ORDER BY e.id",
+            nullptr);
+        while (events && sqlite3_step(events.get()) == SQLITE_ROW) {
+            auto* s = events.get();
+            auto it = index.find(sqlite3_column_int64(s, 0));
+            if (it == index.end()) continue;
+            auto& r = rows[it->second];
+            auto& e = r.history.emplace_back();
+            e.at = sqlite3_column_int64(s, 1);
+            e.action = static_cast<cases::Action>(sqlite3_column_int(s, 2));
+            e.ticket = colText(s, 3);
+            e.note = colText(s, 4);
+            if (!e.ticket.empty()) r.ticket = e.ticket;
+            if (sqlite3_column_type(s, 5) != SQLITE_NULL)
+                e.reply = colText(s, 5) + " / " + colText(s, 6) + "\n" + colText(s, 7);
+        }
+        return rows;
+    });
+}
 } // namespace spamsheriff::store

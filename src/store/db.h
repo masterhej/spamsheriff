@@ -2,6 +2,7 @@
 
 #include "core/platform_file.h"
 #include "core/types.h"
+#include "core/cases.h"
 
 #include <nuski/core/thread_pool.h>
 #include <sqlite3.h>
@@ -215,6 +216,18 @@ public:
     [[nodiscard]] bool isWhitelistedEntry(std::string_view entry);
     [[nodiscard]] std::vector<WhitelistRecord> listWhitelist();
     [[nodiscard]] bool updateMessageState(int64_t msg_id, core::MessageState state, std::string* error = nullptr);
+    [[nodiscard]] std::vector<cases::Record> listCases(bool include_history = true);
+    [[nodiscard]] bool matchesReply(const cases::Reply& reply);
+    [[nodiscard]] std::vector<cases::Reply> pendingReplies();
+    [[nodiscard]] bool queueReply(const cases::Reply& reply, bool allow_duplicate = false);
+    [[nodiscard]] bool stageImport(std::string_view hash);
+    void finishImport(std::string_view hash);
+    [[nodiscard]] std::vector<std::string> pendingImports();
+    [[nodiscard]] bool discardReply(int64_t id);
+    [[nodiscard]] bool logCase(int64_t target, const cases::Event& event, int64_t reply_id = 0);
+    [[nodiscard]] bool linkDigest(int64_t outbox, const std::vector<core::TargetRecord>& members);
+    [[nodiscard]] std::string preference(std::string_view key);
+    [[nodiscard]] bool setPreference(std::string_view key, std::string_view value);
     [[nodiscard]] bool setMessagesArchived(const std::vector<int64_t>& ids, bool archived,
                                            std::string* error = nullptr);
     [[nodiscard]] bool deleteMessage(int64_t msg_id, std::string* error = nullptr);
@@ -263,10 +276,10 @@ public:
         const core::OutboxDispatchRecord& rec,
         std::string* error = nullptr);
 
-    [[nodiscard]] std::optional<core::OutboxDispatchRecord> claimNextOutbox(
-        int64_t profile_id,
-        DispatchLock& held_lock,
-        std::string* error = nullptr);
+    [[nodiscard]] std::optional<core::OutboxDispatchRecord> claimNextOutbox(int64_t profile_id,
+                                                                            DispatchLock& held_lock,
+                                                                            std::string* error = nullptr,
+                                                                            int64_t expected_id = 0);
 
     [[nodiscard]] bool deferQueuedOutboxForProfile(
         int64_t profile_id,

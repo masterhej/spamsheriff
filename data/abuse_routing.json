@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "revision": 1,
   "verified_operators": [
     {
       "name": "Twilio SendGrid",
@@ -32,18 +33,36 @@
       "prefers_arf": true
     },
     {
+      "name": "Microsoft 365 / Exchange Online",
+      "last_verified": "2026-12-23",
+      "source_url": "https://learn.microsoft.com/en-us/defender-office-365/submissions-outlook-report-messages",
+      "role": "esp",
+      "abuse_email": "junk@office365.microsoft.com",
+      "report_guidance": "For junk mail from Microsoft 365 / Exchange Online tenants, send to junk@office365.microsoft.com with the message attached. Include headers, delivery time, and Network Message ID when present. Do not send O365 tenant junk to abuse@microsoft.com (CDOC closes those tickets).",
+      "domains": ["office365.microsoft.com", "protection.outlook.com", "onmicrosoft.com", "office.com"],
+      "asns": [],
+      "network_asns": [8075, 8068],
+      "webform_url": "https://msrc.microsoft.com/report/abuse",
+      "prefers_arf": true
+    },
+    {
       "name": "Microsoft Corporation",
+      "last_verified": "2026-12-23",
+      "source_url": "https://msrc.microsoft.com/report/abuse",
       "role": "isp_esp_saas",
-      "abuse_email": "abuse@microsoft.com",
-      "legacy_contacts": ["abuse@messaging.microsoft.com"],
-      "report_guidance": "For unwanted Microsoft 365 mail, include the headers, delivery time and Network Message ID when present. Report a hosted site separately using its URL.",
-      "domains": ["microsoft.com", "onmicrosoft.com", "office.com", "windows.net", "azurestaticapps.net", "azurewebsites.net", "protection.outlook.com"],
+      "abuse_email": "cert@microsoft.com",
+      "legacy_contacts": ["abuse@messaging.microsoft.com", "abuse@microsoft.com"],
+      "report_guidance": "For Microsoft Azure IPs, VMs, or Azure-hosted content, report to cert@microsoft.com or use the MSRC portal. Microsoft 365 / Exchange Online tenant junk routes separately to junk@office365.microsoft.com.",
+      "domains": ["microsoft.com", "windows.net", "azurestaticapps.net", "azurewebsites.net", "azure.com"],
       "asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "prefers_arf": true
     },
     {
       "name": "Cloudflare",
+      "last_verified": "2026-12-23",
+      "source_url": "https://www.cloudflare.com/trust-hub/reporting-abuse/",
+      "report_guidance": "Use the abuse form and choose the category that matches the incident. Include specific URLs and identify the content at each location.",
       "role": "cdn_dns_registrar",
       "abuse_email": "abuse@cloudflare.com",
       "domains": ["cloudflare.com", "cloudflare.net", "pages.dev", "workers.dev", "r2.dev"],
@@ -164,11 +183,14 @@
     },
     {
       "name": "Namecheap",
+      "last_verified": "2026-12-23",
+      "source_url": "https://www.namecheap.com/support/knowledgebase/article.aspx/10184/5/how-does-namecheap-investigate-suspected-email-abusespam",
       "role": "registrar_isp",
       "abuse_email": "abuse@namecheap.com",
       "domains": ["namecheap.com", "registrar-servers.com"],
       "asns": [22612],
       "webform_url": "https://www.namecheap.com/support/knowledgebase/article.aspx/9196/5/how-and-where-can-i-file-abuse-complaints/",
+      "report_guidance": "Registrar desk for DNS abuse (phishing, malware, botnets, pharming) and Namecheap Private Email; send ordinary marketing spam from external hosts to the sending or hosting provider. For Namecheap web hosting use abuse@namecheaphosting.com. Check ICANN Lookup (clientHold/serverHold) before re-reporting and keep the [NC-...] engagement ID in follow-ups.",
       "prefers_arf": true
     },
     {
@@ -193,11 +215,14 @@
     },
     {
       "name": "Spaceship",
+      "last_verified": "2026-12-23",
+      "source_url": "https://www.spaceship.com/legal/how-to-report-abuse-incidents-in-spaceship/",
       "role": "registrar",
       "abuse_email": "abuse@spaceship.com",
       "domains": ["spaceship.com"],
       "asns": [],
       "webform_url": "https://www.spaceship.com/legal/abuse-reporting/",
+      "report_guidance": "Registrar-only desk for DNS abuse (phishing, malware, botnets, pharming); send ordinary spam complaints to the sending email or hosting provider. Check Spaceship Lookup (clientHold/serverHold) before re-reporting and keep the [SPS-...] engagement ID in follow-ups.",
       "prefers_arf": true
     },
     {
@@ -459,11 +484,15 @@
     },
     {
       "name": "Microsoft Outlook Consumer",
+      "last_verified": "2026-12-23",
+      "source_url": "https://msrc.microsoft.com/report/abuse",
       "role": "freemail_dropbox",
       "abuse_email": "abuse@outlook.com",
       "domains": ["outlook.com", "hotmail.com", "live.com", "msn.com"],
       "asns": [],
+      "network_asns": [8075, 8068],
       "webform_url": "https://msrc.microsoft.com/report/abuse",
+      "report_guidance": "For spam from consumer @outlook.com, @hotmail.com, @live.com, or @msn.com accounts, report to abuse@outlook.com with full headers and the sender address.",
       "prefers_arf": false
     },
     {
@@ -473,6 +502,7 @@
       "report_guidance": "Only report unwanted mail sent through SES here. Include the headers and explain your concern. Use AWS Trust & Safety for other AWS services.",
       "domains": ["amazonses.com"],
       "asns": [],
+      "network_asns": [16509, 14618],
       "webform_url": "https://support.aws.amazon.com/#/contacts/report-abuse",
       "prefers_arf": false
     },
@@ -1468,7 +1498,7 @@
       "name": "Proofpoint",
       "role": "esp",
       "abuse_email": "abuse@proofpoint.com",
-      "domains": ["pphosted.com", "proofpoint.com"],
+      "domains": ["pphosted.com", "proofpoint.com", "cloudfilter.net"],
       "asns": [],
       "webform_url": "",
       "prefers_arf": false
@@ -1590,6 +1620,7 @@
     },
     {
       "name": "Cogent Communications",
+      "last_verified": "2026-12-23",
       "role": "isp",
       "abuse_email": "abuse@cogentco.com",
       "domains": ["cogentco.com"],
@@ -1612,6 +1643,7 @@
     },
     {
       "name": "Fasthosts",
+      "last_verified": "2026-12-23",
       "role": "isp_hosting",
       "abuse_email": "misuse@fasthosts.co.uk",
       "domains": ["fasthosts.co.uk"],

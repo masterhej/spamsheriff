@@ -108,6 +108,7 @@ AppShell::AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui:
     ctx_.theme = nuski::themeTokens(current_theme_);
 
     registerActions();
+    configureCommands();
     buildChrome();
     actions_.bindShortcuts(ctx_);
 #ifdef __APPLE__
@@ -128,11 +129,14 @@ AppShell::AppShell(cli::EngineFacade& engine, nuski::EventLoop& loop, nuski::ui:
     wireEngineObservers();
 
     refreshSmtpProfiles();
+    configureSync();
+    applyPreferences();
     syncAutoSendToggle();
     refreshNow();
 }
 
 AppShell::~AppShell() {
+    if (sync_timer_) loop_.cancelTimer(sync_timer_);
     alive_->store(false, std::memory_order_release);
     engine_.setObservers({});
     if (coalesce_timer_ != 0) {
@@ -360,6 +364,62 @@ void AppShell::registerActions() {
             [this, theme = choice.theme] { setTheme(theme); },
         });
     }
+    actions_.registerAction({"tools.cases",
+                             "Cases and replies",
+                             "Ctrl+J",
+                             {},
+                             nuski::window::Key::J,
+                             nuski::window::ModCtrl,
+                             true,
+                             false,
+                             false,
+                             [this] { openCases(); }});
+    actions_.registerAction({"tools.search",
+                             "Search all mail",
+                             "Ctrl+F",
+                             {},
+                             nuski::window::Key::F,
+                             nuski::window::ModCtrl,
+                             true,
+                             false,
+                             false,
+                             [this] { openCases(true); }});
+    actions_.registerAction(
+        {"tools.mailbox", "Sync mailbox", {}, {}, nuski::window::Key::Unknown, 0, true, false, false, [this] {
+             openMailbox();
+         }});
+    actions_.registerAction(
+        {"tools.preferences", "Preferences", {}, {}, nuski::window::Key::Unknown, 0, true, false, false, [this] {
+             openPreferences();
+         }});
+    actions_.registerAction(
+        {"help.tutorial", "Getting started", {}, {}, nuski::window::Key::Unknown, 0, true, false, false, [this] {
+             openTutorial();
+         }});
+    actions_.registerAction(
+        {"help.updates", "Check for updates", {}, {}, nuski::window::Key::Unknown, 0, true, false, false, [this] {
+             openUpdates();
+         }});
+    actions_.registerAction({"tools.outcomes",
+                             "Reporting outcomes",
+                             {},
+                             {},
+                             nuski::window::Key::Unknown,
+                             0,
+                             true,
+                             false,
+                             false,
+                             [this] { openOutcomes(); }});
+    actions_.registerAction({"tools.privacy",
+                             "Privacy inspector",
+                             {},
+                             {},
+                             nuski::window::Key::Unknown,
+                             nuski::window::ModNone,
+                             true,
+                             false,
+                             false,
+                             [this] { openPrivacy(); }});
     actions_.registerAction({
         "tools.statistics", "Spam Statistics", {}, {},
         nuski::window::Key::Unknown, nuski::window::ModNone,
@@ -420,16 +480,20 @@ void AppShell::buildChrome() {
     auto& menubar = main_col.emplace<nuski::ui::MenuBar>(&actions_);
     menubar.semanticId = "shell/menubar";
     menubar.flexShrink = 0.f;
-    menubar.addMenu("file", "File",
+    bool spanish = engine_.store().preference("language") == "es";
+    menubar.addMenu("file", spanish ? "Archivo" : "File",
                     {"file.paste_clipboard", "file.paste", "file.open", "file.settings", "", "file.quit"});
-    menubar.addMenu("triage", "Triage",
+    menubar.addMenu("triage", spanish ? "Revisar" : "Triage",
                     {"triage.approve", "triage.hold", "triage.suppress", "triage.ignore", "triage.whitelist",
-                     "triage.archive", "triage.delete", "triage.undo_suppress", "", "dispatch.send_batch", "dispatch.resume_failed"});
+                     "triage.archive", "triage.delete", "triage.undo_suppress", "", "dispatch.send_batch",
+                     "dispatch.resume_failed"});
     std::vector<std::string> view_actions{"view.command_palette", "view.refresh", "", "view.toggle_theme", ""};
     for (const auto& choice : kThemes) view_actions.emplace_back(choice.action);
-    menubar.addMenu("view", "View", std::move(view_actions));
-    menubar.addMenu("tools", "Tools", {"tools.statistics", "tools.guide", "tools.settings"});
-    menubar.addMenu("help", "Help", {"help.about"});
+    menubar.addMenu("view", spanish ? "Vista" : "View", std::move(view_actions));
+    menubar.addMenu("tools", spanish ? "Herramientas" : "Tools",
+                    {"tools.cases", "tools.search", "tools.mailbox", "tools.outcomes", "tools.privacy",
+                     "tools.statistics", "tools.guide", "tools.preferences", "tools.settings"});
+    menubar.addMenu("help", spanish ? "Ayuda" : "Help", {"help.tutorial", "help.updates", "help.about"});
     menu_bar_ = &menubar;
 
     // 2. Compact ToolBar
@@ -898,11 +962,10 @@ void AppShell::applyRowSnapshot(std::vector<core::RowSummary> rows) {
         sel.has_value()) {
         selected_msg_id_ = sel->msg_id;
         const bool summary_changed =
-            !last_inspected_summary_.has_value() ||
-            last_inspected_summary_->msg_id != sel->msg_id ||
-            last_inspected_summary_->archived != sel->archived ||
-            last_inspected_summary_->state != sel->state ||
+            !last_inspected_summary_.has_value() || last_inspected_summary_->msg_id != sel->msg_id ||
+            last_inspected_summary_->archived != sel->archived || last_inspected_summary_->state != sel->state ||
             last_inspected_summary_->target_count != sel->target_count ||
+            last_inspected_summary_->submitted_count != sel->submitted_count ||
             last_inspected_summary_->portal_count != sel->portal_count ||
             last_inspected_summary_->forms != sel->forms ||
             last_inspected_summary_->approved_count != sel->approved_count ||

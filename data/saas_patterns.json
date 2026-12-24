@@ -64,7 +64,7 @@
       "operator": "Microsoft Azure Storage",
       "kind": "storage",
       "host_suffixes": ["blob.core.windows.net", "web.core.windows.net"],
-      "abuse_email": "abuse@microsoft.com",
+      "abuse_email": "cert@microsoft.com",
       "webform_url": "https://msrc.microsoft.com/report/abuse"
     },
     {
@@ -72,7 +72,7 @@
       "operator": "Microsoft Azure Static Web Apps",
       "kind": "hosting",
       "host_suffixes": ["azurestaticapps.net", "azurewebsites.net"],
-      "abuse_email": "abuse@microsoft.com",
+      "abuse_email": "cert@microsoft.com",
       "webform_url": "https://msrc.microsoft.com/report/abuse"
     },
     {
@@ -80,7 +80,7 @@
       "operator": "Microsoft Forms",
       "kind": "form",
       "host_exact": ["forms.office.com", "forms.microsoft.com"],
-      "abuse_email": "abuse@microsoft.com",
+      "abuse_email": "cert@microsoft.com",
       "webform_url": "https://msrc.microsoft.com/report/abuse"
     },
     {

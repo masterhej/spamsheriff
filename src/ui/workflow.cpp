@@ -189,6 +189,8 @@ void AppShell::updateWorkflow() {
     } else if (row->target_count && row->sent_count == row->target_count) {
         show("Sent", Tone::Success, "All email reports for this message were accepted by the SMTP server.",
              NextStep::Transcript, "View Transcript");
+    } else if (row->submitted_count && !row->target_count) {
+        show("Form submitted", Tone::Success, "Submission recorded. Track the provider response in Cases.");
     } else if (!row->target_count) {
         show("No recipients", Tone::Neutral, "No abuse contacts were found. Check the delivery route and original headers.",
              NextStep::Hops, "View Hops");
@@ -221,12 +223,16 @@ void AppShell::updateImport() {
     }
     const auto added = progress.added - import_start_->added;
     const auto duplicates = progress.duplicates - import_start_->duplicates;
+    const auto replies = progress.replies - import_start_->replies;
     const auto skipped = progress.skipped - import_start_->skipped;
     import_start_.reset();
     select_newest_on_next_snapshot_ = false;
     updateWorkflow();
 
-    if (!added && !skipped && duplicates) {
+    if (replies) {
+        showToast("Review provider replies",
+                  std::to_string(replies) + " in Cases / Replies. " + std::to_string(added) + " emails added.");
+    } else if (!added && !skipped && duplicates) {
         showToast("Already in the queue", counted(duplicates, "duplicate skipped", "duplicates skipped"));
     } else if (!added) {
         showToast("No messages added", "Check the source and the 25 MB limit.", Severity::Warning);
@@ -266,6 +272,15 @@ void AppShell::startDispatch(std::optional<int64_t> message, bool retry) {
             openSettingsDialog("profiles")->showSendingSetupHint();
             return;
         }
+        if (!message && engine_.store().getProfile(profile)) {
+            if (engine_.reviewBatch(retry).empty()) {
+                showToast("Nothing to send",
+                          "No eligible recipients remain. Review the report and delivery history.");
+                return;
+            }
+            openBatchReview(profile, retry);
+            return;
+        }
         dispatch_hint_ = retry ? "Resuming delivery" : "Sending " + counted(ready, "report", "reports");
         dispatch_hint_ += message ? " for message #" + std::to_string(*message) : " across the queue";
         dispatch_hint_ += ". Keep SpamSheriff open.";
@@ -289,7 +304,10 @@ void AppShell::handleBatchComplete(const cli::BatchDispatchSummary& summary) {
     using Failure = cli::BatchDispatchSummary::Failure;
     if (sending_button_) sending_button_->setLoading(false);
     sending_button_ = nullptr;
-    if (progress_running_) finishProgress(summary);
+    if (progress_running_) {
+        finishProgress(summary);
+        notifyDesktop("Reporting finished. Review delivery and form status in SpamSheriff.");
+    }
     inspector_->setDispatchBusy(false);
     if (summary.failure == Failure::MissingProfile) refreshSmtpProfiles();
     refreshNow();

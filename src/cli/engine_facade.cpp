@@ -1,4 +1,5 @@
 #include "cli/engine_facade.h"
+#include "core/directory.h"
 
 #include "core/paths.h"
 #include "core/sanitize.h"
@@ -470,6 +471,13 @@ std::string selectPrimaryAbuseEmail(
             }
         }
     }
+    if (!fallback.empty()) {
+        const std::string canon_fallback = policy.canonicalAbuseEmail(fallback);
+        if (const auto* fb_op = policy.findVerifiedContact(canon_fallback);
+            fb_op != nullptr && !fb_op->abuse_email.empty()) {
+            return core::toLowerAscii(fb_op->abuse_email);
+        }
+    }
     if (const auto* op = policy.findVerifiedOperator({}, resource_host, asn);
         op != nullptr && !op->abuse_email.empty()) {
         return core::toLowerAscii(op->abuse_email);
@@ -514,6 +522,30 @@ bool isExactOrSubdomainOf(std::string_view host_lower, std::string_view suffix_l
         return host_lower[diff - 1U] == '.' && host_lower.substr(diff) == suffix_lower;
     }
     return false;
+}
+
+bool isExchangeOnlineOutboundHost(std::string_view host) {
+    std::string h = core::toLowerAscii(trimAscii(host));
+    while (!h.empty() && h.back() == '.') {
+        h.pop_back();
+    }
+    return isExactOrSubdomainOf(h, "protection.outlook.com");
+}
+
+bool isMicrosoftConsumerDomain(std::string_view domain) {
+    const std::string d = core::toLowerAscii(trimAscii(domain));
+    return d == "outlook.com" || d == "hotmail.com" || d == "live.com" || d == "msn.com";
+}
+
+std::string canonicalLineEndingSha256(std::string_view raw) {
+    std::string normalized;
+    normalized.reserve(raw.size());
+    for (char c : raw) {
+        if (c != '\r') {
+            normalized.push_back(c);
+        }
+    }
+    return core::sha256Hex(normalized);
 }
 
 std::string extractFirstEmailDomainFromHeader(std::string_view value) {
@@ -668,10 +700,11 @@ const forensics::VerifiedOperatorEntry* resolveVerifiedOperatorFromWhodis(
     }
     const auto* organization = policy.findVerifiedOperatorByOrgName(wr.org_name);
     const auto match_desk = [&](std::string_view email) -> const forensics::VerifiedOperatorEntry* {
-        if (const auto* exact = policy.findVerifiedContact(email)) return exact;
+        const std::string canon = policy.canonicalAbuseEmail(email);
+        if (const auto* exact = policy.findVerifiedContact(canon)) return exact;
         // A regional alias can identify the same operator behind a proxy ASN
         // only when the network organization's name independently agrees.
-        if (organization && policy.findVerifiedOperator(email, {}, 0U) == organization) return organization;
+        if (organization && policy.findVerifiedOperator(canon, {}, 0U) == organization) return organization;
         return nullptr;
     };
     for (const auto& ent : wr.entities) {
@@ -835,6 +868,7 @@ std::string mergeSameRoleOperatorLabel(
 
 struct EngineFacade::MessageWorkContext {
     std::string sha256;
+    std::string canonical_sha256;
     std::string blob_sha256;
     core::IngestSource source = core::IngestSource::Cli;
     core::IngestOriginTrust trust = core::IngestOriginTrust::UserConfirmed;
@@ -921,7 +955,10 @@ bool EngineFacade::initialize(std::string* error) {
     (void)url_extractor_.loadDefaultBenignDomains();
     (void)esp_engine_.loadDefaults();
     (void)policy_engine_.loadDefaults();
-    curated_portals_ = dispatch::WebformDossierExporter::loadCuratedPortalUrls();
+    auto update = core::signedDirectory(data_dir_);
+    if (update && !policy_engine_.loadAbuseRoutingFile(*update)) update.reset();
+    curated_portals_ =
+        dispatch::WebformDossierExporter::loadCuratedPortalUrls(update.value_or(std::filesystem::path{}));
 
     // 2. Open split WAL Store and recover crash-orphaned SENDING outbox rows on startup
     if (!store_.open(data_dir_, error)) {
@@ -1031,6 +1068,13 @@ bool EngineFacade::initialize(std::string* error) {
     dispatch_lane_ = std::make_unique<nuski::SerialLane>(256U);
 
     initialized_.store(true, std::memory_order_release);
+    for (auto& hash : store_.pendingImports()) {
+        if (store_.getMessageBySha256(hash))
+            store_.finishImport(hash);
+        else if (auto raw = blob_store_->get(hash))
+            ingestRawBytesWithTrust(std::move(*raw), core::IngestSource::ImapPull,
+                                    core::IngestOriginTrust::UncuratedJunk);
+    }
     return true;
 }
 
@@ -1112,7 +1156,8 @@ bool EngineFacade::waitUntilIdle(std::chrono::milliseconds timeout) {
 }
 
 IntakeProgress EngineFacade::intakeProgress() const noexcept {
-    return {in_flight_messages_.load(), intake_added_.load(), intake_duplicates_.load(), intake_skipped_.load()};
+    return {in_flight_messages_.load(), intake_added_.load(), intake_duplicates_.load(), intake_skipped_.load(),
+            intake_replies_.load()};
 }
 
 void EngineFacade::setObservers(EngineObservers observers) {
@@ -1331,27 +1376,68 @@ void EngineFacade::runPhaseARawMessage(
     core::IngestSource source,
     core::IngestOriginTrust trust) {
     const std::string sha256 = core::sha256Hex(raw_bytes);
+    const std::string canonical_sha256 = canonicalLineEndingSha256(raw_bytes);
 
-    // Deduplicate by SHA-256 across both persisted state.db and active in-flight messages.
-    bool duplicate;
+    // Deduplicate by raw SHA-256 and LF-normalized SHA-256 across persisted state.db
+    // and active in-flight messages so identical emails with LF vs CRLF line endings
+    // cannot be ingested twice.
+    bool duplicate = false;
     {
         std::lock_guard<std::mutex> lock(dedup_mu_);
-        duplicate = known_sha256s_.contains(sha256) || !active_sha256s_.insert(sha256).second;
+        if (known_sha256s_.contains(sha256) ||
+            known_canonical_sha256s_.contains(canonical_sha256) ||
+            active_sha256s_.contains(sha256) ||
+            active_canonical_sha256s_.contains(canonical_sha256)) {
+            duplicate = true;
+        } else {
+            active_sha256s_.insert(sha256);
+            active_canonical_sha256s_.insert(canonical_sha256);
+            active_sha256_to_canonical_.emplace(sha256, canonical_sha256);
+        }
     }
     if (duplicate) {
+        if (source == core::IngestSource::ImapPull) store_.finishImport(sha256);
         ++intake_duplicates_;
         completeMessageWork({});
         return;
     }
 
-    if (store_.getMessageBySha256(sha256).has_value()) {
+    if (store_.getMessageBySha256(sha256).has_value() ||
+        (canonical_sha256 != sha256 && store_.getMessageBySha256(canonical_sha256).has_value())) {
+        if (source == core::IngestSource::ImapPull) store_.finishImport(sha256);
         ++intake_duplicates_;
         {
             std::lock_guard<std::mutex> lock(dedup_mu_);
             known_sha256s_.insert(sha256);
+            known_canonical_sha256s_.insert(canonical_sha256);
         }
         completeMessageWork(sha256);
         return;
+    }
+
+    // A reply to one of our own reports belongs in the review inbox. Do not
+    // treat its sender or any links in the quoted complaint as new targets.
+    const std::size_t hdr_end = std::min(raw_bytes.find("\r\n\r\n"), raw_bytes.find("\n\n"));
+    const auto header = core::toLowerAscii(
+        std::string_view(raw_bytes).substr(0, std::min<size_t>(hdr_end, 16384)));
+    if (raw_bytes.find("<arf-") != std::string::npos || header.find("in-reply-to:") != header.npos ||
+        header.find("ticket") != header.npos || header.find("case #") != header.npos ||
+        header.find("cdoccm@microsoft.com") != header.npos || header.find("subject: sir") != header.npos) {
+        if (auto reply = cases::parseReply(raw_bytes); reply && store_.matchesReply(*reply)) {
+            const bool saved = store_.queueReply(*reply);
+            if (saved)
+                ++intake_replies_;
+            else if (store_.queueReply(*reply, true))
+                ++intake_duplicates_;
+            else {
+                ++intake_skipped_;
+                completeMessageWork(sha256);
+                return;
+            }
+            if (source == core::IngestSource::ImapPull) store_.finishImport(sha256);
+            completeMessageWork(sha256);
+            return;
+        }
     }
 
     // Store raw immutable bytes in atomic zlib BlobStore.
@@ -1364,6 +1450,7 @@ void EngineFacade::runPhaseARawMessage(
 
     auto ctx = std::make_shared<MessageWorkContext>();
     ctx->sha256 = sha256;
+    ctx->canonical_sha256 = canonical_sha256;
     ctx->blob_sha256 = *blob_sha;
     ctx->source = source;
     ctx->trust = trust;
@@ -2158,6 +2245,14 @@ void EngineFacade::startPhaseBStage2MxOnReactor(std::shared_ptr<MessageWorkConte
     for (const auto& em : ctx->parsed.esp_matches) {
         collectEmail(em.abuse_email);
     }
+    if (!ctx->is_bounce_ndr &&
+        (isExchangeOnlineOutboundHost(ctx->received_chain.injection_rdns) ||
+         isExchangeOnlineOutboundHost(ctx->received_chain.injection_helo))) {
+        collectEmail("junk@office365.microsoft.com");
+        if (isMicrosoftConsumerDomain(ctx->parsed.from_domain)) {
+            collectEmail("abuse@outlook.com");
+        }
+    }
     for (const auto& sm : ctx->parsed.saas_matches) {
         collectEmail(sm.abuse_email);
     }
@@ -2559,16 +2654,28 @@ void EngineFacade::resolveContactMxOnReactor(
     dns_in_flight_.fetch_add(1, std::memory_order_relaxed);
     auto alive = alive_flag_;
 
+    // Curated abuse-desk domains explicitly listed in abuse_routing.json (e.g.
+    // office365.microsoft.com) cannot be spammer tracking canaries and must not be
+    // suppressed by Passive-mode Base32/digit subdomain heuristics.
+    bool is_curated_contact_domain = false;
+    for (const auto& op : policy_engine_.operators()) {
+        if (!op.abuse_email.empty() && extractEmailDomain(op.abuse_email) == key) {
+            is_curated_contact_domain = true;
+            break;
+        }
+    }
+    const core::OpSecMode mx_mode = is_curated_contact_domain ? core::OpSecMode::Active : mode;
+
     dns->resolve(
         key,
         core::DnsRecordType::MX,
-        mode,
-        [this, alive, key, mode](core::DnsResponse resp) mutable {
+        mx_mode,
+        [this, alive, key, mx_mode](core::DnsResponse resp) mutable {
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
             dns_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-            auto handleMx = [this, alive, key, mode, resp = std::move(resp)]() mutable {
+            auto handleMx = [this, alive, key, mx_mode, resp = std::move(resp)]() mutable {
                 if (!alive->load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
                     return;
                 }
@@ -2618,7 +2725,7 @@ void EngineFacade::resolveContactMxOnReactor(
                     cur_dns->resolve(
                         primary_mx,
                         core::DnsRecordType::A,
-                        mode,
+                        mx_mode,
                         [this, alive, info = std::move(info), finish = std::move(finish)](
                             core::DnsResponse a_resp) mutable {
                             if (!alive->load(std::memory_order_acquire)) {
@@ -2923,7 +3030,32 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             ? resolveVerifiedOperatorFromWhodis(policy_engine_, *ctx->ip_whodis)
             : nullptr;
     if (!ctx->is_bounce_ndr) {
-        for (const auto& em : ctx->parsed.esp_matches) {
+        std::vector<core::EspMatch> effective_esp_matches = ctx->parsed.esp_matches;
+        const bool has_m365_match = std::any_of(
+            effective_esp_matches.begin(), effective_esp_matches.end(),
+            [](const core::EspMatch& em) { return em.provider_id == "m365"; });
+        if (!has_m365_match && ip_verified_op != nullptr &&
+            (isExchangeOnlineOutboundHost(ctx->received_chain.injection_rdns) ||
+             isExchangeOnlineOutboundHost(ctx->received_chain.injection_helo))) {
+            const bool is_consumer = isMicrosoftConsumerDomain(ctx->parsed.from_domain);
+            const std::string_view contact =
+                is_consumer ? std::string_view("abuse@outlook.com")
+                            : std::string_view("junk@office365.microsoft.com");
+            if (const auto* o365_op = policy_engine_.findVerifiedContact(contact);
+                o365_op != nullptr &&
+                policy_engine_.isNetworkCorroborated(o365_op, ip_verified_op, origin_asn)) {
+                core::EspMatch synth;
+                synth.provider_id = "m365";
+                synth.provider_name = is_consumer
+                    ? "Microsoft Outlook Consumer"
+                    : "Microsoft 365 / Exchange Online";
+                synth.abuse_email = std::string(contact);
+                synth.webform_url = o365_op->webform_url;
+                effective_esp_matches.push_back(std::move(synth));
+            }
+        }
+
+        for (const auto& em : effective_esp_matches) {
             forensics::CandidateTargetInput cand;
             CandidateScope scope;
             if (!ctx->injection_ip.empty()) {
@@ -2946,20 +3078,31 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
                     scope.resources.push_back(em.provider_id + ":" + em.tenant_id);
                 }
                 // Class A ESP corroboration: when the trusted injection IP's Whodis resolves to the
-                // SAME VerifiedOperatorEntry as the ESP match (e.g. Microsoft IP + m365, Google IP +
-                // google_workspace, SparkPost IP + sparkpost), corroborate via ASN/domain so Gate 3
-                // promotes the verified ESP tenant to Class B even if spammer SPF/DKIM fails —
-                // without ever promoting spoofed X-headers from an unrelated IP!
+                // same operator or parent network ASN as the ESP match (e.g. Microsoft AS8075 + m365
+                // or Outlook Consumer, AWS AS16509 + Amazon SES, Google IP + google_workspace),
+                // corroborate via ASN/domain so Gate 3 promotes the verified ESP tenant to Class B
+                // even if spammer SPF/DKIM fails — without ever promoting spoofed X-headers from an
+                // unrelated IP!
+                const std::string esp_contact = !em.abuse_email.empty()
+                    ? policy_engine_.canonicalAbuseEmail(em.abuse_email)
+                    : em.webform_url;
                 const forensics::VerifiedOperatorEntry* esp_op =
-                    policy_engine_.findVerifiedOperator(em.abuse_email.empty() ? em.webform_url : em.abuse_email, em.provider_id, 0U);
-                if (esp_op != nullptr && ip_verified_op != nullptr && esp_op == ip_verified_op) {
+                    policy_engine_.findVerifiedContact(esp_contact);
+                if (esp_op == nullptr) {
+                    esp_op = policy_engine_.findVerifiedOperator(esp_contact, em.provider_id, 0U);
+                }
+                if (esp_op != nullptr && ip_verified_op != nullptr &&
+                    policy_engine_.isNetworkCorroborated(esp_op, ip_verified_op, origin_asn)) {
                     cand.provider_network_verified = true;
                     cand.resource_asn = !ip_verified_op->asns.empty()
                         ? ip_verified_op->asns.front()
                         : ctx->ip_whodis->asn;
-                    if (policy_engine_.findVerifiedOperator({}, cand.resource_value, cand.resource_asn) == nullptr &&
-                        !ip_verified_op->domains.empty()) {
-                        cand.resource_value = ip_verified_op->domains.front();
+                    if (policy_engine_.findVerifiedOperator({}, cand.resource_value, 0U) == nullptr) {
+                        if (!esp_op->domains.empty()) {
+                            cand.resource_value = esp_op->domains.front();
+                        } else if (!ip_verified_op->domains.empty()) {
+                            cand.resource_value = ip_verified_op->domains.front();
+                        }
                     }
                 }
             }
@@ -3647,7 +3790,9 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
             for (std::size_t ei = 0; ei < deduped.size(); ++ei) {
                 if (ei == oi || drop_idx[ei] ||
                     deduped[ei].target.record.role != core::TargetRole::EspOperator ||
-                    deduped[ei].verified_op != deduped[oi].verified_op) {
+                    deduped[ei].verified_op == nullptr ||
+                    !policy_engine_.isNetworkCorroborated(
+                        deduped[ei].verified_op, deduped[oi].verified_op, origin_asn)) {
                     continue;
                 }
                 const auto& esp = deduped[ei].target;
@@ -3665,6 +3810,10 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
 
                 mergeScope(deduped[oi].scope, deduped[ei].scope);
                 consolidateOriginAndEsp(deduped[oi].target, esp);
+                if (core::toLowerAscii(deduped[oi].target.record.abuse_contact) ==
+                    core::toLowerAscii(esp.record.abuse_contact)) {
+                    deduped[oi].verified_op = deduped[ei].verified_op;
+                }
                 drop_idx[ei] = true;
                 break;
             }
@@ -4007,6 +4156,7 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         ctx->sha256 + "|" + msg_rec.injection_ip + "|" + msg_rec.auth_json);
 
     const auto inserted_id = store_.insertMessage(msg_rec);
+    if (inserted_id && msg_rec.ingest_source == core::IngestSource::ImapPull) store_.finishImport(msg_rec.sha256);
     if (inserted_id.has_value()) {
         const int64_t msg_id = *inserted_id;
         msg_rec.id = msg_id;
@@ -4063,6 +4213,10 @@ void EngineFacade::runPhaseC(std::shared_ptr<MessageWorkContext> ctx) {
         {
             std::lock_guard<std::mutex> lock(dedup_mu_);
             known_sha256s_.insert(ctx->sha256);
+            if (!ctx->canonical_sha256.empty()) {
+                known_canonical_sha256s_.insert(ctx->canonical_sha256);
+                msg_canonical_sha256s_[msg_id] = ctx->canonical_sha256;
+            }
         }
 
         ++intake_added_;
@@ -4080,6 +4234,11 @@ void EngineFacade::completeMessageWork(const std::string& sha256) {
     if (!sha256.empty()) {
         std::lock_guard<std::mutex> lock(dedup_mu_);
         active_sha256s_.erase(sha256);
+        if (const auto cit = active_sha256_to_canonical_.find(sha256);
+            cit != active_sha256_to_canonical_.end()) {
+            active_canonical_sha256s_.erase(cit->second);
+            active_sha256_to_canonical_.erase(cit);
+        }
     }
     uint64_t cur = in_flight_messages_.load(std::memory_order_acquire);
     while (cur > 0U &&
@@ -4305,7 +4464,13 @@ bool EngineFacade::deleteMessage(int64_t msg_id, std::string* error) {
         row_summaries_.erase(msg_id);
         auth_meta_cache_.erase(msg_id);
         chain_messages_.erase(msg_id);
-        if (msg) known_sha256s_.erase(msg->sha256);
+        if (msg) {
+            known_sha256s_.erase(msg->sha256);
+            if (const auto cit = msg_canonical_sha256s_.find(msg_id); cit != msg_canonical_sha256s_.end()) {
+                known_canonical_sha256s_.erase(cit->second);
+                msg_canonical_sha256s_.erase(cit);
+            }
+        }
         for (const auto& t : targets) {
             retry_targets_.erase(t.id);
             target_munge_overrides_.erase(t.id);
@@ -4509,10 +4674,11 @@ std::vector<core::TargetRecord> EngineFacade::resumableTargets(
     for (auto state : {DecisionState::Deferred, DecisionState::Rejected, DecisionState::Suppressed}) {
         if (!include_rejected && state == DecisionState::Rejected) continue;
         for (auto& t : store_.listTargetsByState(state)) {
-            if ((filter_msg_id && t.msg_id != *filter_msg_id) || !canDispatchMessage(t.msg_id) ||
-                t.abuse_contact.empty() ||
+            if (t.form_submitted || (filter_msg_id && t.msg_id != *filter_msg_id) ||
+                !canDispatchMessage(t.msg_id) || t.abuse_contact.empty() ||
                 t.contact_kind == core::ContactKind::WebformDossier ||
-                isContactPermanentlySuppressed(t.abuse_contact) || hasProtectedOutbox(t.id)) continue;
+                isContactPermanentlySuppressed(t.abuse_contact) || hasProtectedOutbox(t.id))
+                continue;
             targets.push_back(std::move(t));
         }
     }
@@ -4534,7 +4700,9 @@ void EngineFacade::approveTarget(int64_t target_id) {
     using core::DecisionState;
     const auto state = target->decision_state;
     const auto message = store_.getMessageById(target->msg_id);
-    if (!message || message->archived || protectedDecision(state) || hasProtectedOutbox(target_id)) return;
+    if (target->form_submitted || !message || message->archived || protectedDecision(state) ||
+        hasProtectedOutbox(target_id))
+        return;
     if (state == DecisionState::Suppressed && isContactPermanentlySuppressed(target->abuse_contact)) {
         const auto domain = contactDomain(target->abuse_contact);
         (void)store_.removeSuppression(target->abuse_contact);
@@ -4564,7 +4732,7 @@ void EngineFacade::holdTarget(int64_t target_id, std::string reason) {
     if (!target.has_value()) {
         return;
     }
-    if (!canDispatchMessage(target->msg_id)) return;
+    if (target->form_submitted || !canDispatchMessage(target->msg_id)) return;
     JsonValue::Object root = targetReasons(target->reasons_json);
     root["operator_hold_reason"] = JsonValue(core::sanitizeUtf8(reason));
     const std::string reasons_json = JsonValue(std::move(root)).serialize();
@@ -4603,8 +4771,40 @@ void EngineFacade::resumeFailedForMessage(
     scheduleBatch(smtp_profile_id, dry_run, msg_id, true, include_rejected);
 }
 
+bool EngineFacade::recordCase(int64_t target_id, cases::Action action, std::string ticket, std::string note,
+                              int64_t reply_id) {
+    auto t = store_.getTargetById(target_id);
+    if (!t) return false;
+    if (action == cases::Action::Submitted &&
+        !dispatch::WebformDossierExporter::isAllowedCuratedPortalUrl(reportPortal(*t), curated_portals_))
+        return false;
+    if (!store_.logCase(target_id, {effectiveNowUtc(), action, std::move(ticket), std::move(note), {}}, reply_id))
+        return false;
+    updateRowSummaryForMessage(t->msg_id);
+    notifyRowsChanged();
+    return true;
+}
+
+std::vector<core::TargetRecord> EngineFacade::reviewBatch(bool retry, std::optional<int64_t> message) const {
+    auto list = store_.listTargetsByState(core::DecisionState::Approved);
+    std::erase_if(list, [&](const auto& t) {
+        return t.form_submitted || (message && t.msg_id != *message) || !canDispatchMessage(t.msg_id) ||
+               t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty() ||
+               isContactPermanentlySuppressed(t.abuse_contact) || hasProtectedOutbox(t.id);
+    });
+    if (retry) {
+        auto retries = resumableTargets(message, true);
+        list.insert(list.end(), retries.begin(), retries.end());
+    }
+    return list;
+}
+
+void EngineFacade::sendReviewed(int64_t profile_id, bool resume, Selection selected) {
+    if (selected && !selected->empty()) scheduleBatch(profile_id, false, {}, resume, resume, std::move(selected));
+}
+
 void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional<int64_t> filter_msg_id,
-                                 bool resume, bool include_rejected) {
+                                 bool resume, bool include_rejected, Selection selected) {
     auto failed = [this, profile_id] {
         BatchDispatchSummary summary;
         summary.profile_id = profile_id;
@@ -4619,7 +4819,8 @@ void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional
         (void)dispatch_lane_->submit([=, this] {
             if (shutting_down_.load()) return;
             try {
-                (void)dispatchBatchSync(profile_id, dry_run, nullptr, nullptr, filter_msg_id, resume, include_rejected);
+                (void)dispatchBatchSync(profile_id, dry_run, nullptr, nullptr, filter_msg_id, resume,
+                                        include_rejected, selected);
             } catch (const std::exception&) {
                 // Do not forward exceptions (which may include private data) to the UI.
                 failed();
@@ -4629,7 +4830,7 @@ void EngineFacade::scheduleBatch(int64_t profile_id, bool dry_run, std::optional
         auto alive = alive_flag_;
         (void)reactor_.callAfter(std::chrono::milliseconds(25), [=, this] {
             if (alive->load() && !shutting_down_.load()) {
-                scheduleBatch(profile_id, dry_run, filter_msg_id, resume, include_rejected);
+                scheduleBatch(profile_id, dry_run, filter_msg_id, resume, include_rejected, selected);
             }
         });
     } catch (...) {
@@ -5090,6 +5291,7 @@ std::string EngineFacade::reportPortal(const core::TargetRecord& target) const {
 
 bool EngineFacade::needsReportForm(const core::TargetRecord& target) const {
     using enum core::DecisionState;
+    if (target.form_submitted) return false;
     const auto state = target.decision_state;
     if (state == Rejected) return true;
     if (target.contact_kind == core::ContactKind::WebformDossier) {
@@ -5142,7 +5344,7 @@ std::size_t EngineFacade::writeArfDraftsToDir(
         if (msg.archived || msg.state == core::MessageState::Ignored) continue;
         const auto targets = store_.listTargetsForMessage(msg.id);
         for (const auto& t : targets) {
-            if (!isEligibleForArfDraft(t.decision_state)) {
+            if (t.form_submitted || !isEligibleForArfDraft(t.decision_state)) {
                 continue;
             }
             if (t.contact_kind == core::ContactKind::WebformDossier || t.abuse_contact.empty()) {
@@ -5188,12 +5390,14 @@ bool EngineFacade::resumeFailedBatchSync(
     return dispatchBatchSync(profile_id, dry_run, results_out, error, filter_msg_id, true, include_rejected);
 }
 
-bool EngineFacade::dispatchBatchSync(
-    int64_t profile_id, bool dry_run, std::vector<DispatchItemResult>* results_out,
-    std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected) {
+bool EngineFacade::dispatchBatchSync(int64_t profile_id, bool dry_run,
+                                     std::vector<DispatchItemResult>* results_out, std::string* error,
+                                     std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected,
+                                     Selection selected) {
     BatchDispatchSummary summary;
     summary.profile_id = profile_id;
-    const bool ok = runBatch(summary, dry_run, results_out, error, filter_msg_id, resume, include_rejected);
+    const bool ok =
+        runBatch(summary, dry_run, results_out, error, filter_msg_id, resume, include_rejected, selected);
     if (!ok && summary.failure == BatchDispatchSummary::Failure::None) {
         summary.failure = BatchDispatchSummary::Failure::Internal;
     }
@@ -5202,9 +5406,10 @@ bool EngineFacade::dispatchBatchSync(
     return ok;
 }
 
-bool EngineFacade::runBatch(
-    BatchDispatchSummary& summary, bool dry_run, std::vector<DispatchItemResult>* results_out,
-    std::string* error, std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected) {
+bool EngineFacade::runBatch(BatchDispatchSummary& summary, bool dry_run,
+                            std::vector<DispatchItemResult>* results_out, std::string* error,
+                            std::optional<int64_t> filter_msg_id, bool resume, bool include_rejected,
+                            Selection selected) {
     const auto profile_id = summary.profile_id;
     if (!initialized_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
@@ -5228,6 +5433,8 @@ bool EngineFacade::runBatch(
             const auto retries = resumableTargets(filter_msg_id, include_rejected);
             list.insert(list.end(), retries.begin(), retries.end());
         }
+        std::erase_if(list,
+                      [&](const auto& t) { return t.form_submitted || (selected && !selected->contains(t.id)); });
         return list;
     };
 
@@ -5324,11 +5531,12 @@ bool EngineFacade::runBatch(
     if (resume) {
         smtp_pool_->resumeProfile(profile->id, true);
         for (const auto& t : resumableTargets(filter_msg_id, include_rejected)) {
+            if (selected && !selected->contains(t.id)) continue;
             bool restored = false;
             if (!store_.stateTransaction(
                     [&] {
                         const auto current = store_.getTargetById(t.id);
-                        if (!current || current->decision_state != t.decision_state ||
+                        if (!current || current->form_submitted || current->decision_state != t.decision_state ||
                             !canDispatchMessage(t.msg_id)) {
                             return true;
                         }
@@ -5544,7 +5752,8 @@ bool EngineFacade::runBatch(
         if (!store_.stateTransaction(
                 [&] {
                     for (const auto& t : group.targets) {
-                        if (!canDispatchMessage(t.msg_id)) {
+                        if (!canDispatchMessage(t.msg_id) ||
+                            store_.getTargetById(t.id).value_or(core::TargetRecord{}).form_submitted) {
                             enq_err = "digest member deleted, ignored or archived";
                             return false;
                         }
@@ -5554,7 +5763,7 @@ bool EngineFacade::runBatch(
                         }
                     }
                     outbox_id = store_.enqueueOutbox(out_rec, &enq_err);
-                    return outbox_id.has_value();
+                    return outbox_id && store_.linkDigest(*outbox_id, group.targets);
                 },
                 &enq_err)) {
             for (const auto& t : group.targets) {
@@ -5581,15 +5790,22 @@ bool EngineFacade::runBatch(
         notifyRowsChanged();
     }
 
-    // Drain every queued outbox row for this profile strictly under the held DispatchLock.
+    // A reviewed send must never drain another pending batch, even after a crash.
+    std::vector<int64_t> approved_outbox;
+    if (selected) {
+        for (const auto& [id, _] : prepared_arfs)
+            approved_outbox.push_back(id);
+        std::sort(approved_outbox.begin(), approved_outbox.end(), std::greater<>{});
+    }
     for (;;) {
         auto done = std::make_shared<std::promise<std::pair<std::optional<int64_t>, dispatch::SmtpSendResult>>>();
         auto fut = done->get_future();
 
+        if (selected && approved_outbox.empty()) break;
+        const auto claim_id = selected ? approved_outbox.back() : 0;
+        if (selected) approved_outbox.pop_back();
         smtp_pool_->dispatchNextOutbox(
-            store_,
-            lock,
-            *profile,
+            store_, lock, *profile,
             [&](const core::OutboxDispatchRecord& claimed) -> std::optional<dispatch::SmtpSendRequest> {
                 dispatch::ArfBuildResult arf;
                 core::TargetRecord target;
@@ -5639,7 +5855,8 @@ bool EngineFacade::runBatch(
             },
             [done](std::optional<int64_t> outbox_id, dispatch::SmtpSendResult res) mutable {
                 done->set_value({outbox_id, std::move(res)});
-            });
+            },
+            claim_id);
 
         auto [outbox_id, smtp_res] = fut.get();
         summary.profile_paused = smtp_res.profile_paused || smtp_pool_->isProfilePaused(profile->id);
@@ -6193,9 +6410,87 @@ bool EngineFacade::sendCanaryChallenge(
     return outcome.ok;
 }
 
-void EngineFacade::testSmtpProfileAsync(
-    core::ProfileRecord profile,
-    std::optional<std::string_view> secret_plaintext,
+void EngineFacade::syncMailbox(int64_t id, std::string folder, bool replies,
+                               std::function<void(bool, std::string)> done) {
+    if (!done) return;
+    if (!initialized_ || shutting_down_ || !imap_client_ || folder.empty() || folder.size() > 512 ||
+        cases::safeText(folder, 512) != folder) {
+        done(false, "Select an account and enter a valid folder name.");
+        return;
+    }
+    const auto account = store_.getProfile(id);
+    if (!account || account->kind != core::ProfileKind::Imap) {
+        done(false, "Select a saved IMAP account.");
+        return;
+    }
+    dispatch::ImapPullRequest req;
+    req.profile = *account;
+    if (!account->secret_ref.empty()) {
+        auto secret = vault_.decrypt(id, kVaultPasswordField, account->secret_ref, nullptr);
+        if (!secret) {
+            done(false, "Unlock the profile or update its password.");
+            return;
+        }
+        req.secret = std::string(secret->view());
+    }
+    req.folder_name = folder;
+    req.defer_cursor = true;
+    req.tls_override = options_.imap_tls_override;
+    imap_client_->pullFolder(
+        std::move(req), store_, [this, id, folder, replies, done](dispatch::ImapPullResult result) {
+            if (!result.ok) {
+                done(false, result.error_detail);
+                return;
+            }
+            if (shutting_down_) return;
+            try {
+                (void)thread_pool_->submit([this, id, folder, replies, done,
+                                            result = std::move(result)]() mutable {
+                    try {
+                        size_t count = 0, skipped = result.skipped_oversized_uids.size();
+                        for (auto& msg : result.messages) {
+                            if (shutting_down_) return;
+                            if (replies) {
+                                auto reply = cases::parseReply(msg.raw_rfc5322);
+                                if (!reply) {
+                                    ++skipped;
+                                    continue;
+                                }
+                                if (!store_.queueReply(*reply, true)) {
+                                    done(false, "Could not save replies. Retry sync.");
+                                    return;
+                                }
+                            } else {
+                                const auto hash = blob_store_->put(msg.raw_rfc5322);
+                                if (!hash || !store_.stageImport(*hash)) {
+                                    done(false, "Could not save incoming mail. Retry sync.");
+                                    return;
+                                }
+                                ingestRawBytesWithTrust(std::move(msg.raw_rfc5322), core::IngestSource::ImapPull,
+                                                        core::IngestOriginTrust::UncuratedJunk);
+                            }
+                            ++count;
+                        }
+                        if (!store_.upsertImapCursor(
+                                {id, folder, result.uidvalidity, result.new_last_uid, false})) {
+                            done(false, "Could not save sync position. Retry sync.");
+                            return;
+                        }
+                        done(true, std::to_string(count) +
+                                       (replies ? " replies checked. Review in Cases." : " messages checked.") +
+                                       (skipped ? " Skipped " + std::to_string(skipped) + "." : ""));
+                    } catch (...) {
+                        done(false, "Import interrupted. Retry sync.");
+                    }
+                });
+            } catch (...) {
+                done(false, "Busy. Retry sync.");
+            }
+        });
+}
+
+void EngineFacade::testMailProfileAsync(
+    core::ProfileRecord profile, std::optional<std::string_view> secret_plaintext,
     std::function<void(bool ok, dispatch::SmtpSendResult result, std::string summary)> cb) {
     if (!initialized_.load(std::memory_order_acquire) || !smtp_pool_) {
         if (cb) {
@@ -6203,15 +6498,9 @@ void EngineFacade::testSmtpProfileAsync(
         }
         return;
     }
-    if (profile.kind != core::ProfileKind::Smtp) {
-        if (cb) {
-            cb(false, dispatch::SmtpSendResult{}, "Connection test is supported for SMTP profiles");
-        }
-        return;
-    }
     if (profile.host.empty() || profile.port == 0U) {
         if (cb) {
-            cb(false, dispatch::SmtpSendResult{}, "SMTP host and valid port are required");
+            cb(false, dispatch::SmtpSendResult{}, "Host and valid port are required");
         }
         return;
     }
@@ -6221,12 +6510,18 @@ void EngineFacade::testSmtpProfileAsync(
         resolved_secret = core::SecureString(*secret_plaintext);
     } else if (profile.id > 0) {
         const auto saved = store_.getProfile(profile.id);
-        if (saved.has_value() && !saved->secret_ref.empty()) {
+        if (saved && !saved->secret_ref.empty()) {
+            if (saved->host != profile.host || saved->kind != profile.kind ||
+                saved->username != profile.username || saved->port != profile.port ||
+                saved->tls_mode != profile.tls_mode) {
+                if (cb) cb(false, {}, "Re-enter your password to test changed account settings.");
+                return;
+            }
             std::string dec_err;
             auto dec = vault_.decrypt(saved->id, kVaultPasswordField, saved->secret_ref, &dec_err);
             if (!dec.has_value()) {
                 if (cb) {
-                    cb(false, dispatch::SmtpSendResult{}, "Failed to decrypt stored SMTP password: " + dec_err);
+                    cb(false, dispatch::SmtpSendResult{}, "Failed to decrypt stored password: " + dec_err);
                 }
                 return;
             }
@@ -6234,6 +6529,20 @@ void EngineFacade::testSmtpProfileAsync(
         }
     }
 
+    if (profile.kind == core::ProfileKind::Imap) {
+        dispatch::ImapPullRequest req;
+        req.profile = std::move(profile);
+        req.secret = std::string(resolved_secret.view());
+        req.verify_only = true;
+        req.tls_override = options_.imap_tls_override;
+        imap_client_->pullFolder(std::move(req), store_, [cb = std::move(cb)](dispatch::ImapPullResult result) {
+            if (cb)
+                cb(result.ok, {},
+                   result.ok ? "Connected and authenticated over " + result.tls_protocol_version
+                             : result.error_detail);
+        });
+        return;
+    }
     const std::string host = profile.host;
     const uint16_t port = profile.port;
     const bool has_auth = !profile.username.empty();
@@ -6502,8 +6811,11 @@ void EngineFacade::hydrateStateFromStore() {
 
     const auto messages = store_.listMessages(5000);
     std::unordered_set<std::string> shas;
+    std::unordered_set<std::string> canonical_shas;
+    std::unordered_map<int64_t, std::string> msg_canonical_shas;
     std::unordered_map<int64_t, CachedAuthMeta> metadata;
     std::unordered_map<int64_t, core::RowSummary> rows;
+    std::unordered_map<int64_t, core::TargetRecord> target_by_id;
     for (const auto& msg : messages) {
         shas.insert(msg.sha256);
         const auto targets = store_.listTargetsForMessage(msg.id);
@@ -6514,7 +6826,22 @@ void EngineFacade::hydrateStateFromStore() {
         row.cluster_id = msg.cluster_id;
         row.arrived_at = msg.arrived_at;
         row.subject_utf8 = msg.subject_utf8;
-        auto sender = senderFor(msg);
+        CachedAuthMeta sender;
+        if (blob_store_) {
+            if (const auto raw = blob_store_->get(msg.blob_sha256)) {
+                const std::string canon = canonicalLineEndingSha256(*raw);
+                canonical_shas.insert(canon);
+                msg_canonical_shas.emplace(msg.id, canon);
+                parser::ParseOptions opts;
+                opts.compute_hashes = opts.extract_urls = opts.extract_pdf_links =
+                    opts.run_esp_saas_rules = false;
+                auto hdr = std::string_view(*raw).substr(0, opts.limits.max_header_block_bytes);
+                hdr = hdr.substr(0, std::min(hdr.find("\r\n\r\n"), hdr.find("\n\n")));
+                const auto parsed = mime_parser_.parse(hdr, opts);
+                sender.from_address = parsed.from_address;
+                sender.from_domain = parsed.from_domain;
+            }
+        }
         if (sender.from_domain.empty()) {
             sender.from_domain = !auth.dmarc_domain.empty() ? auth.dmarc_domain : auth.spf_domain;
         }
@@ -6526,6 +6853,11 @@ void EngineFacade::hydrateStateFromStore() {
         row.state = msg.state;
         row.archived = msg.archived;
         for (const auto& t : targets) {
+            target_by_id.emplace(t.id, t);
+            if (t.form_submitted) {
+                ++row.submitted_count;
+                continue;
+            }
             appendReportForm(row.forms, t);
             if (t.contact_kind == core::ContactKind::WebformDossier) {
                 ++row.portal_count;
@@ -6568,11 +6900,66 @@ void EngineFacade::hydrateStateFromStore() {
     {
         std::lock_guard<std::mutex> lock(dedup_mu_);
         known_sha256s_ = std::move(shas);
+        known_canonical_sha256s_ = std::move(canonical_shas);
+        msg_canonical_sha256s_ = std::move(msg_canonical_shas);
     }
     {
         std::lock_guard<std::mutex> lock(rows_mu_);
         row_summaries_ = std::move(rows);
         auth_meta_cache_ = std::move(metadata);
+    }
+
+    // Hydrate CooldownCoalescer from persisted recent outbox dispatches so 24h contact caps,
+    // campaign digest windows, and 72h resource dedup survive application restarts.
+    const int64_t now_utc = effectiveNowUtc();
+    auto recent_outbox = store_.listRecentOutbox(500);
+    std::vector<core::OutboxDispatchRecord> active_outbox;
+    active_outbox.reserve(recent_outbox.size());
+    for (auto& out : recent_outbox) {
+        if (out.state != core::DecisionState::Accepted &&
+            out.state != core::DecisionState::Queued &&
+            out.state != core::DecisionState::Sending &&
+            out.state != core::DecisionState::DeliveryUnknown) {
+            continue;
+        }
+        const int64_t ts = (out.sent_at > 0) ? out.sent_at : out.created_at;
+        if (ts <= 0 || (now_utc - ts) >= dispatch::CooldownCoalescer::kResourceDedupWindowSec) {
+            continue;
+        }
+        active_outbox.push_back(std::move(out));
+    }
+    std::sort(active_outbox.begin(), active_outbox.end(), [](const auto& a, const auto& b) {
+        const int64_t ta = (a.sent_at > 0) ? a.sent_at : a.created_at;
+        const int64_t tb = (b.sent_at > 0) ? b.sent_at : b.created_at;
+        return (ta != tb) ? (ta < tb) : (a.id < b.id);
+    });
+    if (!active_outbox.empty()) {
+        std::lock_guard<std::mutex> lock(cooldown_mu_);
+        for (const auto& out : active_outbox) {
+            std::optional<core::TargetRecord> target;
+            if (const auto it = target_by_id.find(out.target_id); it != target_by_id.end()) {
+                target = it->second;
+            } else {
+                target = store_.getTargetById(out.target_id);
+            }
+            if (!target.has_value() || target->abuse_contact.empty() ||
+                target->contact_kind == core::ContactKind::WebformDossier) {
+                continue;
+            }
+            const int64_t ts = (out.sent_at > 0) ? out.sent_at : out.created_at;
+            const std::string campaign_id = target->cluster_id.empty()
+                ? ("single-" + std::to_string(target->id))
+                : target->cluster_id;
+            const std::string resource_key =
+                target->abuse_contact + "|" + std::string(core::toString(target->role)) + "|" +
+                std::to_string(target->msg_id);
+            const std::string evidence_hash = target->frozen_evidence_sha256.empty()
+                ? std::to_string(target->id)
+                : target->frozen_evidence_sha256;
+            const bool is_digest = out.dedup_key.rfind("digest:", 0) == 0U;
+            cooldown_.seedDispatched(
+                target->abuse_contact, campaign_id, resource_key, evidence_hash, ts, is_digest, now_utc);
+        }
     }
 }
 
@@ -6640,6 +7027,7 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     uint32_t failed_count = 0;
     std::vector<core::ReportFormLink> forms;
     for (const auto& t : targets) {
+        if (t.form_submitted) continue;
         appendReportForm(forms, t);
         if (t.contact_kind == core::ContactKind::WebformDossier) {
             ++portal_count;
@@ -6684,6 +7072,8 @@ void EngineFacade::updateRowSummaryForMessage(int64_t msg_id) {
     row.injection_ip = msg->injection_ip;
     row.archived = msg->archived;
     row.forms = std::move(forms);
+    row.submitted_count =
+        static_cast<uint32_t>(std::ranges::count(targets, true, &core::TargetRecord::form_submitted));
     row.target_count = email_target_count;
     row.portal_count = portal_count;
     row.approved_count = approved_count;

@@ -744,7 +744,8 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
             }
         }
         // Microsoft 365 consumer Outlook.com shares the fixed consumer tenant GUID
-        // 84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa; identify the specific offending mailbox when present.
+        // 84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa; identify the specific offending mailbox
+        // and route to the dedicated Outlook Consumer abuse desk instead of Office 365.
         if (rule.id == "m365" &&
             core::toLowerAscii(m.tenant_id) == "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa" &&
             !msg.from_address.empty()) {
@@ -752,6 +753,8 @@ std::vector<core::EspMatch> EspRuleEngine::matchEsp(const core::ParsedMessage& m
             if (fdom == "outlook.com" || fdom == "hotmail.com" ||
                 fdom == "live.com" || fdom == "msn.com") {
                 m.tenant_id = core::toLowerAscii(msg.from_address);
+                m.provider_name = "Microsoft Outlook Consumer";
+                m.abuse_email = "abuse@outlook.com";
             }
         }
         // SendGrid embeds its numeric customer account ID in VERP Return-Path
@@ -899,6 +902,29 @@ std::vector<core::SaasMatch> EspRuleEngine::matchSaas(
 
             if (!host_matched) {
                 continue;
+            }
+
+            // Gmail proxies embedded signature and inline images through ci*.googleusercontent.com
+            // (/mail-sig/, /proxy/, /meips/); these are cached email assets, not user-hosted storage abuse.
+            if (rule.id == "google_usercontent") {
+                const bool gmail_proxy_path =
+                    path_lower.rfind("/mail-sig/", 0) == 0U ||
+                    path_lower.rfind("/proxy/", 0) == 0U ||
+                    path_lower.rfind("/meips/", 0) == 0U;
+                bool gmail_ci_host = false;
+                constexpr std::string_view kGucSuffix = ".googleusercontent.com";
+                if (host.size() > kGucSuffix.size() + 2U &&
+                    host.rfind("ci", 0) == 0U &&
+                    host.ends_with(kGucSuffix)) {
+                    const std::string_view digits =
+                        std::string_view(host).substr(2U, host.size() - kGucSuffix.size() - 2U);
+                    gmail_ci_host = !digits.empty() && std::all_of(digits.begin(), digits.end(), [](unsigned char c) {
+                        return c >= '0' && c <= '9';
+                    });
+                }
+                if (gmail_proxy_path || gmail_ci_host) {
+                    continue;
+                }
             }
 
             if (!rule.path_prefixes.empty() && !matched_exact_short_alias) {

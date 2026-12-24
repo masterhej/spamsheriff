@@ -27,12 +27,21 @@ invalid
 test
 
 # Common web font & static asset CDNs embedded in benign templates
+apis.google.com
 fonts.googleapis.com
 fonts.gstatic.com
 gstatic.com
 use.typekit.net
 cdn.jsdelivr.net
 cdnjs.cloudflare.com
+cdn-icons-png.flaticon.com
+flaticon.com
+
+# Gmail image/signature cache proxy hosts (not user-hosted Drive/Docs files)
+ci3.googleusercontent.com
+ci4.googleusercontent.com
+ci5.googleusercontent.com
+ci6.googleusercontent.com
 
 # Major social icon links frequently embedded in email footers
 facebook.com

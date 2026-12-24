@@ -1097,7 +1097,7 @@ void testEspAndSaasRules(
                 matched = true;
                 CHECK(m.tenant_id == pr.expected_tenant);
                 if (m.provider_id == "m365") {
-                    CHECK(m.abuse_email == "abuse@microsoft.com");
+                    CHECK(m.abuse_email == "junk@office365.microsoft.com");
                 } else if (m.provider_id == "aws_ses") {
                     CHECK(m.abuse_email == "email-abuse@amazon.com");
                 }
@@ -1335,7 +1335,7 @@ void testCorpusHardeningParser(
         CHECK(saw_exim);
     }
 
-    // 4. M365 shared consumer GUID maps to offending @outlook.com From: address
+    // 4. M365 shared consumer GUID maps to offending @outlook.com From: address & abuse@outlook.com
     {
         const std::string consumer_raw =
             "From: Scammer <consumer.sender@outlook.com>\r\n"
@@ -1344,11 +1344,35 @@ void testCorpusHardeningParser(
         const auto p_cons = mp.parse(consumer_raw, opts);
         bool saw_cons_acct = false;
         for (const auto& m : p_cons.esp_matches) {
-            if (m.provider_id == "m365" && m.tenant_id == "consumer.sender@outlook.com") {
+            if (m.provider_id == "m365" &&
+                m.tenant_id == "consumer.sender@outlook.com" &&
+                m.provider_name == "Microsoft Outlook Consumer" &&
+                m.abuse_email == "abuse@outlook.com") {
                 saw_cons_acct = true;
             }
         }
         CHECK(saw_cons_acct);
+    }
+
+    // 4b. Gmail image/signature proxy URLs on ci*.googleusercontent.com do NOT trigger google_usercontent SaaS,
+    //     while genuine googleusercontent.com hosted payloads still match.
+    {
+        std::vector<spamsheriff::core::ExtractedUrl> proxy_urls;
+        for (const char* u : {
+                 "https://ci3.googleusercontent.com/mail-sig/AIorK4zExampleSig",
+                 "https://ci5.googleusercontent.com/proxy/abc123#https://example.org/logo.png",
+                 "https://ci4.googleusercontent.com/meips/ADKq_NExample=s0-d-e1-ft",
+                 "https://doc-00.googleusercontent.com/download/evil-payload.html"}) {
+            if (auto nu = ext.normalizeUrl(u, "text/html", {}, &psl)) {
+                proxy_urls.push_back(*nu);
+            }
+        }
+        const auto matches = eng.matchSaas(proxy_urls);
+        CHECK(matches.size() == 1U);
+        if (!matches.empty()) {
+            CHECK(matches[0].provider_id == "google_usercontent");
+            CHECK(matches[0].url.find("doc-00.googleusercontent.com") != std::string::npos);
+        }
     }
 
     // 5. Scam drop-box extraction works across shared freemail inbox (Delivered-To: @gmail.com),

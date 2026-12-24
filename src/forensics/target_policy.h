@@ -138,6 +138,7 @@ struct VerifiedOperatorEntry {
     std::string abuse_email;
     std::vector<std::string> domains;
     std::vector<uint32_t> asns;
+    std::vector<uint32_t> network_asns;
     std::string webform_url;
     bool prefers_arf = true;
     bool webform_only = false;
@@ -146,6 +147,7 @@ struct VerifiedOperatorEntry {
     bool deduplicate_urls = false;
     bool review_required = false;
     std::string source_url;
+    std::string last_verified;
 };
 
 // 10-Point Hard Eligibility Gate & 3-Class Evidence Provenance Policy Engine.
@@ -191,6 +193,10 @@ public:
         uint32_t asn) const;
     [[nodiscard]] const VerifiedOperatorEntry* findVerifiedOperatorByOrgName(
         std::string_view org_name) const;
+    [[nodiscard]] bool isNetworkCorroborated(
+        const VerifiedOperatorEntry* provider,
+        const VerifiedOperatorEntry* network,
+        uint32_t asn) const noexcept;
 
     // Evaluates the Fail-Closed Auto-Send Lock:
     // locked OFF unless >= 1 DirectIngress mailhost AND active SMTP profile canary_verified_at > 0.

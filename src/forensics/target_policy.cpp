@@ -419,12 +419,14 @@ bool TargetPolicyEngine::loadAbuseRoutingJson(
                 op.abuse_email = core::toLowerAscii(getStringField(*obj, "abuse_email"));
                 op.domains = getLowerStringArrayField(*obj, "domains");
                 op.asns = getU32ArrayField(*obj, "asns");
+                op.network_asns = getU32ArrayField(*obj, "network_asns");
                 op.webform_url = getStringField(*obj, "webform_url");
                 op.prefers_arf = getBoolField(*obj, "prefers_arf", true);
                 op.webform_only = getBoolField(*obj, "webform_only", false);
                 op.legacy_contacts = getLowerStringArrayField(*obj, "legacy_contacts");
                 op.report_guidance = getStringField(*obj, "report_guidance");
                 op.source_url = getStringField(*obj, "source_url");
+                op.last_verified = getStringField(*obj, "last_verified");
                 op.review_required = getBoolField(*obj, "review_required", false);
                 op.deduplicate_urls = getBoolField(*obj, "deduplicate_urls", false);
                 if (!op.name.empty()) {
@@ -675,6 +677,32 @@ const VerifiedOperatorEntry* TargetPolicyEngine::findVerifiedOperatorByOrgName(
     return nullptr;
 }
 
+bool TargetPolicyEngine::isNetworkCorroborated(
+    const VerifiedOperatorEntry* provider,
+    const VerifiedOperatorEntry* network,
+    uint32_t asn) const noexcept {
+    if (provider == nullptr) {
+        return false;
+    }
+    if (network != nullptr && provider == network) {
+        return true;
+    }
+    auto hasAsn = [](const std::vector<uint32_t>& list, uint32_t value) noexcept {
+        return value != 0U && std::find(list.begin(), list.end(), value) != list.end();
+    };
+    if (hasAsn(provider->asns, asn) || hasAsn(provider->network_asns, asn)) {
+        return true;
+    }
+    if (network != nullptr) {
+        for (uint32_t net_asn : network->asns) {
+            if (hasAsn(provider->network_asns, net_asn) || hasAsn(provider->asns, net_asn)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 AutoSendLockStatus TargetPolicyEngine::evaluateAutoSendLock(
     const std::vector<core::MailhostRecord>& mailhosts,
     const std::optional<core::ProfileRecord>& active_smtp_profile) {
@@ -796,8 +824,10 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             const uint32_t probe_asn = (candidate.resource_asn != 0U)
                 ? candidate.resource_asn
                 : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
-            const auto* provider = findVerifiedContact(
-                candidate.fallback_contact.empty() ? candidate.webform_url : candidate.fallback_contact);
+            const std::string provider_probe = candidate.fallback_contact.empty()
+                ? candidate.webform_url
+                : canonicalAbuseEmail(candidate.fallback_contact);
+            const auto* provider = findVerifiedContact(provider_probe);
             const auto* network = findVerifiedOperator({}, {}, probe_asn);
             // A successful SPF or DKIM check for an unrelated sender does not
             // authenticate vendor-specific headers copied into that message.
@@ -812,7 +842,9 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             });
             const bool corroborated = candidate.attribution_source == AttributionSource::CompromisedHostMarker
                 ? sameIpAddress(candidate.resource_value, input.received_chain.injection_ip)
-                : provider && (candidate.provider_network_verified || provider == network || provider_authenticated);
+                : provider && (candidate.provider_network_verified ||
+                               isNetworkCorroborated(provider, network, probe_asn) ||
+                               provider_authenticated);
             if (input.received_chain.has_trusted_boundary &&
                 !input.received_chain.injection_ip.empty() &&
                 corroborated) {
@@ -953,7 +985,13 @@ EvaluatedTarget TargetPolicyEngine::evaluateCandidate(
             const uint32_t eff_asn = (candidate.resource_asn != 0U)
                 ? candidate.resource_asn
                 : (candidate.whodis.has_value() ? candidate.whodis->asn : 0U);
-            const VerifiedOperatorEntry* op = findVerifiedOperator({}, resource_host, eff_asn);
+            const VerifiedOperatorEntry* op = nullptr;
+            if (candidate.role == core::TargetRole::EspOperator && !candidate.fallback_contact.empty()) {
+                op = findVerifiedContact(canonicalAbuseEmail(candidate.fallback_contact));
+            }
+            if (op == nullptr) {
+                op = findVerifiedOperator({}, resource_host, eff_asn);
+            }
             if (op == nullptr && candidate.role == core::TargetRole::OriginNetwork &&
                 candidate.whodis.has_value() && candidate.whodis->ok) {
                 op = findVerifiedOperatorByOrgName(candidate.whodis->org_name);

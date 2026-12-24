@@ -3,7 +3,7 @@ if((CMAKE_HOST_APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Darwin") AND
     NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
   set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
 endif()
-project(spamsheriff VERSION 0.4.0 LANGUAGES C CXX)
+project(spamsheriff VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -343,6 +343,7 @@ endif()
 
 install(TARGETS spamsheriff spamsheriff-cli BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 install(DIRECTORY data/ DESTINATION share/spamsheriff/data)
+install(FILES scripts/spamsheriff_tools.py docs/maintenance.md DESTINATION share/spamsheriff/tools)
 install(FILES "${_app_icon}" DESTINATION share/spamsheriff/data)
 if(TARGET whodis-gui-engine)
   if(APPLE)

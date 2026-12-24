@@ -1544,7 +1544,11 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
     for (const char* domain : {"outlook.com", "hotmail.com", "live.com", "msn.com"}) {
         check_route(domain, 0U, "abuse@outlook.com");
     }
-    check_route("protection.outlook.com", 0U, "abuse@microsoft.com");
+    check_route("protection.outlook.com", 0U, "junk@office365.microsoft.com");
+    check_route("office365.microsoft.com", 0U, "junk@office365.microsoft.com");
+    check_route("azure.com", 0U, "cert@microsoft.com");
+    check_route("", 8075U, "cert@microsoft.com");
+    check_route("cloudfilter.net", 0U, "abuse@proofpoint.com");
     check_route("sendingservice.net", 0U, "abuse@sendingservice.net");
     check_route("mxroute.com", 0U, "abuse@mxroute.com");
     check_route("tenant.webflow.io", 0U, "abuse@webflow.com");
@@ -1554,6 +1558,9 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
     check_route("mktomail.com", 0U, "abuse@marketo.com");
     check_route("calendly.com", 0U, "trust@calendly.com");
     check_route("", 19994U, "abuse@rackspace.com");
+    CHECK(engine.isBenignDomain("cdn-icons-png.flaticon.com"));
+    CHECK(engine.isBenignDomain("apis.google.com"));
+    CHECK(engine.isBenignDomain("ci3.googleusercontent.com"));
     CHECK(engine.benignDomainCount() >= 20U);
 
     const int64_t arrival = 1797616800; // 2026-12-18 18:00:00 UTC
@@ -2485,11 +2492,40 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
         m365_corroborated.resource_value = "m365";
         m365_corroborated.operator_name = "Microsoft 365 / Exchange Online (Acct tenant-1)";
         m365_corroborated.resource_asn = 8075U;
-        m365_corroborated.fallback_contact = "abuse@microsoft.com";
+        m365_corroborated.fallback_contact = "junk@office365.microsoft.com";
         const auto m365_ok = engine.evaluateCandidate(in_esp, m365_corroborated);
         CHECK(m365_ok.eligible);
         CHECK(m365_ok.record.evidence_class == EvidenceClass::ClassB_CryptoOrAuthoritative);
-        CHECK(m365_ok.record.abuse_contact == "abuse@microsoft.com");
+        CHECK(m365_ok.record.abuse_contact == "junk@office365.microsoft.com");
+
+        // Amazon SES EspOperator corroborated by parent AWS AS16509 keeps email-abuse@amazon.com
+        auto ses_corroborated = makeValidCandidate();
+        ses_corroborated.role = TargetRole::EspOperator;
+        ses_corroborated.attribution_source = AttributionSource::EspHeaderOrFeedbackId;
+        ses_corroborated.resource_value = "aws_ses";
+        ses_corroborated.operator_name = "Amazon SES";
+        ses_corroborated.resource_asn = 16509U;
+        ses_corroborated.fallback_contact = "email-abuse@amazon.com";
+        const auto ses_ok = engine.evaluateCandidate(in_esp, ses_corroborated);
+        CHECK(ses_ok.eligible);
+        CHECK(ses_ok.record.evidence_class == EvidenceClass::ClassB_CryptoOrAuthoritative);
+        CHECK(ses_ok.record.abuse_contact == "email-abuse@amazon.com");
+
+        // Genuine Azure OriginNetwork on AS8075 routes to cert@microsoft.com
+        auto azure_origin = makeValidCandidate();
+        azure_origin.role = TargetRole::OriginNetwork;
+        azure_origin.attribution_source = AttributionSource::InjectionIp;
+        azure_origin.resource_asn = 8075U;
+        azure_origin.fallback_contact.clear();
+        WhodisResult az_wr;
+        az_wr.ok = true;
+        az_wr.asn = 8075U;
+        az_wr.org_name = "Microsoft Corporation";
+        az_wr.abuse_emails = {"abuse@microsoft.com"};
+        azure_origin.whodis = az_wr;
+        const auto az_ok = engine.evaluateCandidate(in_esp, azure_origin);
+        CHECK(az_ok.eligible);
+        CHECK(az_ok.record.abuse_contact == "cert@microsoft.com");
 
         auto m365_spoofed = m365_corroborated;
         m365_spoofed.resource_asn = 0U; // No matching Class A IP operator!
@@ -2676,7 +2712,9 @@ void testTargetPolicyTenGates(const spamsheriff::core::PslLookup& psl) {
             auto* op = engine.findVerifiedOperator(portal, {}, 0U);
             CHECK(op && op->webform_only && !op->report_guidance.empty());
         }
-        CHECK(engine.canonicalAbuseEmail("Abuse@messaging.microsoft.com") == "abuse@microsoft.com");
+        CHECK(engine.canonicalAbuseEmail("Abuse@messaging.microsoft.com") == "cert@microsoft.com");
+        CHECK(engine.canonicalAbuseEmail("abuse@microsoft.com") == "cert@microsoft.com");
+        CHECK(engine.canonicalAbuseEmail("junk@office365.microsoft.com") == "junk@office365.microsoft.com");
         CHECK(engine.canonicalAbuseEmail("abuse@outlook.com") == "abuse@outlook.com");
         CHECK(engine.canonicalAbuseEmail("abuse@messaging.microsoft.com.example") ==
               "abuse@messaging.microsoft.com.example");

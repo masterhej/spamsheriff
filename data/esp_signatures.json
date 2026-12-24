@@ -56,7 +56,7 @@
       ],
       "return_path_domains": ["protection.outlook.com"],
       "dkim_domains": ["onmicrosoft.com"],
-      "abuse_email": "abuse@microsoft.com",
+      "abuse_email": "junk@office365.microsoft.com",
       "webform_url": "https://msrc.microsoft.com/report/abuse",
       "tenant_extract": {
         "header": "x-ms-exchange-crosstenant-id",
